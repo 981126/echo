@@ -103,3 +103,26 @@ def test_entry_top_n_respected(db, monkeypatch):
     ps.run_all_top15_sync(db, owner, entries)
     assert captured
     assert all(item["top_n"] == 3 for item in captured)
+
+
+def test_sync_account_slices_to_top_n(db, monkeypatch):
+    """列表接口可能返回超过 count 的作品（抖音实测 10 条），手动 7 条口径必须严格截断。"""
+    from app.models.platform import PlatformPost
+    from app.services.platform.base import PostData
+    from app.services.platform.tikhub import TikHubClient
+    from app.services.platform_sync import sync_account
+
+    account = CreatorAccount(
+        creator_id=_seed(db).id, platform="douyin", nickname="我", platform_user_id="uid", enabled=True
+    )
+    db.add(account)
+    db.commit()
+
+    client = TikHubClient(mode="mock")
+    posts = [PostData(platform_post_id=f"p{i}", title=f"t{i}") for i in range(10)]
+    monkeypatch.setattr(client, "fetch_user_posts", lambda *args, **kwargs: posts)
+
+    stats = sync_account(db, account, scope="daily", top_n=7, with_comments=False)
+
+    assert stats["posts"] == 7
+    assert db.query(PlatformPost).filter_by(account_id=account.id).count() == 7

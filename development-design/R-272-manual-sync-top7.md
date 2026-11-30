@@ -66,6 +66,8 @@ MANUAL_SYNC_TOP_N = 7  # R-272：手动同步（账号/博主/全部博主）只
 - `entries` 元素增加 `"top_n": top_n`；
 - 函数名保留（历史命名），docstring 注明「手动入口按 7 条，定时另走 run_daily_sync_all」。
 
+`sync_account`：列表接口可能无视 `count` 返回更多（抖音实测请求 7 条返回 10 条），因此在拉取后按 `top_n` **严格截断**（`top_n <= 0` 表示全量，不截断）。
+
 `run_all_top15_sync._one`：
 
 ```python

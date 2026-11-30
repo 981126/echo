@@ -946,6 +946,10 @@ def sync_account(
     else:
         posts_data = client.fetch_user_posts(account.platform, account.platform_user_id, top_n, account=account)
         _charge(db)
+    # R-272：列表接口可能无视 count 返回更多（如抖音），手动 7 条口径在这里严格截断；
+    # top_n<=0 表示全量（scope=initial），不截断。
+    if top_n and len(posts_data) > top_n:
+        posts_data = posts_data[: int(top_n)]
     if posts_data:
         _job_progress(db, job_id, total=len(posts_data), note=f"{label}：拉取到 {len(posts_data)} 条作品")
 
