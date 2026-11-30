@@ -726,7 +726,7 @@ export default function CreatorsPage() {
         open={switchTo !== null}
         onOpenChange={(v) => !v && setSwitchTo(null)}
         title={`切换到「${switchTo?.name}」？`}
-        description="主页/素材库/脚本/人设等整套数据都会切换到该博主"
+        description="选题/素材库/脚本/人设等整套数据都会切换到该博主"
         confirmText="切换"
         onConfirm={doSwitch}
       />

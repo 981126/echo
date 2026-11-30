@@ -629,7 +629,7 @@ export default function DraftsPage() {
                 </div>
               ) : !listOf(t.key).length ? (
                 <div className="flex h-36 items-center justify-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">
-                  {{ draft: '暂无草稿，新建或从主页灵感生成', used: '暂无待制作（点草稿的「采用」会进这里）', done: '暂无完成', archived: '废稿箱是空的' }[t.key]}
+                  {{ draft: '暂无草稿，新建或从选题灵感生成', used: '暂无待制作（点草稿的「采用」会进这里）', done: '暂无完成', archived: '废稿箱是空的' }[t.key]}
                 </div>
               ) : (
                 <div className="flex items-start gap-3">
