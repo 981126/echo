@@ -64,7 +64,7 @@ def _daily_metrics_job() -> None:
 def _platform_sync_job(slot: str = "") -> None:
     """每日两轮平台数据同步（06:00/17:00，配置 ECHO_PLATFORM_SYNC_TIMES；R-109）。
 
-    主博主 + 全部对标博主统一同步（每账号最新 15 条 + 下载视频 + 自动转写），
+    主博主 + 全部对标博主统一同步（每账号最新 7 条 + 下载视频 + 自动转写，R-273），
     同步完成后自动触发一次「重新对标」（refetch=False，不重复拉取 TikHub）。
     R-268：入队前用 `app_kv` 唯一键抢占「当天 + 时段」，多实例同时触发也只跑一次。
     """

@@ -398,7 +398,7 @@ def _start_sync(payload: dict, scope: str = "daily"):
 
 @router.post("/sync", response_model=dict)
 def trigger_sync(payload: SyncRequest, db: Session = Depends(get_db)):
-    """手动同步：initial=首次全量；daily=top20（R-070）；weekly=对标每周；可限定 account/creator。"""
+    """手动同步：initial=首次全量；daily=最新 7 条（R-272/R-273）；weekly=对标每周；可限定 account/creator。"""
     # R-135：相同 scope/账号/博主的同步已在排队或执行中 → 拒绝重复入队（连点会重复拉 TikHub + 重复下载）
     from ..models.task import BackgroundTask
 

@@ -1184,8 +1184,8 @@ def run_sync(
     job: SyncJob | None = None,
 ) -> dict:
     """手动/定时同步入口：
-    - scope=daily：默认 top15（R-085 定 10，R-086 调为 15；定时同步用这个口径）；
-      手动入口由 R-272 传 top_n=7 覆盖 + 评论选题采集；
+    - scope=daily：默认最新 7 条（R-272 手动入口、R-273 定时同步统一；R-085/R-086 原 10/15 已收敛）；
+      调用方可传 top_n 覆盖 + 评论选题采集；
       with_media=True 时同步后对前 N 条做视频下载+自动转写（R-085）
     - scope=initial：指定主博主（或当前）全部账号首次全量
     - scope=weekly：对标账号周同步
@@ -1221,7 +1221,9 @@ def run_sync(
             job = _log_job(db, "initial" if scope == "initial" else "daily", scope, creator_id=owner.id)
 
     try:
-        per_owner = int(top_n if top_n is not None else (0 if scope == "initial" else (3 if scope == "weekly" else 15)))
+        per_owner = int(
+            top_n if top_n is not None else (0 if scope == "initial" else (3 if scope == "weekly" else SYNC_TOP_N))
+        )
         assert owner is not None
         # R-093：daily 带媒体时改“逐素材队列”（发现即入队+素材库动画），评论也由队列逐条采集
         queue_mode = bool(with_media and scope == "daily")
@@ -2117,10 +2119,10 @@ def _enabled_account_count(db: Session, creator_id: int) -> int:
     )
 
 
-MANUAL_SYNC_TOP_N = 7  # R-272：手动同步（账号/博主/全部博主）只取最新 7 条；定时同步仍走 run_sync 默认 15
+SYNC_TOP_N = 7  # R-272/R-273：手动与定时 daily 同步统一只取最新 7 条（weekly 仍 3、initial 仍全量）
 
 
-def enqueue_all_top15_sync(db: Session, owner: Creator, *, top_n: int = MANUAL_SYNC_TOP_N) -> dict:
+def enqueue_all_top15_sync(db: Session, owner: Creator, *, top_n: int = SYNC_TOP_N) -> dict:
     """R-162/R-272：把「当前主博主 + 其全部对标博主」的同步任务写入队列（每个博主一条）。
 
     R-272：手动入口只取最新 `top_n`（默认 7）条；定时同步不经过这里，仍按 15。
@@ -2258,7 +2260,7 @@ def run_all_top15_sync(db: Session, owner: Creator, entries: list[dict], update=
                     s.commit()
                     publish("task.update", {"id": task_id, "status": "running", "progress": task_row.progress or 5, "note": "同步中…", "payload": {"creator_id": creator_id}})
             try:
-                entry_top_n = int(entry.get("top_n") or MANUAL_SYNC_TOP_N)
+                entry_top_n = int(entry.get("top_n") or SYNC_TOP_N)
                 sync_res = run_sync(
                     s, scope="daily", creator_id=creator_id, with_media=True, job=job, top_n=entry_top_n
                 )
@@ -2417,7 +2419,7 @@ def release_daily_sync_slot(db: Session, slot: str) -> None:
 def run_daily_sync_all(db: Session) -> dict:
     """R-109：每日定时两轮（06:00/17:00）统一同步——主博主 + 全部对标博主。
 
-    主博主与对标博主同规格：每账号最新 15 条 + 下载视频 + 自动转写
+    主博主与对标博主同规格：每账号最新 7 条（R-273）+ 下载视频 + 自动转写
     （已下载/已转写自动跳过，不重复花 ASR 钱）；同步完成后自动触发一次
     「重新对标」（refetch=False：不重复拉取 TikHub，只基于刚同步的数据重算
     前3+最新/补齐极个别缺转写）。R-240 M9：同行播放量补采不再阻塞本任务，
@@ -2437,8 +2439,14 @@ def run_daily_sync_all(db: Session) -> dict:
     def _sync_one(creator_id: int | None) -> dict:
         s = new_session()
         try:
-            # 主博主与对标同规格（daily：15 条 + 评论 + 缺视频下载/转写，已下载/已转写跳过）
-            return run_sync(s, scope="daily", creator_id=(None if creator_id is None else int(creator_id)), with_media=True)
+            # 主博主与对标同规格（daily：7 条 + 评论 + 缺视频下载/转写，已下载/已转写跳过）
+            return run_sync(
+                s,
+                scope="daily",
+                creator_id=(None if creator_id is None else int(creator_id)),
+                with_media=True,
+                top_n=SYNC_TOP_N,
+            )
         finally:
             s.close()
 
