@@ -16,7 +16,7 @@ class NotificationOut(BaseModel):
     status: str
     title: str = ""
     message: str = ""
-    target: str = "/home"
+    target: str = "/topics"
     read: bool = False
     created_at: datetime
 

@@ -23,7 +23,7 @@ export default function LoginPage() {
     try {
       setToken(token)
       await apiJson('/api/notifications/unread-count') // 验证 token 有效
-      navigate('/home', { replace: true })
+      navigate('/dashboard', { replace: true })
     } catch {
       setError('令牌无效，请检查后重试')
       setLoading(false)

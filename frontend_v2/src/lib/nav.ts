@@ -24,7 +24,7 @@ export interface NavItem {
 
 /** 底部 Tab 一级入口（作者 2026-09-30 定型，顺序即 Tab 顺序） */
 export const PRIMARY_NAV: NavItem[] = [
-  { to: '/home', label: '选题', icon: LayoutDashboard },
+  { to: '/topics', label: '选题', icon: LayoutDashboard },
   { to: '/videos', label: '素材库', shortLabel: '素材库', icon: Clapperboard },
   { to: '/drafts', label: '脚本工作台', shortLabel: '脚本', icon: PenLine },
   { to: '/inspiration', label: '灵感随手记', shortLabel: '灵感', icon: NotebookPen },
@@ -42,7 +42,7 @@ export const MORE_NAV: NavItem[] = [
 /** 桌面侧栏 11 项（保持改造前顺序与视觉不变） */
 export const SIDEBAR_NAV: NavItem[] = [
   { to: '/dashboard', label: '数据看板', icon: ChartNoAxesCombined },
-  { to: '/home', label: '选题', icon: LayoutDashboard },
+  { to: '/topics', label: '选题', icon: LayoutDashboard },
   { to: '/videos', label: '素材库', icon: Clapperboard },
   { to: '/video-review', label: '视频复盘', icon: BarChart3 },
   { to: '/drafts', label: '脚本工作台', icon: PenLine },

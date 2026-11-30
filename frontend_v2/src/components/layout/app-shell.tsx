@@ -15,7 +15,7 @@ import { useMediaQuery } from '@/hooks/use-media-query'
 import { pageTransition, pageVariants, pageVariantsMobile } from '@/lib/motion'
 
 const TITLES: Record<string, string> = {
-  '/home': '选题',
+  '/topics': '选题',
   '/dashboard': '数据看板',
   '/videos': '素材库',
   '/video-review': '视频复盘',

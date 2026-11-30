@@ -25,7 +25,7 @@ def _alert(kind: str, title: str, detail: str) -> None:
     try:
         from .tasks import push_notification
 
-        push_notification(db, kind=kind, status="failed", title=title, message=detail[:200], target="/home")
+        push_notification(db, kind=kind, status="failed", title=title, message=detail[:200], target="/topics")
     except Exception:  # noqa: BLE001 通知失败不能影响主流程
         db.rollback()
         log.exception("定时任务失败通知写入失败")
@@ -215,7 +215,7 @@ def _weekly_ideas_job() -> None:
             status="done",
             title=f"本周灵感补给：{total} 个选题",
             message=message,
-            target="/home",
+            target="/topics",
         )
         try:
             from .services import notify

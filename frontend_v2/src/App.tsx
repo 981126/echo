@@ -8,7 +8,7 @@ import { getToken } from '@/lib/token'
 import { Skeleton } from '@/components/ui/skeleton'
 
 const LoginPage = lazy(() => import('@/pages/login'))
-const HomePage = lazy(() => import('@/pages/home'))
+const TopicsPage = lazy(() => import('@/pages/topics'))
 const DashboardPage = lazy(() => import('@/pages/dashboard'))
 const VideosPage = lazy(() => import('@/pages/videos'))
 const VideoReviewPage = lazy(() => import('@/pages/video-review'))
@@ -66,8 +66,8 @@ const router = createHashRouter([
       </RequireAuth>
     ),
     children: [
-      { index: true, element: <Navigate to="/home" replace /> },
-      { path: 'home', element: <Page><HomePage /></Page> },
+      { index: true, element: <Navigate to="/dashboard" replace /> },
+      { path: 'topics', element: <Page><TopicsPage /></Page> },
       { path: 'dashboard', element: <Page><DashboardPage /></Page> },
       { path: 'videos', element: <Page><VideosPage /></Page> },
       { path: 'video-review', element: <Page><VideoReviewPage /></Page> },
@@ -78,7 +78,7 @@ const router = createHashRouter([
       { path: 'persona', element: <Page><PersonaPage /></Page> },
       { path: 'prompts', element: <Page><PromptsPage /></Page> },
       { path: 'chat', element: <Page><ChatPage /></Page> },
-      { path: '*', element: <Navigate to="/home" replace /> }
+      { path: '*', element: <Navigate to="/dashboard" replace /> }
     ]
   }
 ])

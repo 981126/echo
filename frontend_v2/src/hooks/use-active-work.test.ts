@@ -10,13 +10,13 @@ describe('进行中任务映射（R-202）', () => {
       progress: 130,
       note: '找缺口选题中',
       label: '缺口选题',
-      target: '/home',
+      target: '/topics',
       payload: '{"limit":6}'
     })
     expect(item.key).toBe('task:7')
     expect(item.source).toBe('task')
     expect(item.label).toBe('缺口选题')
-    expect(item.target).toBe('/home')
+    expect(item.target).toBe('/topics')
     expect(item.progress).toBe(100) // 钳制
     expect(item.payload).toEqual({ limit: 6 })
   })

@@ -1,5 +1,12 @@
 # 变更记录
 
+## [调整] 2026-11-30 — 选题页代码/路由改名，系统默认打开数据看板
+
+- **改名**：`pages/home.tsx` → `pages/topics.tsx`、`HomePage` → `TopicsPage`、路由 `/#/home` → `/#/topics`；侧栏/移动 Tab/顶栏标题同步。
+- **默认落地**：打开系统、登录成功、未知路径都进入 `/#/dashboard`（侧栏第一个菜单数据看板）。
+- **通知跳转**：后端 `notifications.target` 默认值与 `task_target` 兜底改为 `/topics`；历史 `/home` 记录由前端兜底落到数据看板，无迁移。
+- **验证**：Playwright 根路径→数据看板、`/#/topics` 选题页、侧栏链接 `#/topics`、旧 `/#/home` 兜底，0 console error；`scripts/verify.sh` 全绿。
+
 ## [调整] 2026-11-30 — 数据看板移到菜单第一位，主页改名「选题」
 
 - **侧栏**：第一项改为「数据看板」，第二项为「选题」（原「主页」），其余 9 项顺序不变。

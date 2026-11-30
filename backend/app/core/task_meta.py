@@ -75,7 +75,7 @@ def target(kind: str, payload: dict | None = None, result=None) -> str:
     if kind == "prompt_refresh_hint":
         return "/prompts?key=author_write"
     if kind == "daily_pipeline":
-        return "/home"
+        return "/topics"
     if kind == "diff_analysis":
         return f"/drafts?id={payload.get('draft_id', '')}"
     if kind == "feedback_analysis":
@@ -89,7 +89,7 @@ def target(kind: str, payload: dict | None = None, result=None) -> str:
     if kind in ("benchmark_rerun", "benchmark_prepare", "benchmark_analyze", "benchmark_rewrite"):
         return "/benchmark"
     if kind in ("opportunity_clusters", "opportunity_weekly", "opportunity_gap", "hot_refresh", "publish_backfill"):
-        return "/home"
+        return "/topics"
     if kind == "draft_suggest_meta":
         return f"/drafts?id={payload.get('draft_id', '')}"
     if kind == "model_selfcheck":
@@ -102,4 +102,4 @@ def target(kind: str, payload: dict | None = None, result=None) -> str:
         return "/drafts"
     if kind == "douyin_review_references":
         return "/video-review"
-    return "/home"
+    return "/topics"

@@ -3462,7 +3462,7 @@ export interface components {
             message: string;
             /**
              * Target
-             * @default /home
+             * @default /topics
              */
             target: string;
             /**

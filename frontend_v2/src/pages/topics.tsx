@@ -73,7 +73,7 @@ const TIER_LABEL: Record<string, { label: string; variant: 'success' | 'warning'
   external: { label: '外部机会', variant: 'secondary' }
 }
 
-export default function HomePage() {
+export default function TopicsPage() {
   const navigate = useNavigate()
   const qc = useQueryClient()
   const [sourceTab, setSourceTab] = useState('all')
