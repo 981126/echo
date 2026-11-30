@@ -24,6 +24,12 @@ def _target(kind: str, payload: dict, result) -> str:
 def _notify(db, *, kind: str, payload: dict, status: str, result=None, error: str = "") -> None:
     label = KIND_LABELS.get(kind, kind)
     result_status = str(result.get("status") or "") if isinstance(result, dict) else ""
+    # R-275：作者改稿学习在没有可学内容（删除/归档未改过的稿、无评价）时返回 skipped，
+    # 这类空跑不发「作者改稿学习完成」通知，避免删除草稿后通知台刷无效消息。
+    if status == "done" and kind == "generation_feedback":
+        created = int(result.get("created") or 0) if isinstance(result, dict) else 0
+        if not created:
+            return
     if status == "done" and result_status in {"needs_input", "needs_review"}:
         title = f"{label}待补信息" if result_status == "needs_input" else f"{label}待作者修改"
         message = str(result.get("message") or title)[:240]
