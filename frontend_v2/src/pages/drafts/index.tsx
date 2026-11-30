@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AnimatePresence, motion, type Variants } from 'framer-motion'
-import { Plus, Trash2, PenLine, LoaderCircle } from 'lucide-react'
+import { Plus, Trash2, PenLine, LoaderCircle, CheckSquare } from 'lucide-react'
 import { apiJson } from '@/api/client'
 import { useMediaQuery } from '@/hooks/use-media-query'
 import { fmtDate, fmtNum } from '@/lib/format'
@@ -12,6 +12,7 @@ import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { Checkbox } from '@/components/ui/checkbox'
 import { toast } from '@/components/ui/toaster'
 import { DraftAiStatus } from './draft-ai-status'
 import { EMPTY_DRAFT, type DraftEditState } from './edit-state'
@@ -102,6 +103,8 @@ interface FeedbackUI {
 /** 卡片上的操作回调（R-173：DraftTile/Actions 提到模块作用域，靠 handlers 传参） */
 interface TileHandlers {
   open: (d: Draft) => void
+  selectMode: boolean
+  toggleSelect: (d: Draft) => void
   setStatus: (d: Draft, status: Status, msg: string) => void
   remove: (d: Draft) => void
   toggleFeedback: (d: Draft) => void
@@ -146,13 +149,15 @@ function DraftTile({
   index,
   busy,
   fb,
-  h
+  h,
+  selected
 }: {
   d: Draft
   index: number
   busy: boolean
   fb: FeedbackUI | undefined
   h: TileHandlers
+  selected: boolean
 }) {
   const info = modelInfo(d)
   // R-207：红线才是硬问题（标红）；口癖/高频词覆盖率只做诊断（微标，不阻断）
@@ -167,10 +172,24 @@ function DraftTile({
       animate="animate"
       exit={{ opacity: 0, scale: 0.96, transition: { duration: 0.16, ease: EASE_OUT_EXPO } }}
       transition={{ layout: { duration: 0.26, ease: EASE_OUT_EXPO }, duration: 0.26, ease: EASE_OUT_EXPO }}
-      onClick={() => h.open(d)}
-      className="group cursor-pointer rounded-lg border border-border bg-card p-4 shadow-[var(--shadow-card)] transition-colors hover:border-accent/40"
+      onClick={() => (h.selectMode ? h.toggleSelect(d) : h.open(d))}
+      className={`group relative cursor-pointer rounded-lg border bg-card p-4 shadow-[var(--shadow-card)] transition-colors hover:border-accent/40 ${
+        selected ? 'border-accent ring-2 ring-accent/50' : 'border-border'
+      }`}
     >
-      <div className="flex items-start gap-2">
+      {h.selectMode && (
+        <div
+          className="absolute right-2 top-2 z-10 rounded-md bg-background/90 p-1 shadow-sm"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <Checkbox
+            checked={selected}
+            onCheckedChange={() => h.toggleSelect(d)}
+            className="border-muted-foreground/50 data-[state=checked]:border-accent"
+          />
+        </div>
+      )}
+      <div className={`flex items-start gap-2 ${h.selectMode ? 'pr-8' : ''}`}>
         <h3 className="line-clamp-2 flex-1 text-[14px] font-semibold leading-snug">{d.title || '（无标题）'}</h3>
         {/* R-210：纯手写（AI 从未参与）标 */}
         {!!d.pure_manual && (
@@ -238,9 +257,11 @@ function DraftTile({
           )}
         </div>
       )}
-      <div className="mt-3">
-        <Actions d={d} busy={busy} h={h} />
-      </div>
+      {!h.selectMode && (
+        <div className="mt-3">
+          <Actions d={d} busy={busy} h={h} />
+        </div>
+      )}
       {/* R-211：记反馈（文本评价，AI 在完成/不采用时结合评价学习）；星级/四维/快速反馈已下线 */}
       <div className="mt-2 border-t border-border pt-2" onClick={(e) => e.stopPropagation()}>
         <button
@@ -301,6 +322,11 @@ export default function DraftsPage() {
   const [deleting, setDeleting] = useState(false)
   const [fbMap, setFbMap] = useState<Record<number, FeedbackUI>>({})
   const [busyId, setBusyId] = useState(0)
+  // R-274：多选批量操作（草稿/待制作/完成/废稿四个 tab 共用）
+  const [selectMode, setSelectMode] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
+  const [bulkBusy, setBulkBusy] = useState(false)
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false)
 
   // R-243：空闲预取编辑器 chunk（不支持 requestIdleCallback 则 1.2s 后 setTimeout）。
   // 只预取模块、不挂载组件；未打开编辑器前不阻塞首屏。
@@ -332,6 +358,61 @@ export default function DraftsPage() {
   // R-258：瀑布流列数 + 按「tab + 草稿 id」稳定的分列结果
   const columnCount = useColumnCount()
   const draftColumns = useDraftColumns(drafts, columnCount)
+
+  function toggleSelect(d: Draft) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(d.id)) next.delete(d.id)
+      else next.add(d.id)
+      return next
+    })
+  }
+
+  function selectAllInTab() {
+    setSelectedIds(new Set(listOf(tab).map((d) => d.id)))
+  }
+
+  /** 批量请求按 6 个一组串行，避免一次打满后端连接池 */
+  async function patchDrafts(ids: number[], body: Record<string, unknown>) {
+    for (let i = 0; i < ids.length; i += 6) {
+      await Promise.all(
+        ids.slice(i, i + 6).map((id) => apiJson(`/api/drafts/${id}`, { method: 'PATCH', body: JSON.stringify(body) }))
+      )
+    }
+  }
+
+  async function bulkSetStatus(status: Status, msg: string) {
+    const ids = [...selectedIds]
+    if (!ids.length) return
+    setBulkBusy(true)
+    try {
+      await patchDrafts(ids, { status })
+      toast.success(`${msg}（${ids.length} 篇）`)
+      setSelectedIds(new Set())
+      qc.invalidateQueries({ queryKey: ['drafts'] })
+    } catch (e) {
+      toast.error((e as Error).message)
+    } finally {
+      setBulkBusy(false)
+    }
+  }
+
+  async function bulkDelete() {
+    const ids = [...selectedIds]
+    if (!ids.length) return
+    setBulkBusy(true)
+    try {
+      await patchDrafts(ids, { status: 'deleted' })
+      toast.success(`已删除 ${ids.length} 篇`)
+      setBulkDeleteOpen(false)
+      setSelectedIds(new Set())
+      qc.invalidateQueries({ queryKey: ['drafts'] })
+    } catch (e) {
+      toast.error((e as Error).message)
+    } finally {
+      setBulkBusy(false)
+    }
+  }
 
   // 深链 ?id=
   useEffect(() => {
@@ -438,6 +519,8 @@ export default function DraftsPage() {
   const handlers: TileHandlers = {
     open,
     setStatus,
+    selectMode,
+    toggleSelect,
     remove: setDeleteDraft,
     toggleFeedback,
     setFeedbackText,
@@ -450,11 +533,80 @@ export default function DraftsPage() {
         <Button size="sm" onClick={createDraft}>
           <Plus className="h-3.5 w-3.5" /> 新建草稿
         </Button>
+        <Button
+          size="sm"
+          variant={selectMode ? 'secondary' : 'outline'}
+          onClick={() => {
+            setSelectMode((v) => !v)
+            setSelectedIds(new Set())
+          }}
+        >
+          <CheckSquare className="h-3.5 w-3.5" /> {selectMode ? '退出多选' : '多选'}
+        </Button>
         <span className="text-xs text-muted-foreground">完成 = 好 / 不采用 = 差，会触发 AI 复盘学习；记反馈可写下你的评价</span>
       </motion.div>
 
+      {selectMode && (
+        <motion.div
+          variants={itemVariants}
+          className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2"
+        >
+          <span className="text-xs text-muted-foreground">已选 {selectedIds.size} 篇</span>
+          <Button size="sm" variant="ghost" onClick={selectAllInTab}>
+            全选本页
+          </Button>
+          <Button size="sm" variant="ghost" disabled={!selectedIds.size} onClick={() => setSelectedIds(new Set())}>
+            清空
+          </Button>
+          <span className="mx-1 h-4 w-px bg-border" />
+          {tab === 'draft' && (
+            <>
+              <Button size="sm" variant="secondary" disabled={!selectedIds.size || bulkBusy} onClick={() => bulkSetStatus('used', '已采用')}>
+                采用
+              </Button>
+              <Button size="sm" variant="secondary" disabled={!selectedIds.size || bulkBusy} onClick={() => bulkSetStatus('archived', '已移入废稿')}>
+                不采用
+              </Button>
+            </>
+          )}
+          {tab === 'used' && (
+            <>
+              <Button size="sm" disabled={!selectedIds.size || bulkBusy} onClick={() => bulkSetStatus('done', '已完成')}>
+                完成
+              </Button>
+              <Button size="sm" variant="secondary" disabled={!selectedIds.size || bulkBusy} onClick={() => bulkSetStatus('draft', '已退回草稿')}>
+                退回草稿
+              </Button>
+              <Button size="sm" variant="secondary" disabled={!selectedIds.size || bulkBusy} onClick={() => bulkSetStatus('archived', '已移入废稿')}>
+                移入废稿
+              </Button>
+            </>
+          )}
+          {tab === 'done' && (
+            <Button size="sm" variant="secondary" disabled={!selectedIds.size || bulkBusy} onClick={() => bulkSetStatus('used', '已退回待制作')}>
+              退回待制作
+            </Button>
+          )}
+          {tab === 'archived' && (
+            <Button size="sm" variant="secondary" disabled={!selectedIds.size || bulkBusy} onClick={() => bulkSetStatus('draft', '已恢复为草稿')}>
+              恢复为草稿
+            </Button>
+          )}
+          <Button size="sm" variant="destructive" disabled={!selectedIds.size || bulkBusy} onClick={() => setBulkDeleteOpen(true)}>
+            删除
+          </Button>
+          {bulkBusy && <LoaderCircle className="h-3.5 w-3.5 animate-spin text-accent" />}
+        </motion.div>
+      )}
+
       <motion.div variants={itemVariants}>
-        <Tabs value={tab} onValueChange={(v) => setTab(v as Status)}>
+        <Tabs
+          value={tab}
+          onValueChange={(v) => {
+            setTab(v as Status)
+            setSelectedIds(new Set())
+          }}
+        >
           <TabsList>
             {STATUS_TABS.map((t) => (
               <TabsTrigger key={t.key} value={t.key}>
@@ -492,6 +644,7 @@ export default function DraftsPage() {
                             busy={busyId === d.id}
                             fb={fbMap[d.id]}
                             h={handlers}
+                            selected={selectedIds.has(d.id)}
                           />
                         ))}
                       </AnimatePresence>
@@ -526,6 +679,17 @@ export default function DraftsPage() {
           />
         </Suspense>
       )}
+
+      <ConfirmDialog
+        open={bulkDeleteOpen}
+        onOpenChange={setBulkDeleteOpen}
+        title={`删除选中的 ${selectedIds.size} 篇草稿？`}
+        description="逻辑删除后任何 tab 都不可见"
+        confirmText="删除"
+        destructive
+        loading={bulkBusy}
+        onConfirm={bulkDelete}
+      />
 
       <ConfirmDialog
         open={deleteDraft !== null}
