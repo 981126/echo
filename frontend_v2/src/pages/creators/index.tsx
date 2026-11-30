@@ -146,10 +146,10 @@ function CreatorBlock({
           {!benchmark && c.is_current && (
             <Button size="sm" variant="secondary" onClick={h.onSyncAll} disabled={syncingAll}>
               {syncingAll ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-              同步所有博主前15条
+              同步所有博主前7条
             </Button>
           )}
-          <Button size="sm" variant="outline" disabled={running} onClick={() => h.onSync({ scope: 'daily', creator_id: c.id })}>
+          <Button size="sm" variant="outline" disabled={running} onClick={() => h.onSync({ scope: 'daily', creator_id: c.id, top_n: 7 })}>
             {running ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
             同步
           </Button>
@@ -199,7 +199,7 @@ function CreatorBlock({
             key={a.id}
             account={a}
             syncing={running || a.sync_status === 'running'}
-            onSync={(acc) => h.onSync({ scope: 'daily', account_id: acc.id, creator_id: c.id })}
+            onSync={(acc) => h.onSync({ scope: 'daily', account_id: acc.id, creator_id: c.id, top_n: 7 })}
             onPosts={h.onPosts}
             onEdit={(acc) => h.onEditAccount(c, acc)}
             onRemove={h.onRemoveAccount}

@@ -431,7 +431,7 @@ def trigger_sync(payload: SyncRequest, db: Session = Depends(get_db)):
 
 @router.post("/sync-all", response_model=dict)
 def trigger_sync_all(db: Session = Depends(get_db)):
-    """R-162：一键同步当前主博主 + 其全部对标博主最新15条（daily 同口径）。
+    """R-162/R-272：一键同步当前主博主 + 其全部对标博主最新 7 条（手动入口口径）。
 
     点击后为每个博主入队一条任务并预置同步记录（前端所有卡片立即可见动画），
     由**一个后台消费者按队列顺序逐个消费**；运行中的博主跳过并汇总。完成后自动重新对标。

@@ -1180,7 +1180,8 @@ def run_sync(
     job: SyncJob | None = None,
 ) -> dict:
     """手动/定时同步入口：
-    - scope=daily：当前主博主全部启用账号 top15（R-085 定 10，R-086 调为 15）+ 评论选题采集；
+    - scope=daily：默认 top15（R-085 定 10，R-086 调为 15；定时同步用这个口径）；
+      手动入口由 R-272 传 top_n=7 覆盖 + 评论选题采集；
       with_media=True 时同步后对前 N 条做视频下载+自动转写（R-085）
     - scope=initial：指定主博主（或当前）全部账号首次全量
     - scope=weekly：对标账号周同步
@@ -2112,8 +2113,13 @@ def _enabled_account_count(db: Session, creator_id: int) -> int:
     )
 
 
-def enqueue_all_top15_sync(db: Session, owner: Creator) -> dict:
-    """R-162：把「当前主博主 + 其全部对标博主」的前15条同步任务写入队列（每个博主一条）。
+MANUAL_SYNC_TOP_N = 7  # R-272：手动同步（账号/博主/全部博主）只取最新 7 条；定时同步仍走 run_sync 默认 15
+
+
+def enqueue_all_top15_sync(db: Session, owner: Creator, *, top_n: int = MANUAL_SYNC_TOP_N) -> dict:
+    """R-162/R-272：把「当前主博主 + 其全部对标博主」的同步任务写入队列（每个博主一条）。
+
+    R-272：手动入口只取最新 `top_n`（默认 7）条；定时同步不经过这里，仍按 15。
 
     - 已有 platform_sync pending/running 的博主（含无启用账号者）跳过，汇总在 skipped；
     - 为每个入队博主**预置一条 running 的 SyncJob**（阶段「排队中…」），
@@ -2143,12 +2149,14 @@ def enqueue_all_top15_sync(db: Session, owner: Creator) -> dict:
         row = BackgroundTask(
             kind="platform_sync",
             status="pending",
-            payload=json.dumps({"scope": "daily", "creator_id": c.id, "queued": True}, ensure_ascii=False),
+            payload=json.dumps(
+                {"scope": "daily", "creator_id": c.id, "queued": True, "top_n": top_n}, ensure_ascii=False
+            ),
         )
         db.add(row)
         db.commit()
         db.refresh(row)
-        entries.append({"task_id": row.id, "creator_id": c.id, "job_id": job.id, "name": name})
+        entries.append({"task_id": row.id, "creator_id": c.id, "job_id": job.id, "name": name, "top_n": top_n})
     return {"entries": entries, "skipped": skipped, "total": len(creators)}
 
 
@@ -2246,7 +2254,10 @@ def run_all_top15_sync(db: Session, owner: Creator, entries: list[dict], update=
                     s.commit()
                     publish("task.update", {"id": task_id, "status": "running", "progress": task_row.progress or 5, "note": "同步中…", "payload": {"creator_id": creator_id}})
             try:
-                sync_res = run_sync(s, scope="daily", creator_id=creator_id, with_media=True, job=job)
+                entry_top_n = int(entry.get("top_n") or MANUAL_SYNC_TOP_N)
+                sync_res = run_sync(
+                    s, scope="daily", creator_id=creator_id, with_media=True, job=job, top_n=entry_top_n
+                )
             except BudgetExceeded as exc:  # 预算耗尽：取消后续
                 s.rollback()
                 _fail_creator_task(s, task_id, str(exc))

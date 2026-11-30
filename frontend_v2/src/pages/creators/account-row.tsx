@@ -140,7 +140,7 @@ export function AccountRow({
               </Button>
             </span>
           </TooltipTrigger>
-          <TooltipContent>同步前15条（含评论/下载/转写）</TooltipContent>
+          <TooltipContent>同步前7条（含评论/下载/转写）</TooltipContent>
         </Tooltip>
         <Button variant="ghost" size="sm" onClick={() => onPosts(account)}>
           <ListVideo className="h-3.5 w-3.5" /> 作品
