@@ -559,6 +559,18 @@ PROMPT_SPECS: list[PromptSpec] = [
         ("app.services.draft_meta_suggest", "SUGGEST_META_SYSTEM"),
         llm_feature="draft_meta",
     ),
+    _s(
+        2,
+        "draft_selection_rewrite",
+        "选中段落改写/扩写",
+        "draft_meta",
+        "把作者在专注写作里选中的一段口播文字按本人语气改写或扩写：只输出这一段，长度有上限，"
+        "不新增原文没有的事实、数字、机构与结论。",
+        "脚本工作台专注写作（POST /api/drafts/rewrite-selection）",
+        "app/services/draft_selection_rewrite.py · SELECTION_REWRITE_SYSTEM",
+        ("app.services.draft_selection_rewrite", "SELECTION_REWRITE_SYSTEM"),
+        llm_feature="draft_meta",
+    ),
     # ---------- 模块 13｜提示词优化 ----------
     _s(
         1,

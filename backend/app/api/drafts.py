@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -14,8 +15,10 @@ from ..models.draft import Draft
 from ..models.draft_version import DraftVersion
 from ..schemas.draft import DraftCreate, DraftOut, DraftPublishIn, DraftUpdate
 from ..services import draft_flow, draft_status
+from ..services.llm import LLMError
 from ..services.creator_service import current_creator_id
 from ..services.draft_meta_suggest import suggest_meta_task
+from ..services.draft_selection_rewrite import rewrite_selection_text
 from ..services.draft_versions import (
     AI_SOURCES,
     finalize_version,
@@ -71,6 +74,38 @@ def generate_async(payload: GenerateIn, db: Session = Depends(get_db)):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"task_id": task_id, "draft_id": draft_id, "run_id": run_id}
+
+
+class RewriteSelectionIn(BaseModel):
+    """R-278：选中段落改写/扩写（不依赖草稿 id，新稿未落库也能用）。"""
+
+    text: str = Field(default="", max_length=4000)
+    before: str = Field(default="", max_length=4000)
+    after: str = Field(default="", max_length=4000)
+    title: str = Field(default="", max_length=200)
+    mode: Literal["rewrite", "expand"] = "rewrite"
+
+
+@router.post("/rewrite-selection", response_model=dict)
+def rewrite_selection(payload: RewriteSelectionIn, db: Session = Depends(get_db)):
+    """R-278：把选中的一段按作者口吻改写/扩写；只返回文本，不落库。"""
+    text = (payload.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="选中内容不能为空")
+    if len(text) > 2000:
+        raise HTTPException(status_code=422, detail="选中内容过长（最多 2000 字），请分段选择")
+    try:
+        out = rewrite_selection_text(
+            db,
+            text=text,
+            before=payload.before,
+            after=payload.after,
+            title=payload.title,
+            mode=payload.mode,
+        )
+    except LLMError:
+        raise HTTPException(status_code=502, detail="AI 改写失败，请重试") from None
+    return {"text": out}
 
 
 @router.post("/{draft_id}/suggest-meta", response_model=dict)

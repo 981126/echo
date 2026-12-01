@@ -130,6 +130,17 @@ body {
   line-height: 1.75;
   outline: none;
 }
+.focus-writer .script-editor-content .ProseMirror {
+  min-height: 55vh;
+  max-height: none;
+  overflow: visible;
+  padding: 0;
+  font-size: var(--writer-font-size, 18px);
+  line-height: var(--writer-line-height, 1.8);
+}
+.focus-writer .script-editor-content .ProseMirror p {
+  margin: 0.75em 0;
+}
 .script-editor-content .ProseMirror p.is-editor-empty:first-child::before {
   content: attr(data-placeholder);
   float: left;

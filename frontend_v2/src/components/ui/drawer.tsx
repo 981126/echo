@@ -15,13 +15,19 @@ export function Drawer({
   onOpenChange,
   children,
   className,
-  width = 'min(680px, 96vw)'
+  width = 'min(680px, 96vw)',
+  showClose = true,
+  escToClose = true
 }: {
   open: boolean
   onOpenChange: (v: boolean) => void
   children: React.ReactNode
   className?: string
   width?: string
+  /** R-278：专注写作时隐藏右上角关闭按钮（用顶栏「退出专注」） */
+  showClose?: boolean
+  /** R-278：专注写作时由内层接管 Esc（AI 面板 → 作品信息 → 退出专注） */
+  escToClose?: boolean
 }) {
   const [mounted, setMounted] = React.useState(open)
 
@@ -37,13 +43,13 @@ export function Drawer({
   }, [open])
 
   React.useEffect(() => {
-    if (!open) return
+    if (!open || !escToClose) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onOpenChange(false)
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open, onOpenChange])
+  }, [open, escToClose, onOpenChange])
 
   if (!mounted) return null
 
@@ -70,16 +76,19 @@ export function Drawer({
           className
         )}
         role="dialog"
+        data-echo-drawer="true"
         aria-modal="true"
         aria-hidden={!open}
       >
-        <button
-          onClick={() => onOpenChange(false)}
-          className="pressable absolute right-2 top-2 z-10 flex h-11 w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground md:right-3 md:top-3 md:h-auto md:w-auto md:p-1.5 cursor-pointer"
-          aria-label="关闭"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        {showClose && (
+          <button
+            onClick={() => onOpenChange(false)}
+            className="pressable absolute right-2 top-2 z-10 flex h-11 w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground md:right-3 md:top-3 md:h-auto md:w-auto md:p-1.5 cursor-pointer"
+            aria-label="关闭"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        )}
         {children}
       </motion.div>
     </>,

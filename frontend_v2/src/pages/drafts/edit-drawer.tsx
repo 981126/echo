@@ -13,12 +13,10 @@ import {
   MessageSquare,
   RotateCcw,
   Cpu,
-  CloudCheck,
-  CloudUpload,
   CloudOff,
-  CircleAlert,
   Captions,
   Sparkles,
+  Maximize2
 } from 'lucide-react'
 import MarkdownIt from 'markdown-it'
 import { apiJson } from '@/api/client'
@@ -28,16 +26,16 @@ import { fmtDate, fmtTime } from '@/lib/format'
 import { Drawer, DrawerHeader, DrawerTitle, DrawerBody, DrawerFooter } from '@/components/ui/drawer'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Badge } from '@/components/ui/badge'
 import { Select, SelectValue, SelectTrigger, SelectContent, SelectItem } from '@/components/ui/select'
-import { CreatableSelect } from '@/components/ui/creatable-select'
-import { CreatableMultiSelect } from '@/components/ui/creatable-multi-select'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { toast } from '@/components/ui/toaster'
 import { ScriptEditor } from './script-editor'
+import { FocusWriter } from './focus-writer'
+import { DraftMetaForm } from './draft-meta-form'
+import { SaveStatus } from './draft-save-status'
 import { ErrorBoundary } from '@/components/ui/error-boundary'
 import { DraftAiStatus } from './draft-ai-status'
 import { GenerationRunPanels, type GenerationRun } from './generation-run-panels'
@@ -57,6 +55,7 @@ import {
   type DebateState,
   type Draft,
   type DraftVersion,
+  type VideoOpt,
   type Discussion
 } from './types'
 import { ThinkingDots } from '@/components/ui/thinking-dots'
@@ -86,17 +85,10 @@ export function ModelChip({ label, tone }: { label: string; tone: 'gen' | 'criti
 export type { DraftEditState } from './edit-state'
 export { EMPTY_DRAFT } from './edit-state'
 import type { DraftEditState } from './edit-state'
-import { PublishPanel } from './publish-panel'
 
 interface CheckInfo {
   ok: boolean
   issues: string[]
-}
-
-interface VideoOpt {
-  id: number
-  title: string
-  filename: string
 }
 
 /** R-243：关联素材下拉的模块级缓存（60s）——同一浏览器标签内多次开抽屉只拉一次；
@@ -190,6 +182,8 @@ export function DraftEditDrawer({
   const [suggestTaskId, setSuggestTaskId] = useState<number | null>(null)
   // R-206：tab 受控——切进「讨论」tab 时才能把最新留痕滚进视野（Radix 切 tab 会重挂 Content）
   const [tab, setTab] = useState('edit')
+  // R-278：沉浸写作（新建空白稿默认进，已有草稿由「专注写作」按钮 / ⌘⇧F 进入）
+  const [focus, setFocus] = useState(false)
   const viewportRef = useRef<HTMLDivElement>(null) // 讨论留痕的滚动视口（ScrollArea 的 Viewport）
   const atBottomRef = useRef(true) // 是否贴着最新（翻看历史时不抢滚动条）
   const lastSeenIdRef = useRef(0) // 已看到的留痕 id 游标
@@ -310,6 +304,29 @@ export function DraftEditDrawer({
     setLocalCopy(null)
   }
 
+  // R-278：每次打开决定初始模式；新建稿（draft=null）直接进专注
+  useEffect(() => {
+    if (!open) {
+      setFocus(false)
+      return
+    }
+    setFocus(draft === null)
+  }, [open, draft])
+
+  // R-278：⌘⇧F / Ctrl+Shift+F 切换专注（输入法组合中不处理）
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing) return
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault()
+        setFocus((v) => !v)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open])
+
   const id = state.id
   const discussing = debate?.state === 'running'
 
@@ -379,7 +396,8 @@ export function DraftEditDrawer({
       setDebate(null)
       return
     }
-    void refreshGenerationRun(id)
+    // R-278：新建稿（draft=null，自动保存刚建出 id）还没有生成记录，避免打一个必然 404 的预取
+    if (draft) void refreshGenerationRun(id)
     apiJson<Discussion[]>(`/api/drafts/${id}/discussions`).then(setDiscussions).catch(() => setDiscussions([]))
     apiJson<DraftVersion[]>(`/api/drafts/${id}/versions`).then((vs) => {
       setVersions(vs)
@@ -724,7 +742,41 @@ export function DraftEditDrawer({
   const evi = liveQuality ?? draft?.quality
 
   return (
-    <Drawer open={open} onOpenChange={(v) => !v && handleClose()} width="min(860px, 96vw)">
+    <Drawer
+      open={open}
+      onOpenChange={(v) => {
+        if (v) return
+        if (focus) setFocus(false)
+        else handleClose()
+      }}
+      width={focus ? '100vw' : 'min(860px, 96vw)'}
+      showClose={!focus}
+      escToClose={!focus}
+      className={focus ? 'md:border-l-0' : undefined}
+    >
+      {focus ? (
+        <FocusWriter
+          state={state}
+          setState={setState}
+          draft={draft}
+          sourceRef={sourceRef}
+          autoStatus={autoStatus}
+          autoSavedAt={autoSavedAt}
+          autoAttempt={autoAttempt}
+          localCopy={localCopy}
+          onRestoreLocalCopy={restoreLocalCopy}
+          onDropLocalCopy={dropLocalCopy}
+          discussing={discussing}
+          debateNote={debate?.note || ''}
+          videos={videos}
+          titleOptions={titleOptions}
+          coverTextOptions={coverTextOptions}
+          tagOptions={tagOptions}
+          onSaved={onSaved}
+          onExit={() => setFocus(false)}
+        />
+      ) : (
+        <>
       <DrawerHeader>
         <DrawerTitle>{id ? `草稿 #${id}` : '新建草稿'}</DrawerTitle>
         {sourceRef?.source_title && (
@@ -764,82 +816,16 @@ export function DraftEditDrawer({
             </motion.div>
           )}
         </AnimatePresence>
-        <div className="space-y-3">
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-muted-foreground">标题</label>
-              <CreatableSelect
-                value={state.title}
-                options={titleOptions}
-                onChange={(v) => setState({ ...state, title: v })}
-                placeholder="视频标题"
-              />
-            </div>
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-muted-foreground">封面字（3-8 字）</label>
-              <CreatableSelect
-                value={state.cover_text}
-                options={coverTextOptions}
-                onChange={(v) => setState({ ...state, cover_text: v })}
-                placeholder="封面字"
-              />
-            </div>
-          </div>
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-muted-foreground">关联素材视频（可选）</label>
-              <Select
-                value={state.video_id ? String(state.video_id) : 'none'}
-                onValueChange={(v) => setState({ ...state, video_id: v === 'none' ? null : Number(v) })}
-              >
-                <SelectTrigger className="h-9"><SelectValue placeholder="选择一个素材视频" /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none">不关联</SelectItem>
-                  {videos.map((v) => (
-                    <SelectItem key={v.id} value={String(v.id)}>
-                      #{v.id} {v.title || v.filename}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-muted-foreground">素材标签</label>
-              <CreatableMultiSelect
-                className="w-full"
-                options={tagOptions}
-                value={state.tagsText.split(/[,，]/).map((x) => x.trim()).filter(Boolean)}
-                onChange={(v) => setState({ ...state, tagsText: v.join(', ') })}
-                placeholder="选择或输入标签"
-              />
-            </div>
-          </div>
-          {/* R-267 发布绑定：选作品回填播放/完播/留存 */}
-          {draft && <PublishPanel draft={draft} onChanged={onSaved} />}
-          {/* R-184 发布回填：记录发布链接/平台/时间，关联素材后可看表现 */}
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-muted-foreground">发布平台（可选）</label>
-              <Select value={state.publish_platform || 'none'} onValueChange={(v) => setState({ ...state, publish_platform: v === 'none' ? '' : v })}>
-                <SelectTrigger className="h-9"><SelectValue placeholder="未发布" /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none">未发布</SelectItem>
-                  <SelectItem value="douyin">抖音</SelectItem>
-                  <SelectItem value="bilibili">B站</SelectItem>
-                  <SelectItem value="xiaohongshu">小红书</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-muted-foreground">发布链接（可选）</label>
-              <Input value={state.publish_url} onChange={(e) => setState({ ...state, publish_url: e.target.value })} placeholder="粘贴作品链接" />
-            </div>
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-muted-foreground">发布时间（可选）</label>
-              <Input type="datetime-local" value={state.published_at ? state.published_at.slice(0, 16) : ''} onChange={(e) => setState({ ...state, published_at: e.target.value })} />
-            </div>
-          </div>
-        </div>
+        <DraftMetaForm
+          state={state}
+          setState={setState}
+          videos={videos}
+          titleOptions={titleOptions}
+          coverTextOptions={coverTextOptions}
+          tagOptions={tagOptions}
+          draft={draft}
+          onSaved={onSaved}
+        />
 
         {/* R-206：受控 Tabs —— 切进讨论 tab 时要能把最新留痕滚进视野 */}
         <Tabs value={tab} onValueChange={setTab} className="mt-4">
@@ -855,6 +841,17 @@ export function DraftEditDrawer({
             <div className="flex flex-wrap items-center gap-2">
               <label className="text-xs font-medium text-muted-foreground">口播脚本（Markdown，可插图）</label>
               <span className="flex-1" />
+              {/* R-278：全屏专注写作（新建空白稿默认直接进入） */}
+              <Button
+                variant="ghost"
+                size="sm"
+                data-testid="draft-focus"
+                title="全屏专注写作（⌘⇧F）"
+                onClick={() => setFocus(true)}
+              >
+                <Maximize2 className="h-3.5 w-3.5" />
+                专注写作
+              </Button>
               {/* R-224：AI 生成标题/封面字/素材标签 */}
               <Button
                 variant="ghost"
@@ -1252,45 +1249,12 @@ export function DraftEditDrawer({
         <span className="flex-1" />
         {/* R-212/R-224：新建与已有草稿的改动都会自动落库，这里常驻「保存中 / 已自动保存 HH:MM」状态位（R-202：进行中必须可见） */}
         {/* R-218：<md 时状态位用 order-last 独占第二行（保存/定稿/关闭仍在第一行可见） */}
-        <motion.span
-          key={autoStatus}
-          data-testid="draft-autosave"
-          data-state={autoStatus}
-          initial={{ opacity: 0.85, y: 3 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={softIn}
-          className={cn(
-            'flex items-center gap-1 text-xs md:text-[11px] max-md:order-last max-md:w-full max-md:pt-1',
-            autoStatus === 'error' ? 'text-warning' : 'text-muted-foreground'
-          )}
-        >
-          {autoStatus === 'offline' ? (
-            <>
-              <CloudOff className="h-3 w-3 text-warning" />
-              连不上服务器，已本地暂存{autoAttempt > 1 ? `（重试 ${autoAttempt}）` : ''}
-            </>
-          ) : autoStatus === 'dirty' || autoStatus === 'saving' ? (
-            <>
-              <LoaderCircle className="h-3 w-3 animate-spin" />
-              保存中…
-            </>
-          ) : autoStatus === 'saved' ? (
-            <>
-              <CloudCheck className="h-3 w-3 text-accent" />
-              已自动保存{autoSavedAt ? ` ${fmtTime(autoSavedAt)}` : ''}
-            </>
-          ) : autoStatus === 'error' ? (
-            <>
-              <CircleAlert className="h-3 w-3" />
-              自动保存失败，点【保存】重试
-            </>
-          ) : (
-            <>
-              <CloudUpload className="h-3 w-3" />
-              改动会自动保存
-            </>
-          )}
-        </motion.span>
+        <SaveStatus
+          status={autoStatus}
+          savedAt={autoSavedAt}
+          attempt={autoAttempt}
+          className="max-md:order-last max-md:w-full max-md:pt-1"
+        />
         <Button variant="ghost" size="sm" onClick={handleClose}>
           <X className="h-3.5 w-3.5" /> 关闭
         </Button>
@@ -1320,6 +1284,8 @@ export function DraftEditDrawer({
           )}
         </DialogContent>
       </Dialog>
+        </>
+      )}
     </Drawer>
   )
 }

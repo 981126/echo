@@ -44,7 +44,7 @@ def _creator_filter(db: Session):
     return creator.id if creator else None
 
 
-def _persona_lines(db: Session) -> list[str]:
+def persona_lines(db: Session) -> list[str]:
     from ..services.persona import LAYER_LABELS, LAYERS
 
     q = db.query(PersonaTag).filter(PersonaTag.status == "confirmed")
@@ -95,7 +95,7 @@ def suggest_meta_task(db: Session, payload: dict) -> dict:
         return {"titles": [], "cover_texts": [], "tags": []}
 
     parts = [f"脚本正文：\n{script}"]
-    persona = _persona_lines(db)
+    persona = persona_lines(db)
     if persona:
         parts.append("作者人设（参考，但请输出更吸睛爆款的结果）：\n" + "\n".join(f"- {p}" for p in persona))
 
@@ -124,4 +124,4 @@ def suggest_meta_task(db: Session, payload: dict) -> dict:
         }
 
 
-__all__ = ["suggest_meta_task"]
+__all__ = ["suggest_meta_task", "persona_lines"]

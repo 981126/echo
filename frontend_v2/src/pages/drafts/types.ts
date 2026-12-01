@@ -279,3 +279,10 @@ export interface EvidenceOutline {
   claim?: string
   support?: string
 }
+
+/** R-278：关联素材下拉的选项（原定义在 edit-drawer，专注模式与表单共用） */
+export interface VideoOpt {
+  id: number
+  title: string
+  filename: string
+}
