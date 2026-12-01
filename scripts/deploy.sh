@@ -200,7 +200,7 @@ fi
 
 DATA_DIR_ENV="$(env_get ECHO_DATA_DIR)"
 DB_URL_ENV="$(env_get ECHO_DATABASE_URL)"
-# 容器 WORKDIR=/app，所以 ./data 也等价于 /app/data；只对真正像宿主机路径的值告警
+# 容器 WORKDIR=/app/backend，数据目录由 compose 固定为 /app/data，这里只对真正像宿主机路径的值告警
 case "$DATA_DIR_ENV" in
   ""|"/app/data"|"/app/data/"|"./data"|"./data/"|"data"|"data/") ;;
   *) warn ".env 里 ECHO_DATA_DIR=${DATA_DIR_ENV}；compose 会强制为 /app/data，宿主机目录请用 ECHO_HOST_DATA_DIR" ;;
@@ -337,7 +337,8 @@ else
   if ! "${COMPOSE[@]}" exec -T "$CONTAINER_NAME" python - <<'PY'
 from sqlalchemy import inspect
 
-from backend.app.db import Base, engine
+from app.db import Base, engine
+from app import models  # noqa: F401  必须导入模型，否则 Base.metadata 为空、缺表检测永远通过
 
 actual = set(inspect(engine).get_table_names())
 expected = set(Base.metadata.tables)

@@ -21,5 +21,10 @@ COPY backend/ ./backend/
 # R-208：老前端 frontend/ 已下线；只把 frontend_v2 产物进镜像（main.py 挂根路径 /）
 COPY --from=frontend-v2-build /build/frontend_v2/dist ./frontend_v2/dist
 
+# alembic/env.py 与历史 revision 使用 `from app.xxx` 绝对导入，且 alembic.ini 的
+# prepend_sys_path 是相对 cwd 的 `.`；工作目录必须是 /app/backend，否则首次启动
+# 迁移直接 ModuleNotFoundError: No module named 'app'（与本地 `cd backend` 启动一致）。
+WORKDIR /app/backend
+
 EXPOSE 8000
-CMD ["uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

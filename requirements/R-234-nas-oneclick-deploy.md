@@ -38,3 +38,19 @@
 - `docker-compose.yml`：加 `image: echo:local`（稳定 tag）、`ECHO_DATA_DIR=/app/data` / `ECHO_DB_PATH=/app/data/echo.db`（容器内固定，避免搬 `.env` 踩宿主机路径）、宿主卷 `${ECHO_HOST_DATA_DIR:-./data}:/app/data`。
 - `scripts/update.sh` 降为兼容入口，内部 `exec bash scripts/deploy.sh "$@"`；`SKIP_PULL=1` 仍有效。
 - `docs/milestones.md` / `docs/CHANGELOG.md` 同步。
+
+## 2026-12-01 复核修复：镜像首次启动即失败
+
+真实构建镜像（本机 Docker 29.7）并指向**全新空库**启动时发现三处缺陷，均在 NAS 实机部署前拦截：
+
+1. **阻断：容器启动即退出（退出码 3）**。Dockerfile 用 `WORKDIR /app` + `uvicorn backend.app.main:app`，而 `backend/alembic/env.py` 与多个历史 revision 使用 `from app.xxx` 绝对导入，`alembic.ini` 的 `prepend_sys_path` 又是相对 cwd 的 `.` → 首次启动 `run_migrations()` 抛 `ModuleNotFoundError: No module named 'app'`，容器反复重启。修复：`WORKDIR /app/backend` + `uvicorn app.main:app`，与本地 `cd backend` 启动口径一致（`main.py` 的 `parents[2]/frontend_v2/dist` 仍解析到 `/app/frontend_v2/dist`）。
+2. **结构自检形同虚设**。`deploy.sh` ⑥ 节脚本用 `from backend.app.db import ...`，随工作目录改为 `/app/backend` 后直接 ImportError；更早的问题是只导入 `Base/engine`、未导入 `app.models`，`Base.metadata.tables` 为空 → 对比集合恒为空集，「缺表」永远检测不到。修复：改 `from app.db` + `from app import models`。
+3. **飞牛/Linux 下连不上宿主 PG**。compose 未声明 `host.docker.internal`，该域名在 Linux 容器里不解析（macOS Docker Desktop 才内置）。修复：`extra_hosts: host.docker.internal:host-gateway`。
+
+### 验证（2026-12-01，本机 Docker 29.7 / arm64）
+
+- 空库首启：新建 `echo_boot_test`，迁移链跑到 `r267draftpost`；public schema 42 张表（41 模型表 + `alembic_version`）+ 8 个分析视图；`/health` 200、`/` 200、`/assets/index-*.js` 200。
+- `docker compose` 路径（独立项目名，端口 18001 避开本机 dev 后端）：容器 `healthy`。
+- `deploy.sh` ⑥ 自检脚本原样执行：`表数量=42 模型表=41 缺表=无`。
+- `bash -n scripts/deploy.sh` 通过。
+- **仍未验证**：飞牛实机（本次无 NAS 访问）；NAS 上要把 `ECHO_DATABASE_URL` 的 host 换成 `host.docker.internal` 或 PG 容器名/IP。

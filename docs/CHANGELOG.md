@@ -1,5 +1,12 @@
 # 变更记录
 
+## [修复] 2026-12-01 — Docker 镜像首次启动即崩（容器工作目录 / 部署自检 / fnOS 访问宿主 PG）
+
+- **`Dockerfile`**：`WORKDIR /app` + `uvicorn backend.app.main:app` 与 `alembic/env.py`、历史 revision 的 `from app.xxx` 绝对导入冲突，首次启动 `run_migrations()` 直接 `ModuleNotFoundError: No module named 'app'`（容器退出码 3——镜像此前从未真正跑起来过）。改 `WORKDIR /app/backend` + `app.main:app`，与本地 `cd backend` 一致。
+- **`scripts/deploy.sh` 结构自检**：`from backend.app.db` 随工作目录变更失效；且未导入 `app.models`，`Base.metadata` 为空 → 缺表检测恒通过。改 `from app.db` + `from app import models`。
+- **`docker-compose.yml`**：加 `extra_hosts: host.docker.internal:host-gateway`，飞牛/Linux 容器才能用该名访问宿主机 PG。
+- **验证**：本机 Docker 29.7 空库首启通过（迁移到 `r267draftpost`，42 表 + 8 视图，`/health`、`/`、`/assets/*.js` 全 200；compose healthcheck `healthy`；自检 `表数量=42 模型表=41 缺表=无`）。飞牛实机仍待作者执行。
+
 ## [新增] 2026-12-01 — 脚本工作台「沉浸写作」：全屏专注 + 纸张排版 + AI 改写/扩写
 
 - **入口**：新建草稿直接进入专注写作（空白纸、光标在正文）；已有草稿在抽屉编辑 tab 点「专注写作」或 `⌘⇧F` 进入；`Esc` / 浏览器返回回到抽屉，不关草稿。
