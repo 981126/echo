@@ -239,7 +239,7 @@ export function FocusWriter({
   const busyAiChars = ai ? charCount(ai.snap.text) : 0
 
   return (
-    <div className="relative flex h-full min-h-0 flex-col bg-background">
+    <div className={cn('relative flex h-full min-h-0 flex-col bg-background transition-[padding] duration-200', metaOpen && 'lg:pr-[400px]')}>
       <header className="relative z-20 flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border px-2 py-2 md:gap-2 md:px-5">
         <Button variant="ghost" size="sm" onClick={onExit} aria-label="退出专注" title="退出专注（Esc）">
           <ArrowLeft className="h-4 w-4" />
@@ -285,7 +285,7 @@ export function FocusWriter({
 
       <main className="min-h-0 flex-1 overflow-y-auto">
         <div
-          className="focus-writer mx-auto w-full max-w-[68ch] px-4 pb-[40vh] pt-8 md:px-6 md:pt-12"
+          className="focus-writer mx-auto w-full max-w-[60rem] px-4 pb-[40vh] pt-8 md:px-6 md:pt-12"
           style={
             {
               '--writer-font-size': `${prefs.fontSize}px`,

@@ -144,7 +144,7 @@ useEffect(() => {
     {discussing && <只读提示条>}
     {localCopy && <本地副本恢复条>}
     <main ref={scrollRef} className="flex-1 overflow-y-auto">
-      <div className="focus-writer mx-auto w-full max-w-[68ch] px-4 pt-10 pb-[40vh]
+      <div className="focus-writer mx-auto w-full max-w-[60rem] px-4 pt-10 pb-[40vh]
                       [--writer-font-size:18px] [--writer-line-height:1.8]">
         <ScriptEditor floating … />
       </div>
@@ -336,7 +336,7 @@ raw = llm.chat(messages, temperature=0.6, max_tokens=1200, timeout_seconds=30)
 
 - 从 `edit-drawer.tsx` 抽出 `DraftMetaForm`（标题、封面字、关联素材、素材标签、发布平台/链接/时间 + `PublishPanel`），抽屉与专注面板共用；props：`state`、`setState`、`videos`、`titleOptions`、`coverTextOptions`、`tagOptions`、`draft`、`onSaved`、`compact`。
 - 专注面板传 `compact`：400px 宽里改成单列（抽屉仍两列/三列），避免发布时间等输入框被挤到截断。
-- 专注模式点「作品信息」→ 右侧 `motion.aside`（桌面 400px、移动端 100vw），`z-30`，带遮罩（移动端）；`Esc` 优先关面板（不回抽屉）。
+- 专注模式点「作品信息」→ 右侧 `motion.aside`（桌面 400px、移动端 100vw），`z-30`，带遮罩（移动端）；`Esc` 优先关面板（不回抽屉）。面板打开时桌面根容器加 `lg:pr-[400px]`（200ms 过渡），正文与顶栏一起左移，避免 960px 正文被 400px 面板盖住。
 - 面板打开时正文保持挂载（不销毁编辑器），关闭后光标位置不丢。
 - 面板内不新增保存按钮：改动走同一份 `state` 与自动保存。
 - `source_ref` 有值时在面板顶部显示只读一行「来源素材：xxx」。
