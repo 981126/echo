@@ -100,6 +100,7 @@ def refresh_published_performance(db: Session, creator_id: int | None = None) ->
 
     q = db.query(Draft).filter(
         Draft.status.in_(["used", "done"]),
+        Draft.post_id.is_(None),
         or_(Draft.video_id.isnot(None), Draft.work_id.isnot(None)),
     )
     if creator_id:
@@ -110,9 +111,6 @@ def refresh_published_performance(db: Session, creator_id: int | None = None) ->
         if perf is None:
             continue
         d.performance = json.dumps(perf, ensure_ascii=False)
-        from .generation_feedback import mark_assets_feedback
-
-        mark_assets_feedback(db, d, None)
         updated += 1
     if updated:
         db.commit()

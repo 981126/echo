@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
+import type { Editor } from '@tiptap/react'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
   Save,
@@ -38,7 +39,7 @@ import { DraftMetaForm } from './draft-meta-form'
 import { SaveStatus } from './draft-save-status'
 import { ErrorBoundary } from '@/components/ui/error-boundary'
 import { DraftAiStatus } from './draft-ai-status'
-import { GenerationRunPanels, type GenerationRun } from './generation-run-panels'
+import { GenerationRunPanels, type GenerationRun, type ReworkOptions } from './generation-run-panels'
 import { createAutoSaver, draftFingerprint, type AutoSaveStatus } from './autosave'
 import { clearLocalCopy, readLocalCopy, type LocalDraftCopy } from './local-copy'
 import { countNewRows, isNearBottom, maxRowId } from './discuss-follow'
@@ -167,6 +168,8 @@ export function DraftEditDrawer({
   const startedAtRef = useRef(0) // 自己点【讨论】的时间（乐观 running 的兜底）
   // R-227：讨论进行中实时刷新的草稿 quality（证据/论点先落库，不必等跑完）
   const [liveQuality, setLiveQuality] = useState<Draft['quality'] | null>(null)
+  const reviewedText = useRef('')
+  const editorRef = useRef<Editor | null>(null)
   const [generationRun, setGenerationRun] = useState<GenerationRun | null>(null)
   const [versions, setVersions] = useState<DraftVersion[]>([])
   const [cmpLeft, setCmpLeft] = useState('')
@@ -355,9 +358,11 @@ export function DraftEditDrawer({
     if (!targetId) return
     try {
       const run = await apiJson<GenerationRun>(`/api/drafts/${targetId}/generation-runs/latest`)
-      setGenerationRun(run)
+      const current = latestRef.current
+      if (current.id !== targetId || run.draft_id !== targetId) return
+      setGenerationRun(previous => previous && previous.run_id > run.run_id ? previous : run)
     } catch {
-      setGenerationRun(null)
+      // 网络波动时保留当前信息，换稿时由上层清除。
     }
   }
 
@@ -397,7 +402,10 @@ export function DraftEditDrawer({
       return
     }
     // R-278：新建稿（draft=null，自动保存刚建出 id）还没有生成记录，避免打一个必然 404 的预取
-    if (draft) void refreshGenerationRun(id)
+    if (draft) {
+      reviewedText.current = JSON.stringify([draft.title, draft.cover_text, draft.script])
+      void refreshGenerationRun(id)
+    }
     apiJson<Discussion[]>(`/api/drafts/${id}/discussions`).then(setDiscussions).catch(() => setDiscussions([]))
     apiJson<DraftVersion[]>(`/api/drafts/${id}/versions`).then((vs) => {
       setVersions(vs)
@@ -454,6 +462,8 @@ export function DraftEditDrawer({
           publish_url: d.publish_url || '',
           published_at: d.published_at || ''
         }
+        if (latestRef.current.id !== id) return
+        reviewedText.current = JSON.stringify([synced.title, synced.cover_text, synced.script])
         setState(synced)
         // R-212：这是服务端刚写回来的内容，标记已落库，别让自动保存再重复 PATCH 一遍
         autoSaver.markSaved(synced)
@@ -686,14 +696,32 @@ export function DraftEditDrawer({
     }
   }
 
-  async function rework(angleId = '') {
+  function locateIssue(quote: string) {
+    setPreview(false)
+    requestAnimationFrame(() => {
+      const editor = editorRef.current
+      if (!editor) return
+      let start = -1
+      editor.state.doc.descendants((node, pos) => {
+        const at = node.text?.indexOf(quote) ?? -1
+        if (at >= 0 && start < 0) start = pos + at
+      })
+      if (start < 0) {
+        toast.warning('未能定位，请在当前稿中核对原句')
+        return
+      }
+      editor.chain().focus().setTextSelection({ from: start, to: start + quote.length }).scrollIntoView().run()
+    })
+  }
+
+  async function rework(angleId = '', options?: ReworkOptions) {
     if (!id || reworking) return
     setReworking(true)
     try {
       await ensureSaved()
       autoSaver.markSaved(state)
-      await apiJson(`/api/drafts/${id}/rework`, { method: 'POST', body: JSON.stringify(angleId ? { angle_id: angleId } : {}) })
-      toast.success('已保存当前版本并提交重新生成')
+      await apiJson(`/api/drafts/${id}/rework`, { method: 'POST', body: JSON.stringify(options ?? (angleId ? { angle_id: angleId } : {})) })
+      toast.success(options && 'review_only' in options ? '已提交当前稿复核' : '已提交重新生成')
       sawRunningRef.current = false
       startedAtRef.current = Date.now()
       setDebate({ state: 'running', kind: 'rework', note: '正在重新生成…', actor: '', phase: 'queued', round: null, rounds: null })
@@ -903,7 +931,7 @@ export function DraftEditDrawer({
                       </div>
                     }
                   >
-                    <ScriptEditor value={state.script} onChange={(v) => setState({ ...state, script: v })} />
+                    <ScriptEditor editorRef={editorRef} value={state.script} onChange={(v) => setState({ ...state, script: v })} />
                   </ErrorBoundary>
                 )}
               </div>
@@ -972,7 +1000,21 @@ export function DraftEditDrawer({
             )}
 
             {generationRun && (
-              <GenerationRunPanels run={generationRun} onAngle={(angleId) => void rework(angleId)} reworking={reworking} />
+              <GenerationRunPanels
+                key={generationRun.run_id}
+                run={generationRun}
+                script={state.script}
+                changed={reviewedText.current !== JSON.stringify([state.title, state.cover_text, state.script])}
+                onAngle={(angleId) => void rework(angleId)}
+                onRequest={(options) => void rework('', options)}
+                onLocate={locateIssue}
+                onApply={(change) => {
+                  setState({ ...state, ...change })
+                  setCheckInfo(null)
+                  toast.success('已放入编辑器，请核对后复核当前稿')
+                }}
+                reworking={reworking || discussing}
+              />
             )}
 
             {!!info && (

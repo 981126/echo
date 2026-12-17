@@ -134,13 +134,14 @@ def test_done_edit_becomes_traceable_asset_without_changing_persona(db, monkeypa
     monkeypatch.setattr(generation_feedback.llm_router, "primary_llm", lambda *_args, **_kwargs: _Client())
     result = generation_feedback.learn_from_draft(session, draft)
     assert result["created"] == 1
+    assert generation_feedback.learn_from_draft(session, draft)["skipped"] == 1
     asset = session.query(AuthorAsset).one()
     assert asset.status == "active"
     assert validate_asset_evidence(session, asset) is True
     assert session.query(PersonaTag).count() == 0
 
 
-def test_delete_only_marks_negative_feedback(db):
+def test_delete_does_not_punish_unused_assets(db):
     session, owner = db
     draft = Draft(creator_id=owner.id, title="稿", script="正文", source="ai", status="deleted")
     session.add(draft)
@@ -167,5 +168,5 @@ def test_delete_only_marks_negative_feedback(db):
     session.commit()
     result = generation_feedback.learn_from_draft(session, draft)
     assert result["skipped"] == 1
-    assert json.loads(asset.usage_stats)["rejected"] == 1
+    assert json.loads(asset.usage_stats) == {}
     assert session.query(AuthorAsset).count() == 1

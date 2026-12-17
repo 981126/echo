@@ -72,6 +72,14 @@ def _build_messages(db: Session, text: str, before: str, after: str, title: str,
     title = (title or "").strip()[:MAX_TITLE_CHARS]
     if title:
         parts.append(f"【标题】{title}")
+    from .author_samples import collect_samples
+    from .creator_service import current_creator_id
+
+    creator_id = current_creator_id(db)
+    if creator_id:
+        samples = collect_samples(db, creator_id, title + " " + text, limit=1)["samples"]
+        if samples:
+            parts.append("【本人原话，只参考表达和节奏，禁止照抄或引入新事实】\n" + samples[0]["quote"])
     persona = persona_lines(db)
     if persona:
         parts.append("【作者人设】\n" + "\n".join(f"- {line}" for line in persona[:MAX_PERSONA_LINES]))

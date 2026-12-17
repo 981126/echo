@@ -37,6 +37,20 @@ type Performance = {
   data_time?: string | null
   refreshed_at?: string
   metrics?: Record<string, MetricItem>
+  adoption?: {
+    reason?: string
+    segments: {
+      quote: string
+      in_final: boolean
+      in_video: boolean
+      reason: string
+      start_ms?: number | null
+      end_ms?: number | null
+      opening_percentile?: number | null
+      asset_ids: number[]
+    }[]
+    opening_history?: Record<string, { count: number; median: number }>
+  }
 }
 
 const PLATFORM_LABELS: Record<string, string> = { douyin: '抖音', bilibili: 'B站', xiaohongshu: '小红书' }
@@ -177,6 +191,28 @@ export function PublishPanel({ draft, onChanged }: { draft: Draft; onChanged: ()
             </div>
           ))}
         </div>
+        {perf?.adoption && (
+          <details className="group mt-2 text-xs">
+            <summary className="cursor-pointer py-1 font-medium transition-colors hover:text-accent">稿件与成片核对</summary>
+            <div className="space-y-2 py-1 motion-safe:animate-in motion-safe:fade-in">
+              {perf.adoption.reason && <p className="text-muted-foreground">{perf.adoption.reason}</p>}
+              {perf.adoption.segments?.map((s, i) => (
+                <div key={i} className="rounded-md bg-background p-2">
+                  <p>{s.quote}</p>
+                  <p className="mt-1 text-muted-foreground">
+                    {s.in_final && s.in_video ? '定稿和成片均采用' : '待判断'} · {s.reason}
+                    {s.start_ms != null && s.end_ms != null && ` · ${s.start_ms / 1000}–${s.end_ms / 1000} 秒`}
+                    {s.opening_percentile != null && ` · 五秒完播率位于第 ${fmt(s.opening_percentile)} 百分位`}
+                  </p>
+                  {s.asset_ids.map(id => {
+                    const history = perf.adoption?.opening_history?.[String(id)]
+                    return history && <p key={id}>素材 #{id} · 最近 {history.count} 条不同作品的开头分位中位数 {fmt(history.median)}</p>
+                  })}
+                </div>
+              ))}
+            </div>
+          </details>
+        )}
         <p className="mt-2 text-[10px] text-muted-foreground">
           {perf?.baseline_note || ''}
           {perf?.data_time ? ` · 数据于 ${fmtTime(perf.data_time)}` : ''}

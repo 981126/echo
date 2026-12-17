@@ -49,7 +49,7 @@ def _transcript_map(videos: Iterable[Video]) -> dict[int, tuple[Transcript, str]
     return {
         video.id: (video.transcript, transcript_text(video))
         for video in videos
-        if video.transcript is not None and transcript_text(video)
+        if video.transcript is not None and video.transcript.asr_provider != "mock" and transcript_text(video)
     }
 
 
@@ -116,6 +116,8 @@ def validate_asset_evidence(db: Session, asset: AuthorAsset) -> bool:
         if ref.get("draft_id"):
             draft = db.get(Draft, int(ref["draft_id"]))
             version = db.get(DraftVersion, int(ref.get("version_id") or 0)) if ref.get("version_id") else None
+            if ref.get("version_id") and (not version or version.draft_id != ref["draft_id"]):
+                return False
             text = version.script if version is not None else draft.script if draft is not None else ""
             if draft is None or draft.creator_id != asset.creator_id or not quote or quote not in text:
                 return False
@@ -303,7 +305,7 @@ def rebuild_author_assets(
         AuthorAsset.status == "active",
     ).count()
     if not style_count:
-        build_programmatic_style_assets(db, creator_id, usable[:12])
+        build_programmatic_style_assets(db, creator_id, usable)
     counts: dict[str, int] = {}
     for kind, status in (
         db.query(AuthorAsset.asset_kind, AuthorAsset.status)
@@ -337,12 +339,18 @@ def build_programmatic_style_assets(db: Session, creator_id: int, videos: list[V
             "quote": quote,
         }
 
-    openings = [re.split(r"[。！？!?…\n]+", transcript_text(video), maxsplit=1)[0].strip() for video in usable]
+    from ..core.style_profile import sentence_spans
+
+    texts = [transcript_text(v) for v in usable]
+    bounds = [sentence_spans(text) for text in texts]
+    if not all(bounds):
+        return 0
+    openings = [text[slice(*spans[0])] for text, spans in zip(texts, bounds)]
     endings = [
         [sentence.strip() for sentence in re.split(r"[。！？!?…\n]+", transcript_text(video)) if sentence.strip()][-1]
         for video in usable
     ]
-    question_count = sum(1 for text in openings if text.endswith(("？", "?")))
+    question_count = sum(1 for text in openings if re.search(r"[？?]", text))
     action_count = sum(
         1 for text in endings if re.search(r"先|把|去|别|不要|可以|应该|记得|直接|行动|试|做", text)
     )
@@ -355,7 +363,7 @@ def build_programmatic_style_assets(db: Session, creator_id: int, videos: list[V
         source_kind="published" if all(video.status == "published" for video in usable) else "asr",
         source_id="",
         content=(
-            f"抽样 {len(usable)} 篇：{question_count} 篇以问题/反问开场，{action_count} 篇以行动或建议收尾；"
+            f"抽样 {len(usable)} 篇：{question_count} 篇以问句开场，{action_count} 篇以行动或建议收尾；"
             "主体按开场承诺→具体论证→结尾回扣组织，结构随主题变化，不设固定模板"
         ),
         context={"sample_size": len(usable), "generated_by": "programmatic_counts"},
@@ -363,7 +371,7 @@ def build_programmatic_style_assets(db: Session, creator_id: int, videos: list[V
         status="active",
         quality_score=1.0,
     )
-    profile = build_style_profile([transcript_text(video) for video in usable])
+    profile = build_style_profile(texts)
     expression_refs = [evidence(video, opening) for video, opening in zip(usable[:2], openings[:2])]
     upsert_asset(
         db,
@@ -373,10 +381,11 @@ def build_programmatic_style_assets(db: Session, creator_id: int, videos: list[V
         source_id="",
         content=(
             f"句子平均 {profile['avg_sent_len']} 字（中位 {profile['median_sent_len']}）；"
-            f"提问占比 {profile['question_ratio']}，感叹占比 {profile['exclaim_ratio']}；"
+            f"问号句占比 {profile['question_ratio'] if profile['question_ratio'] is not None else '未知'}，"
+            f"感叹句占比 {profile['exclaim_ratio'] if profile['exclaim_ratio'] is not None else '未知'}；"
             "高频词仅作节奏参考，不机械塞入口头禅"
         ),
-        context={"sample_size": len(usable), "top_phrases": profile.get("top_phrases") or []},
+        context={"sample_size": len(usable), "generated_by": "programmatic_counts", "top_phrases": profile.get("top_phrases") or []},
         evidence_refs=expression_refs,
         status="active",
         quality_score=1.0,
@@ -396,96 +405,51 @@ def _cosine(query: str, document: str) -> float:
     return dot / denominator if denominator else 0.0
 
 
-def _performance(asset: AuthorAsset, maximum: float) -> float:
-    stats = json_dict(asset.usage_stats)
-    raw = stats.get("performance")
-    if not isinstance(raw, (int, float)) or raw < 0:
-        return 0.4
-    if maximum <= 0:
-        return 0.4
-    return min(math.log1p(float(raw)) / maximum, 1.0)
-
-
-def retrieve_author_assets(db: Session, creator_id: int, topic: str, input_text: str = "") -> list[dict[str, Any]]:
-    rows = (
-        db.query(AuthorAsset)
-        .filter(AuthorAsset.creator_id == creator_id, AuthorAsset.status == "active")
-        .order_by(AuthorAsset.updated_at.desc(), AuthorAsset.id.desc())
-        .all()
-    )
-    rows = [asset for asset in rows if validate_asset_evidence(db, asset)]
-    topic_rows = [asset for asset in rows if asset.asset_kind in TOPIC_KINDS]
+def retrieve_author_assets(
+    db: Session, creator_id: int, topic: str, input_text: str = "", *,
+    samples: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """先找相关材料再验证原文，检索不改变作者资产的时间和权重。"""
+    rows = (db.query(AuthorAsset)
+            .filter(AuthorAsset.creator_id == creator_id, AuthorAsset.status == "active")
+            .order_by(AuthorAsset.id).all())
     query = f"{topic}\n{input_text}".strip()
-    documents = [asset.content + " " + asset.context_json for asset in topic_rows]
-    index = TfidfIndex().build(documents)
-    hits = index.search(query, top_k=40)
-    candidates: list[tuple[AuthorAsset, float]] = []
-    for hit in hits:
-        asset = topic_rows[int(hit["index"])]
-        relevance = _cosine(query, documents[int(hit["index"])])
-        if relevance >= 0.08:
-            candidates.append((asset, relevance))
-    maximum_relevance = max((value for _asset, value in candidates), default=1.0)
-    maximum_performance = max(
-        (math.log1p(float(json_dict(asset.usage_stats).get("performance") or 0)) for asset in rows),
-        default=0.0,
-    )
-    ranked: list[dict[str, Any]] = []
-    for asset, relevance in candidates:
+    topic_rows = [a for a in rows if a.asset_kind in TOPIC_KINDS]
+    docs = [a.content + " " + a.context_json for a in topic_rows]
+    ranked: list[tuple[float, int, float, int, AuthorAsset]] = []
+    for hit in TfidfIndex().build(docs).search(query, top_k=40):
+        i = int(hit["index"])
+        asset = topic_rows[i]
+        r = _cosine(query, docs[i])
+        if r < 0.08:
+            continue
+        count = len({ref["video_id"] for ref in json_list(asset.evidence_refs) if ref.get("video_id")})
+        ranked.append((-r, -count, -asset.quality_score, asset.id, asset))
+
+    selected: list[dict[str, Any]] = []
+
+    def include(item: AuthorAsset, score: float, reason: str) -> None:
+        selected.append({"id": item.id, "kind": item.asset_kind, "content": item.content,
+                         "context": json_dict(item.context_json), "evidence_refs": json_list(item.evidence_refs),
+                         "score": round(score * 100, 3), "score_parts": {"reason": reason}})
+
+    for neg_score, _, _, _, asset in sorted(ranked):
+        if validate_asset_evidence(db, asset):
+            include(asset, -neg_score, "主题与原文对应")
+            if len(selected) == 6:
+                break
+    quotes = {x["video_id"]: x["quote"] for x in samples or []}
+    counts: Counter[str] = Counter()
+    for asset in rows:
+        if asset.asset_kind not in {"structure", "expression"} or counts[asset.asset_kind] >= 2:
+            continue
         refs = json_list(asset.evidence_refs)
-        evidence_strength = 1.0 if len({ref.get("video_id") for ref in refs}) >= 2 else 0.8
-        confirmation = {"published": 1.0, "draft_edit": 0.9, "author_input": 0.9}.get(
-            asset.source_kind, 0.8
-        )
-        normalized_relevance = relevance / maximum_relevance if maximum_relevance else 0.0
-        performance = _performance(asset, maximum_performance)
-        score = 100 * (
-            0.45 * normalized_relevance
-            + 0.25 * evidence_strength
-            + 0.20 * confirmation
-            + 0.10 * performance
-        )
-        ranked.append(
-            {
-                "asset": asset,
-                "id": asset.id,
-                "kind": asset.asset_kind,
-                "content": asset.content,
-                "context": json_dict(asset.context_json),
-                "evidence_refs": refs,
-                "score": round(score, 3),
-                "score_parts": {
-                    "topic_relevance": round(normalized_relevance, 4),
-                    "evidence_strength": evidence_strength,
-                    "author_confirmation": confirmation,
-                    "normalized_performance": round(performance, 4),
-                },
-            }
-        )
-    ranked.sort(key=lambda item: item["score"], reverse=True)
-    selected = ranked[:12]
-    for kind in ("structure", "expression"):
-        for asset in [row for row in rows if row.asset_kind == kind][:2]:
-            selected.append(
-                {
-                    "asset": asset,
-                    "id": asset.id,
-                    "kind": asset.asset_kind,
-                    "content": asset.content,
-                    "context": json_dict(asset.context_json),
-                    "evidence_refs": json_list(asset.evidence_refs),
-                    "score": 100.0,
-                    "score_parts": {"reason": "近期高确认结构/表达资产"},
-                }
-            )
-    used_at = _app_now()
-    for item in selected:
-        asset = item.pop("asset")
-        asset.last_used_at = used_at
-        stats = json_dict(asset.usage_stats)
-        stats["used"] = int(stats.get("used") or 0) + 1
-        asset.usage_stats = json.dumps(stats, ensure_ascii=False)
-    db.commit()
+        if json_dict(asset.context_json).get("generated_by") == "programmatic_counts" or ("sample_size" in json_dict(asset.context_json) and not asset.source_id):
+            continue
+        if any(ref.get("quote") and ref["quote"] in quotes.get(ref.get("video_id"), "") for ref in refs):
+            if validate_asset_evidence(db, asset):
+                include(asset, 1.0, "结构或表达引用本次选中原话")
+                counts[asset.asset_kind] += 1
     return selected
 
 

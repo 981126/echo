@@ -248,10 +248,11 @@ def style_overview(db: Session = Depends(get_db)):
     import json
 
     from ..core.style_profile import build_style_profile, default_avoid_words, format_style_profile
-    from ..services.author_style import _all_texts, _weight_map
+    from ..services.author_style import _weight_map
+    from ..services.author_samples import published_texts
     from ..models.kv import Kv
 
-    rows = _all_texts(db)
+    rows = published_texts(db, current_creator_id(db) or 0)
     texts = [t for _, t in rows]
     profile = build_style_profile(texts)
     row = db.get(Kv, "ai_no_words")
@@ -268,8 +269,9 @@ def style_overview(db: Session = Depends(get_db)):
     # R-131：风格范本（必定注入生成上下文）+ 风格样本条数
     from ..services.author_style import _style_anchor_ids
 
-    anchor_ids = _style_anchor_ids(db)
-    candidates = ordered[:20]
+    available = {v.id for v, _ in rows}
+    anchor_ids = [i for i in _style_anchor_ids(db) if i in available]
+    candidates = ordered[:20] + [(v, t) for v, t in ordered[20:] if v.id in anchor_ids]
     count_row = db.get(Kv, "style_sample_count")
     try:
         sample_count = int(count_row.value) if count_row is not None and count_row.value else 5
@@ -278,6 +280,7 @@ def style_overview(db: Session = Depends(get_db)):
     return {
         "count": len(texts),
         "profile": format_style_profile(profile),
+        **{key: profile.get(key) for key in ("sentence_count", "question_ratio", "exclaim_ratio", "unpunctuated_count")},
         "avoid_words": avoid or default_avoid_words(),
         "top_weighted": [
             {"title": v.title or "", "text": text[:300]} for v, text in weighted
@@ -320,6 +323,9 @@ def save_style_words(payload: dict, db: Session = Depends(get_db)):
                 cleaned_ids.append(int(x))
             except (TypeError, ValueError):
                 continue
+        from ..services.author_samples import published_texts
+        if set(cleaned_ids) - {v.id for v, _ in published_texts(db, current_creator_id(db) or 0)}:
+            raise HTTPException(status_code=404, detail="范本不属于当前主博主或缺少有效口播")
         _set("style_anchor_video_ids", json.dumps(cleaned_ids, ensure_ascii=False))
     if "sample_count" in payload:
         raw = payload.get("sample_count")

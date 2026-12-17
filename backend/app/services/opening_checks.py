@@ -40,6 +40,9 @@ def _specific_hits(window: str) -> list[str]:
     if re.search(r"\d", window):
         hits.append("数字")
     for word in _SIGNAL_WORDS:
+        if word in {"万", "块", "元", "岁", "天", "份", "次", "个月", "年", "小时", "分钟"}:
+            if not re.search(r"[一二三四五六七八九十百千万亿两0-9]" + word, window):
+                continue
         if word in window:
             hits.append(word)
             if len(hits) >= 3:
@@ -147,10 +150,18 @@ def max_sample_overlap(script: str, samples: list[str]) -> int:
     return best
 
 
-def evaluate_opening(script: str, payoff: str = "", samples: list[str] | None = None) -> dict:
-    """check_opening + 防照抄；任一不过即 passed=False。"""
+def evaluate_opening(script: str, payoff: str = "", samples: list[str] | None = None, *, allowed_quotes: list[str] | None = None) -> dict:
+    """R-280 句型和词表只提醒。缺正文和抄袭仍阻断。"""
     result = check_opening(script, payoff)
-    overlap = max_sample_overlap(script, samples or [])
+    result["warnings"] = [item for item in result["issues"] if item["rule"] != "empty_script"]
+    result["issues"] = [item for item in result["issues"] if item["rule"] == "empty_script"]
+    if payoff.strip() and result["metrics"].get("payoff_ratio") is None:
+        result["warnings"].append({"rule": "payoff_missing", "detail": "未找到提纲中的兑现原句，需结合审稿核对"})
+    head = clean_text(script)[:OVERLAP_SCAN_CHARS]
+    for quote in allowed_quotes or []:
+        if len(clean_text(quote)) >= MIN_SAMPLE_OVERLAP and quote in script:
+            head = head.replace(clean_text(quote), "□" * len(clean_text(quote)), 1)
+    overlap = max_sample_overlap(head, samples or [])
     result["metrics"]["max_overlap"] = overlap
     if overlap >= MIN_SAMPLE_OVERLAP:
         result["issues"].append(

@@ -144,7 +144,7 @@ def test_refresh_uses_cache_and_force(db):
     assert forced["refreshed_at"] >= first["refreshed_at"]
 
 
-def test_asset_feedback_written_with_percentile(db):
+def test_assets_with_no_actual_adoption_are_not_rewarded(db):
     creator, account = _owner(db)
     for index in range(6):
         _post(db, account, index, title=f"同类 {index}", plays=1000, finish_5s=0.2 + index * 0.02)
@@ -176,9 +176,8 @@ def test_asset_feedback_written_with_percentile(db):
     db.refresh(asset)
     stats = json.loads(asset.usage_stats)
     assert percentile is not None
-    assert stats["performance"] == pytest.approx(percentile, abs=0.01)
-    assert stats["published"]["count"] == 1
-    assert stats["published"]["last_post_id"] == target.id
+    assert stats == {}
+    assert perf["adoption"]["state"] == "unavailable"
 
 
 def test_no_private_metrics_skips_asset_writeback(db):
@@ -211,3 +210,63 @@ def test_no_private_metrics_skips_asset_writeback(db):
     assert perf["metrics"]["finish_5s_rate"]["missing"] is True
     db.refresh(asset)
     assert json.loads(asset.usage_stats).get("performance") is None
+
+
+def test_adoption_requires_a_unique_complete_sentence_and_a_pinned_final(db):
+    from app.models.video import Transcript
+    from app.services.draft_versions import snapshot_version
+    from app.services.generation_validators import script_hash
+
+    creator, account = _owner(db)
+    for index in range(6):
+        _post(db, account, index, title=f"同类 {index}", plays=1000, finish_5s=0.2 + index * 0.02)
+    post = _post(db, account, 99, title="面试目标", plays=2000, finish_5s=0.4)
+    quote = "我当时没答应那份工作。"
+    video = Video(filename="r280.mp4", title="面试", creator_id=creator.id, status="published")
+    tr = Transcript(corrected_text=quote, timeline_precision="sentence",
+                    sentences=json.dumps([{"text": quote, "start_ms": 10, "end_ms": 4210}]))
+    video.transcript = tr
+    db.add(video)
+    db.flush()
+    post.local_video_id = video.id
+    asset = AuthorAsset(creator_id=creator.id, asset_kind="experience", source_kind="asr",
+                        content=quote, content_hash="r280", status="active",
+                        evidence_refs=json.dumps([{"video_id": video.id, "transcript_id": tr.id, "quote": quote}]))
+    db.add(asset)
+    db.flush()
+    draft = _draft(db, creator)
+    draft.script = quote
+    run = GenerationRun(creator_id=creator.id, draft_id=draft.id, topic=draft.title, status="succeeded",
+                        final_script_hash=script_hash(quote), evidence_json=json.dumps({"author_assets": [{"id": asset.id}]}),
+                        draft_json=json.dumps({"script": quote, "claims": [{"text": quote, "evidence_ids": [asset.id]}]}))
+    db.add(run)
+    db.commit()
+    snapshot_version(db, draft, source="ai_generate")
+    first = draft_publish.bind(db, draft, post_id=post.id)["adoption"]
+    assert first["state"] == "matched"
+    assert first["segments"][0]["asset_ids"] == [asset.id]
+    assert first["segments"][0]["opening_percentile"] is not None
+    draft.script = "绑定后作者修改了正文，但不能改变当时的定稿。"
+    db.commit()
+    again = draft_publish.refresh(db, draft, force=True)["adoption"]
+    assert again["version_id"] == first["version_id"]
+    assert again["opening_history"][str(asset.id)]["count"] == 1
+    # 稿片一致，但资产恰好是相反经历，不能把留存归给它。
+    from app.models.draft_version import DraftVersion
+    ref = DraftVersion(draft_id=draft.id, source="manual", script=quote.replace("没", ""))
+    db.add(ref)
+    db.flush()
+    asset.evidence_refs = json.dumps([{"draft_id": draft.id, "version_id": ref.id, "quote": ref.script}])
+    db.commit()
+    opposite = draft_publish.refresh(db, draft, force=True)["adoption"]
+    assert opposite["segments"][0]["in_video"] is True
+    assert not opposite["segments"][0]["asset_ids"] and not opposite["opening_history"]
+    tr.timeline_precision = "chunk"
+    db.commit()
+    assert draft_publish.refresh(db, draft, force=True)["adoption"]["segments"][0]["opening_percentile"] is None
+    tr.corrected_text = quote.replace("没", "")
+    db.commit()
+    segment = draft_publish.refresh(db, draft, force=True)["adoption"]["segments"][0]
+    assert not segment["in_video"] and not segment["asset_ids"]
+    draft_publish.unbind(db, draft)
+    assert "adoption" not in json.loads(draft.performance)

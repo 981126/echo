@@ -88,7 +88,7 @@ def _post(db, video: Video, *, plays: int, finish_5s: float | None, drop: str = 
 
 
 def test_first_sentence_and_classify():
-    assert svc.first_sentence("投简历被拒？先看目标。后面还有") == "投简历被拒"
+    assert svc.first_sentence("投简历被拒？先看目标。后面还有") == "投简历被拒？"
     assert svc.first_sentence("大家好，今天聊 3 个方法。第二句")[:6] == "大家好，今天"
     assert svc.first_sentence("甲" * 200).endswith("…")
     assert svc.classify_opening("投简历一直被拒。") == "result"

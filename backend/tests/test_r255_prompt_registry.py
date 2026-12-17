@@ -1,7 +1,7 @@
 """R-255：全部 AI 提示词统一入库（ai_prompt_defs 注册表 + 运行时读表 + 幂等补种）。
 
 覆盖：
-1. 注册表完整性：48 行 = 36 条系统提示词 + 2 条探针 + 10 条程序固定契约；每条有中文名/模块/用途/代码位置/默认正文；
+1. 注册表完整性：50 行 = 38 条系统提示词 + 2 条探针 + 10 条程序固定契约；每条有中文名/模块/用途/代码位置/默认正文；
 2. 运行时读表优先级：ai_prompts enabled → ai_prompt_defs.default_content → 代码默认；
 3. 启动补种幂等：缺登记补登记、缺启用版本补 v1、已有作者版本绝不覆盖；
 4. 契约只读：editable/optimizable=false，镜像与 prompt_contract 一致；
@@ -66,10 +66,12 @@ def _enabled(db, key):
 
 def test_registry_complete() -> None:
     specs = prompt_catalog.PROMPT_SPECS
-    assert len(specs) == 48
-    assert len({s.key for s in specs}) == 48
+    assert len(specs) == 50
+    assert len({s.key for s in specs}) == 50
     by_category = {c: sum(1 for s in specs if s.category == c) for c in ("system", "probe", "contract")}
-    assert by_category == {"system": 36, "probe": 2, "contract": 10}
+    assert by_category == {"system": 38, "probe": 2, "contract": 10}
+    writing = {s.key for s in specs if s.module == "generation" and s.category == "system"}
+    assert {"author_script_compose", "author_script_verify"} <= writing
     module_names = {name for name, _label in prompt_catalog.MODULES}
     for spec in specs:
         assert spec.title, spec.key
@@ -77,7 +79,7 @@ def test_registry_complete() -> None:
         assert spec.module_label and spec.module_label == prompt_catalog.MODULE_LABELS[spec.module]
         assert spec.purpose and re.search(r"[\u4e00-\u9fff]", spec.purpose), spec.key
         assert spec.entry and spec.code_ref, spec.key
-    assert len({s.sort_order for s in specs}) == 48
+    assert len({s.sort_order for s in specs}) == 50
 
 
 def test_registry_default_content_all_available() -> None:
@@ -115,8 +117,8 @@ def test_only_existing_ten_optimizable() -> None:
 
 
 def test_prompt_meta_backwards_compatible() -> None:
-    """旧 migration（7a6f…）与测试仍用 PROMPT_META：38 条系统提示词/探针都要在。"""
-    assert len(prompt_service.PROMPT_META) == 38
+    """旧 migration（7a6f…）与测试仍用 PROMPT_META：40 条系统提示词/探针都要在。"""
+    assert len(prompt_service.PROMPT_META) == 40
     for key in prompt_service.PROMPT_META:
         assert prompt_service.default_content(key).strip(), key
 
@@ -148,11 +150,11 @@ def test_get_prompt_falls_back_to_code_when_defs_missing(db) -> None:
 
 def test_ensure_catalog_idempotent(db) -> None:
     first = _seed(db)
-    assert first["registered"] == 48
-    assert first["seeded"] == 38
+    assert first["registered"] == 50
+    assert first["seeded"] == 40
     second = _seed(db)
     assert second == {"registered": 0, "updated": 0, "seeded": 0, "skipped": 0}
-    assert db.query(AiPromptDef).count() == 48
+    assert db.query(AiPromptDef).count() == 50
     enabled_keys = {r.key for r in db.query(AiPrompt).filter(AiPrompt.status == "enabled").all()}
     assert enabled_keys == set(prompt_service.PROMPT_META)
 
@@ -233,7 +235,7 @@ def test_api_keys_returns_all_registry(api_client, db) -> None:
     res = api_client.get("/api/prompts/keys")
     assert res.status_code == 200
     data = res.json()
-    assert len(data) == 48
+    assert len(data) == 50
     keys = {item["key"] for item in data}
     assert "rewrite_critic" in keys and "chat.contract" in keys and "selfcheck_probe_json" in keys
     item = next(i for i in data if i["key"] == "rewrite_critic")

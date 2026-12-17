@@ -14,6 +14,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session, selectinload
 
+from ..core.style_profile import sentence_spans
 from ..models.opening_sample import OpeningSample
 from ..models.platform import Creator, PlatformPost, PlatformPostStat
 from ..models.video import Video
@@ -27,7 +28,6 @@ OWN_LOW_PERCENTILE = 25.0
 PEER_HIGH_MULTIPLE = 2.0
 EARLY_DROP_SECONDS = 10
 
-_SENTENCE_SPLIT = re.compile(r"[。！？!?…\n]")
 _PUNCT = re.compile(r"[\s。！？!?；;，,、…—“”\"'（）()：:]+")
 _BACKGROUND_OPENERS = ("大家好", "我是", "今天想", "最近", "先介绍", "这一期", "hello", "哈喽")
 _QUESTION_WORDS = ("为什么", "怎么", "如何", "是不是", "能不能", "有没有")
@@ -44,8 +44,11 @@ def first_sentence(text: str) -> str:
     raw = (text or "").strip()
     if not raw:
         return ""
-    parts = [part.strip() for part in _SENTENCE_SPLIT.split(raw) if part.strip()]
-    sentence = parts[0] if parts else ""
+    spans = sentence_spans(raw)
+    if not spans:
+        return ""
+    start, end = spans[0]
+    sentence = raw[start:end]
     if len(sentence) > MAX_TEXT_CHARS:
         sentence = sentence[: MAX_TEXT_CHARS - 1] + "…"
     return sentence
@@ -59,9 +62,9 @@ def classify_opening(sentence: str) -> str:
     lowered = text.lower().replace(" ", "")
     if any(lowered.startswith(word) for word in _BACKGROUND_OPENERS):
         return "background"
-    if text.endswith(("？", "?")) or any(word in text for word in _QUESTION_WORDS):
+    if re.search(r"[？?]", text) or any(word in text for word in _QUESTION_WORDS):
         return "question"
-    if re.search(r"\d", text) or any(word in text for word in _NUMBER_WORDS):
+    if re.search(r"\d", text) or re.search(r"[一二三四五六七八九十百千万亿两]+(?:" + "|".join(_NUMBER_WORDS) + ")", text):
         return "number"
     if any(word in text for word in _RESULT_WORDS):
         return "result"
@@ -332,6 +335,10 @@ def opening_samples_task(db: Session, payload: dict, update=None) -> dict:
     if update is not None:
         update(10, "正在读取作品与指标")
     result = build_opening_samples(db, owner_id=owner.id)
+    from .author_assets import build_programmatic_style_assets
+    from .author_samples import published_texts
+
+    build_programmatic_style_assets(db, owner.id, [video for video, _ in published_texts(db, owner.id)])
     if update is not None:
         update(100, f"完成：自己 {result['own']} 条、同行 {result['peer']} 条")
     return {"own": result["own"], "peer": result["peer"], "skipped": result["skipped"]}

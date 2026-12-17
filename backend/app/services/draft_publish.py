@@ -2,12 +2,13 @@
 
 - 绑定：显式选作品（必填）+ 本地视频（可选），写入 post_id/work_id/video_id/发布信息；
 - 回填：复用 `build_comparison` 的同话题同时长基线，写 `drafts.performance`；
-- 回流：AI 稿用到的作者资产按 5 秒完播分位写 `usage_stats.performance`。
+- 回流：按绑定定稿和成片逐句核对，只有实际采用的开头才关联五秒分位。
 """
 
 from __future__ import annotations
 
 import json
+import re
 from statistics import median
 from typing import Any
 
@@ -16,6 +17,10 @@ from sqlalchemy.orm import Session
 from ..core.timeutil import now as _app_now
 from ..models.author_generation import AuthorAsset, GenerationRun
 from ..models.draft import Draft
+from ..models.draft_version import DraftVersion
+from ..core.style_profile import sentence_spans
+from .author_assets import validate_asset_evidence
+from .generation_validators import json_list, matches_experience, script_hash
 from ..models.platform import CreatorAccount, PlatformPost, PlatformPostStat
 from ..models.video import Video
 from ..models.video_review import DouyinPostMetric
@@ -109,7 +114,8 @@ def bind(
     publish_url: str = "",
 ) -> dict:
     """绑定作品并立即回填；返回 performance。"""
-    post = db.get(PlatformPost, post_id)
+    post = db.get(PlatformPost, post_id, with_for_update=True)
+    db.refresh(draft, with_for_update=True)
     if post is None:
         raise ValueError("作品不存在")
     account = db.get(CreatorAccount, post.account_id)
@@ -122,6 +128,12 @@ def bind(
         draft.video_id = video_id
     elif post.local_video_id:
         draft.video_id = post.local_video_id
+    if draft.post_id != post.id or not _loads(draft.performance).get("adoption"):
+        version = DraftVersion(draft_id=draft.id, title=draft.title, cover_text=draft.cover_text,
+                               script=draft.script, tags=draft.tags, source="manual", note="发布时快照")
+        db.add(version)
+        db.flush()
+        draft.performance = json.dumps({"adoption": {"version_id": version.id}})
     draft.post_id = post.id
     draft.work_id = post.work_id
     draft.publish_platform = post.platform or ""
@@ -168,7 +180,7 @@ def refresh(db: Session, draft: Draft, *, force: bool = False) -> dict | None:
     if not force and current.get("refreshed_at") and _hours_since(current["refreshed_at"]) < CACHE_HOURS:
         return current
     post = db.get(PlatformPost, draft.post_id)
-    if post is None:
+    if not post or not draft.creator_id or post.account_id not in owner_account_ids(db, draft.creator_id):
         return None
     comparison = build_comparison(db, post)
     facts: dict[str, dict] = comparison.get("facts") or {}
@@ -197,51 +209,126 @@ def refresh(db: Session, draft: Draft, *, force: bool = False) -> dict | None:
         "data_time": _data_time(db, post.id),
         "refreshed_at": _app_now().isoformat(),
     }
+    adoption = _adoption(db, draft, post, metrics["finish_5s_rate"], (current.get("adoption") or {}).get("version_id"))
+    adoption["opening_history"] = _opening_history(db, draft, adoption)
+    payload["adoption"] = adoption
     draft.performance = json.dumps(payload, ensure_ascii=False)
     db.commit()
-    _writeback_assets(db, draft, metrics.get("finish_5s_rate") or {}, post.id)
     return payload
 
 
-def _writeback_assets(db: Session, draft: Draft, finish5: dict, post_id: int) -> None:
-    """把 5 秒完播分位写回这篇稿用到的资产（最近 5 次取中位数）。"""
-    percentile = finish5.get("percentile")
-    if not isinstance(percentile, (int, float)):
-        return
-    run = (
-        db.query(GenerationRun)
-        .filter(GenerationRun.draft_id == draft.id)
-        .order_by(GenerationRun.id.desc())
-        .first()
-    )
-    if run is None:
-        return
-    evidence = _loads(run.evidence_json)
-    ids = [
-        int(item["id"])
-        for item in evidence.get("author_assets") or []
-        if isinstance(item, dict) and item.get("id") is not None
-    ]
-    if not ids:
-        return
-    for asset in db.query(AuthorAsset).filter(AuthorAsset.id.in_(ids)).all():
-        stats = _loads(asset.usage_stats)
-        raw_published = stats.get("published")
-        published: dict = raw_published if isinstance(raw_published, dict) else {}
-        recent = [float(x) for x in published.get("recent") or [] if isinstance(x, (int, float))]
-        recent = (recent + [float(percentile)])[-RECENT_PERCENTILES:]
-        published.update(
-            {
-                "count": int(published.get("count") or 0) + 1,
-                "last_post_id": post_id,
-                "last_percentile": float(percentile),
-                "recent": recent,
-            }
-        )
-        stats["published"] = published
-        stats["performance"] = round(median(recent), 2)
-        asset.usage_stats = json.dumps(stats, ensure_ascii=False)
-    db.commit()
+def _normalize(text: str) -> str:
+    return re.sub(r"[\W_]", "", text.lower())
+
+
+def _sentences(text: str) -> list[str]:
+    return [_normalize(text[a:b]) for a, b in sentence_spans(text)]
+
+
+def _adoption(db: Session, draft: Draft, post: PlatformPost, metric: dict, version_id: int | None) -> dict:
+    result: dict[str, Any] = {
+        "post_id": post.id, "version_id": version_id, "video_id": post.local_video_id, "run_id": None,
+        "state": "unavailable", "segments": [], "checked_at": _app_now().isoformat(),
+    }
+    final = db.get(DraftVersion, version_id) if version_id else None
+    if not final or final.draft_id != draft.id:
+        return {**result, "reason": "未找到发布时的定稿版本"}
+    generated = (db.query(DraftVersion).filter(DraftVersion.draft_id == draft.id, DraftVersion.id <= final.id,
+                 DraftVersion.source == "ai_generate").order_by(DraftVersion.id.desc()).first())
+    if not generated:
+        return {**result, "reason": "缺少对应的生成原稿，暂时只展示作品指标"}
+    runs = (db.query(GenerationRun).filter(
+        GenerationRun.creator_id == draft.creator_id, GenerationRun.draft_id == draft.id,
+        GenerationRun.final_script_hash == script_hash(generated.script), GenerationRun.status == "succeeded",
+        GenerationRun.created_at <= generated.created_at).all())
+    runs = [r for r in runs if not _loads(r.input_context).get("review_only")]
+    if len(runs) != 1:
+        return {**result, "reason": "无法唯一确定对应的生成记录"}
+    run = runs[0]
+    result["run_id"] = run.id
+    video = db.get(Video, post.local_video_id) if post.local_video_id else None
+    if not video or video.creator_id != draft.creator_id or not video.transcript or video.transcript.asr_provider == "mock":
+        return {**result, "reason": "缺少该作品对应的本人口播转写"}
+    tr = video.transcript
+    text = tr.corrected_text if tr.corrected_text.strip() else tr.transcript_text
+    if not text.strip():
+        return {**result, "reason": "成片尚未转写"}
+    original = generated.script
+    keys = _sentences(original)
+    final_keys, video_keys = _sentences(final.script), _sentences(text)
+    timeline = json_list(tr.sentences) if tr.timeline_precision == "sentence" else []
+    claims = [c for c in _loads(run.draft_json).get("claims", []) if isinstance(c, dict) and
+              c.get("field", "script") == "script" and c.get("text") and c["text"] in original]
+    used = {i for c in claims for i in c.get("evidence_ids", []) if isinstance(i, int)}
+    selected = {item.get("id") for item in _loads(run.evidence_json).get("author_assets", [])}
+    valid = {a.id: a for a in db.query(AuthorAsset).filter(AuthorAsset.id.in_(used & selected),
+             AuthorAsset.creator_id == draft.creator_id, AuthorAsset.status == "active",
+             AuthorAsset.asset_kind.in_(["experience", "viewpoint", "fact"])).all()
+             if validate_asset_evidence(db, a)} if used else {}
+
+    def verified(asset_id: int, sentence: str) -> bool:
+        asset = valid.get(asset_id)
+        if not asset:
+            return False
+        if asset.asset_kind == "experience":
+            return matches_experience(sentence, [r["quote"] for r in json_list(asset.evidence_refs)])
+        return True
+
+    for start, end in sentence_spans(original):
+        quote = original[start:end]
+        key = _normalize(quote)
+        if len(key) < 8:
+            continue
+        unique = keys.count(key) == 1
+        kept = unique and final_keys.count(key) == 1
+        recorded = unique and video_keys.count(key) == 1
+        ids = sorted({i for c in claims if c["text"] in quote and original.count(c["text"]) == 1
+                      for i in c["evidence_ids"] if isinstance(i, int) and verified(i, quote)}) if kept and recorded else []
+        times = [s for s in timeline if isinstance(s, dict) and _normalize(str(s.get("text", ""))) == key]
+        begin = finish = percentile = None
+        reason = "定稿或成片没有唯一的完整原句，待判断"
+        if kept and recorded:
+            reason = "稿片原句一致，缺少可靠逐句时间"
+            if len(times) == 1:
+                t0, t1 = times[0].get("start_ms"), times[0].get("end_ms")
+                if isinstance(t0, int) and isinstance(t1, int) and 0 <= t0 < t1:
+                    begin, finish = t0, t1
+                    reason = "匹配句超出前五秒" if finish > 5000 else "五秒指标或可比样本不足"
+                    if finish <= 5000 and (metric.get("sample_count") or 0) >= 5 and metric.get("value") is not None:
+                        percentile = metric.get("percentile")
+                        if percentile is not None:
+                            reason = "原句完整出现在前五秒，仅供对照"
+        result["segments"].append({"quote": quote, "in_final": kept, "in_video": recorded, "asset_ids": ids,
+            "start_ms": begin, "end_ms": finish, "opening_percentile": percentile, "reason": reason})
+    matches = sum(s["in_final"] and s["in_video"] for s in result["segments"])
+    result["state"] = "unknown" if not matches else "matched" if matches == len(result["segments"]) else "partial"
+    if not result["segments"]:
+        result["reason"] = "缺少可逐句核对的长句"
+    return result
+
+
+def _opening_history(db: Session, draft: Draft, current: dict) -> dict:
+    """按当前有效绑定计算，刷新不追加计数，同一作品对应多个原稿时跳过。"""
+    rows = (db.query(Draft.id, Draft.post_id, Draft.performance).filter(
+            Draft.creator_id == draft.creator_id, Draft.post_id.isnot(None))
+            .order_by(Draft.published_at.desc().nullslast(), Draft.post_id.desc()).all())
+    grouped: dict[int, list[dict]] = {}
+    for draft_id, post_id, raw in rows:
+        snapshot = current if draft_id == draft.id else _loads(raw).get("adoption") or {}
+        grouped.setdefault(post_id, []).append(snapshot)
+    history: dict[int, list[float]] = {}
+    for post_id, group in grouped.items():
+        if len(group) > 1 and (not group[0].get("run_id") or len({r.get("run_id") for r in group}) > 1):
+            if draft.post_id == post_id:
+                current.update(state="unknown", reason="同一作品有多篇相关草稿，暂不归因", segments=[])
+            continue
+        once = {i: s["opening_percentile"] for s in group[0].get("segments", [])
+                if s.get("opening_percentile") is not None for i in s.get("asset_ids", [])}
+        for i, value in once.items():
+            history.setdefault(i, []).append(value)
+    relevant = {i for s in current["segments"] for i in s["asset_ids"]}
+    return {str(i): {"count": len(values[:RECENT_PERCENTILES]), "median": median(values[:RECENT_PERCENTILES])}
+            for i, values in history.items() if i in relevant}
 
 
 def refresh_all(db: Session, limit: int = 200) -> int:

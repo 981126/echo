@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import json
+from typing import Any
+
+from fastapi import HTTPException
 
 from sqlalchemy.orm import Session
 
 from ..models.author_generation import GenerationRun
 from ..models.draft import Draft
+from ..models.draft_version import DraftVersion
 from ..tasks import start_task
 from . import draft_status
 from .creator_service import current_creator_id
 from .rewrite_debate import run_source_discussion
 from .generation_pipeline import (
     GENERATION_PLACEHOLDER,
+    _verified_writer,
     create_generation_run,
     run_generation_pipeline,
 )
@@ -41,19 +46,22 @@ def generation_task(db: Session, payload: dict) -> dict:
         run.status = "failed"
         run.quality_passed = False
         run.error = str(exc)[:1000]
+        if db.query(GenerationRun.id).filter(GenerationRun.draft_id == draft_id, GenerationRun.id > run_id).first():
+            db.commit()
+            raise
         if (draft.script or "") == GENERATION_PLACEHOLDER:
             draft.script = ""
-        draft.quality = json.dumps(
-            {"run_id": run.id, "passed": False, "review_executed": False, "error": run.error},
-            ensure_ascii=False,
-        )
+        if not draft.script:
+            draft.quality = json.dumps(
+                {"run_id": run.id, "passed": False, "review_executed": False, "error": run.error},
+                ensure_ascii=False,
+            )
         db.commit()
         draft_status.set_failed(db, draft_id, f"生成失败：{run.error[:150]}", kind="generate", phase=run.stage)
         raise
+    if db.query(GenerationRun.id).filter(GenerationRun.draft_id == draft_id, GenerationRun.id > run_id).first():
+        return result
     if result.get("status") == "succeeded":
-        from .draft_versions import finalize_version
-
-        finalize_version(db, draft, source="ai_generate", note="AI 生成")
         draft_status.clear(db, draft_id)
     else:
         label = "待补信息" if result.get("status") == "needs_input" else "待作者修改"
@@ -87,17 +95,36 @@ def create_placeholder_draft(db: Session, topic: str) -> Draft:
     return draft
 
 
-def start_generation(db: Session, topic: str, query_source: str = "") -> tuple[int, int, int]:
+def _origin_evidence(db: Session, creator_id: int, origin: dict[str, Any]) -> dict[str, Any]:
+    if origin["kind"] == "topic":
+        from . import opportunity
+        resolve = getattr(opportunity, "resolve_topic_source", None)
+        if resolve is not None:
+            return resolve(db, creator_id, origin["source_id"])
+    else:
+        from . import video_review_service
+        review = getattr(video_review_service, "resolve_review_origin", None)
+        if review is not None:
+            return review(db, creator_id=creator_id, source_id=origin["source_id"], angle=origin["angle"],
+                          experiment=origin.get("experiment", ""))
+    raise HTTPException(409, "此来源尚未接入，请直接输入选题")
+
+
+def start_generation(db: Session, topic: str, query_source: str = "", *, origin: dict[str, Any] | None = None) -> tuple[int, int, int]:
     clean_topic = (topic or "").strip()
     if not clean_topic:
         raise ValueError("选题不能为空")
+    creator_id = current_creator_id(db)
+    if not creator_id:
+        raise ValueError("请先选择当前主博主")
+    context = {"origin": {**origin, "evidence": _origin_evidence(db, creator_id, origin)}} if origin else {}
     draft = create_placeholder_draft(db, clean_topic)
     run = create_generation_run(
         db,
         creator_id=int(draft.creator_id or 0),
         draft_id=draft.id,
         topic=clean_topic,
-        query_source=query_source.strip(),
+        query_source=query_source.strip(), context=context,
     )
     draft_status.set_running(db, draft.id, f"正在生成《{clean_topic[:20]}》…", kind="generate", phase="queued")
     task_id = start_task(
@@ -108,8 +135,8 @@ def start_generation(db: Session, topic: str, query_source: str = "") -> tuple[i
     return task_id, draft.id, run.id
 
 
-def start_rework(db: Session, draft_id: int, angle_id: str = "") -> tuple[int, int]:
-    draft = db.get(Draft, draft_id)
+def start_rework(db: Session, draft_id: int, angle_id: str = "", *, supplement: str | None = None, retry: bool = False, review_only: bool = False) -> tuple[int, int]:
+    draft = db.get(Draft, draft_id, with_for_update=True, populate_existing=True)
     if draft is None:
         raise ValueError("草稿不存在")
     latest = (
@@ -118,6 +145,8 @@ def start_rework(db: Session, draft_id: int, angle_id: str = "") -> tuple[int, i
         .order_by(GenerationRun.id.desc())
         .first()
     )
+    if latest and latest.status in {"queued", "running"}:
+        raise HTTPException(409, "这篇草稿正在生成")
     topic = latest.topic if latest is not None else (draft.title or "").strip()
     if not topic:
         raise ValueError("这篇草稿没有可重跑的选题")
@@ -128,15 +157,43 @@ def start_rework(db: Session, draft_id: int, angle_id: str = "") -> tuple[int, i
         angle = next((item for item in angles if item.get("angle_id") == angle_id), None)
         if angle is None or angle.get("reject_reasons") or float(angle.get("total_score") or 0) < 65:
             raise LookupError("角度不属于最近生成的合格备选角度")
-    from .draft_versions import finalize_version
-
-    finalize_version(db, draft, source="manual", note="重新生成前")
+    if not draft.creator_id or draft.creator_id != current_creator_id(db):
+        raise HTTPException(403, "无权访问该草稿")
+    if review_only and not draft.script.strip():
+        raise ValueError("请先写好需要复核的正文")
+    if review_only and (not latest or not _verified_writer(db, latest)):
+        raise HTTPException(409, "原稿或提纲不可用，请重新生成")
+    if supplement is not None and not supplement.strip():
+        raise ValueError("补充内容不能为空")
+    old = json_dict(latest.input_context) if latest else {}
+    if old.get("origin"):
+        _origin_evidence(db, draft.creator_id, old["origin"])
+    context: dict[str, Any] = {k: old[k] for k in ("origin", "supplement") if k in old}
+    if latest:
+        context["parent_run_id"] = latest.id
+    if supplement:
+        context["supplement"] = (context.get("supplement", "") + "\n" + supplement).strip()
+    if retry:
+        if not latest or latest.status != "failed":
+            raise HTTPException(409, "当前没有可重试的失败任务")
+        context["retry"] = True
+        context["review_only"] = bool(old.get("review_only"))
+    if review_only:
+        context["review_only"] = True
+    if retry or review_only:
+        angle_id = old.get("angle_id", "")
+    if angle_id:
+        context["angle_id"] = angle_id
+    if draft.script.strip():
+        note = "复核前" if context.get("review_only") else "重新生成前"
+        db.add(DraftVersion(draft_id=draft.id, source="manual", note=note, title=draft.title,
+                            cover_text=draft.cover_text, script=draft.script, tags=draft.tags))
     run = create_generation_run(
         db,
         creator_id=int(draft.creator_id or current_creator_id(db) or 0),
         draft_id=draft.id,
         topic=topic,
-        query_source=str(json_dict(latest.input_context).get("query_source") or "") if latest else "",
+        query_source=str(old.get("query_source") or ""), context=context,
     )
     if angle_id and latest is not None:
         run.angles_json = latest.angles_json

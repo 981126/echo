@@ -61,4 +61,30 @@ describe('GenerationRunPanels', () => {
     expect(screen.getByText(/模型超时/)).toBeInTheDocument()
     expect(screen.getByText('未通过')).toBeInTheDocument()
   })
+
+  it('shows the actual author sample and uses only the selected edit', () => {
+    const onApply = vi.fn()
+    const onRequest = vi.fn()
+    render(<GenerationRunPanels
+      run={run({ current: true, can_review: true,
+        evidence: { samples: [{ video_id: 8, title: '原作品', quote: '我先问了一句。', start_char: 42, scene: '还原对话', reason: '场景相同' }] },
+        review: { executed: true, edits: [{ quote: '原稿', replacement: '新句', reason: '更口语' }] } })}
+      script="开头。原稿。结尾。" onApply={onApply} onRequest={onRequest} onAngle={vi.fn()} reworking={false} />)
+    expect(screen.getByText('我先问了一句。')).toBeInTheDocument()
+    expect(onApply).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText('仅替换这句'))
+    expect(onApply).toHaveBeenCalledWith({ script: '开头。新句。结尾。' })
+    fireEvent.click(screen.getByText('复核当前稿'))
+    expect(onRequest).toHaveBeenCalledWith({ review_only: true })
+  })
+
+  it('supplements an incomplete task and suppresses stale approval', () => {
+    const onRequest = vi.fn()
+    render(<GenerationRunPanels run={run({ status: 'needs_input', current: false })} onRequest={onRequest} onAngle={vi.fn()} reworking={false} />)
+    expect(screen.queryByText('质量通过')).not.toBeInTheDocument()
+    expect(screen.getByText('补充并重试')).toBeDisabled()
+    fireEvent.change(screen.getByLabelText('补充信息'), { target: { value: '本人补充' } })
+    fireEvent.click(screen.getByText('补充并重试'))
+    expect(onRequest).toHaveBeenCalledWith({ supplement: '本人补充' })
+  })
 })

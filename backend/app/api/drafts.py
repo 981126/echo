@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
 
 from ..db import get_db
@@ -27,7 +28,7 @@ from ..services.draft_versions import (
     pure_manual_map,
     version_payload,
 )
-from ..services.diff_analysis import diff_task
+from ..services.generation_validators import invalidate_changed_quality
 from ..services.feedback import add_feedback
 from ..services.generation_pipeline import generation_run_payload
 from ..tasks import find_running_task, start_task
@@ -42,13 +43,38 @@ def _persona_version(db: Session) -> int:
     return current_persona_version(db, current_creator_id(db))
 
 
+class DraftOrigin(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    kind: Literal["topic", "review"]
+    source_id: str = Field(max_length=64)
+    angle: str = Field(min_length=1, max_length=2000)
+    experiment: str = Field(default="", max_length=2000)
+
+    @model_validator(mode="after")
+    def validate_id(self) -> "DraftOrigin":
+        pattern = r"(?:task:[1-9][0-9]*:[0-9]+|(?:hot|comment):[1-9][0-9]*)" if self.kind == "topic" else r"[1-9][0-9]*"
+        if not re.fullmatch(pattern, self.source_id) or any(int(n) > 2**63 - 1 for n in self.source_id.split(":") if n.isdigit()):
+            raise ValueError("来源编号格式错误")
+        return self
+
+
 class GenerateIn(BaseModel):
     topic: str
     query_source: str = ""
+    origin: DraftOrigin | None = None
 
 
 class ReworkIn(BaseModel):
     angle_id: str = ""
+    supplement: str | None = Field(default=None, max_length=4000)
+    retry: bool = False
+    review_only: bool = False
+
+    @model_validator(mode="after")
+    def validate_action(self) -> "ReworkIn":
+        if sum([bool(self.angle_id), self.supplement is not None, self.retry, self.review_only]) > 1:
+            raise ValueError("请一次选择一种操作")
+        return self
 
 
 class FeedbackIn(BaseModel):
@@ -69,7 +95,8 @@ def generate_async(payload: GenerateIn, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="选题不能为空")
     try:
         task_id, draft_id, run_id = draft_flow.start_generation(
-            db, topic, query_source=(payload.query_source or "").strip()
+            db, topic, query_source=(payload.query_source or "").strip(),
+            **({"origin": payload.origin.model_dump()} if payload.origin else {}),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -160,7 +187,9 @@ def draft_rework(draft_id: int, payload: ReworkIn | None = None, db: Session = D
             detail={"message": "这篇草稿正在生成", "task_id": running_id, "run_id": latest.id if latest else None},
         )
     try:
-        task_id, run_id = draft_flow.start_rework(db, draft_id, (payload.angle_id if payload else "").strip())
+        params = payload or ReworkIn()
+        task_id, run_id = draft_flow.start_rework(db, draft_id, params.angle_id.strip(),
+            supplement=params.supplement, retry=params.retry, review_only=params.review_only)
     except LookupError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ValueError as exc:
@@ -183,7 +212,7 @@ def latest_generation_run(draft_id: int, db: Session = Depends(get_db)):
     )
     if run is None:
         raise HTTPException(status_code=404, detail="暂无创作过程")
-    return generation_run_payload(run)
+    return generation_run_payload(run, draft)
 
 
 @router.post("/{draft_id}/discuss", response_model=dict)
@@ -402,6 +431,8 @@ def publish_draft(draft_id: int, payload: DraftPublishIn, db: Session = Depends(
     draft = db.get(Draft, draft_id)
     if draft is None:
         raise HTTPException(status_code=404, detail="草稿不存在")
+    if not draft.creator_id or draft.creator_id != current_creator_id(db):
+        raise HTTPException(status_code=403, detail="无权访问该草稿")
     try:
         performance = draft_publish.bind(
             db, draft, post_id=payload.post_id, video_id=payload.video_id, publish_url=payload.publish_url
@@ -419,6 +450,8 @@ def unpublish_draft(draft_id: int, db: Session = Depends(get_db)):
     draft = db.get(Draft, draft_id)
     if draft is None:
         raise HTTPException(status_code=404, detail="草稿不存在")
+    if not draft.creator_id or draft.creator_id != current_creator_id(db):
+        raise HTTPException(status_code=403, detail="无权访问该草稿")
     draft_publish.unbind(db, draft)
     return {"draft_id": draft.id, "unbound": True}
 
@@ -431,6 +464,8 @@ def get_publish(draft_id: int, refresh: bool = False, db: Session = Depends(get_
     draft = db.get(Draft, draft_id)
     if draft is None:
         raise HTTPException(status_code=404, detail="草稿不存在")
+    if not draft.creator_id or draft.creator_id != current_creator_id(db):
+        raise HTTPException(status_code=403, detail="无权访问该草稿")
     if not draft.post_id:
         return {"draft_id": draft.id, "post_id": None, "performance": None}
     performance = draft_publish.refresh(db, draft, force=refresh)
@@ -461,11 +496,9 @@ def update_draft(draft_id: int, payload: DraftUpdate, db: Session = Depends(get_
         data["tags"] = json.dumps(data["tags"] or [], ensure_ascii=False)
     for field, value in data.items():
         setattr(draft, field, value)
+    invalidate_changed_quality(draft)
     db.commit()
     db.refresh(draft)
-    # 改稿差异分析（异步，学习作者的改写偏好；R-156 起按版本链分析，R-209 起按 source 归因）
-    if draft.original_script and draft.script and draft.script != draft.original_script:
-        start_task("diff_analysis", {"draft_id": draft.id}, diff_task)
     # R-211：状态流转 = 反馈信号——进 done/archived 触发「为什么好/差」学习分析（异步，不阻塞）
     new_status = data.get("status")
     if new_status in ("done", "archived"):
@@ -547,6 +580,7 @@ def draft_finalize(draft_id: int, payload: FinalizeIn, db: Session = Depends(get
     draft.script = payload.script
     draft.tags = json.dumps(payload.tags or [], ensure_ascii=False)
     draft.video_id = payload.video_id
+    invalidate_changed_quality(draft)
     db.commit()
     db.refresh(draft)
     version = finalize_version(db, draft, source="manual")  # R-157：≥2 版才触发差异分析
@@ -580,6 +614,7 @@ def draft_version_rollback(draft_id: int, version_id: int, db: Session = Depends
     draft.cover_text = ver.cover_text or ""
     draft.script = ver.script or ""
     draft.tags = ver.tags or "[]"
+    invalidate_changed_quality(draft)
     db.commit()
     db.refresh(draft)
     new_ver = finalize_version(db, draft, source="rollback", note=f"回退到版本 #{ver.id}")
@@ -587,7 +622,4 @@ def draft_version_rollback(draft_id: int, version_id: int, db: Session = Depends
         from ..services.discussion_service import mark_latest_run_reverted
 
         mark_latest_run_reverted(db, draft_id)
-        from ..services.generation_feedback import mark_assets_feedback
-
-        mark_assets_feedback(db, draft, "reverted")
     return {"ok": True, "draft_id": draft.id, "rolled_back_to": ver.id, "version": version_payload(new_ver)}

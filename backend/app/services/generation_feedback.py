@@ -7,12 +7,11 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from ..models.author_generation import AuthorAsset, GenerationRun
 from ..models.draft import Draft
 from ..models.draft_version import DraftVersion
 from . import llm_router
 from .author_assets import upsert_asset
-from .generation_validators import json_dict
+from .generation_validators import json_dict, script_hash
 from .prompt_service import get_prompt
 
 AUTHOR_EDIT_LEARN_SYSTEM = """你在学习作者真实的改稿与反馈，不是在创作，也不能修改人设档案。
@@ -32,47 +31,24 @@ def _latest_version(db: Session, draft_id: int) -> DraftVersion | None:
     )
 
 
-def mark_assets_feedback(db: Session, draft: Draft, outcome: str | None) -> int:
-    run = (
-        db.query(GenerationRun)
-        .filter(GenerationRun.draft_id == draft.id)
-        .order_by(GenerationRun.id.desc())
-        .first()
-    )
-    if run is None:
-        return 0
-    evidence = json_dict(run.evidence_json)
-    ids = [int(item.get("id")) for item in evidence.get("author_assets") or [] if item.get("id")]
-    rows = db.query(AuthorAsset).filter(AuthorAsset.id.in_(ids)).all() if ids else []
-    for asset in rows:
-        stats = json_dict(asset.usage_stats)
-        if outcome:
-            stats[outcome] = int(stats.get(outcome) or 0) + 1
-        performance = json_dict(draft.performance).get("totals")
-        if isinstance(performance, dict):
-            stats["performance"] = sum(
-                int(performance.get(key) or 0) * weight
-                for key, weight in (("plays", 1), ("likes", 5), ("favorites", 3), ("comments", 10))
-            )
-        asset.usage_stats = json.dumps(stats, ensure_ascii=False)
-    db.commit()
-    return len(rows)
-
-
 def learn_from_draft(db: Session, draft: Draft, *, comment: str = "") -> dict[str, int]:
     final = (draft.script or "").strip()
     if not final or draft.creator_id is None:
         return {"created": 0, "rejected": 0, "skipped": 1}
-    if draft.status in {"archived", "deleted"}:
-        mark_assets_feedback(db, draft, "rejected")
-        if not comment.strip():
-            return {"created": 0, "rejected": 0, "skipped": 1}
-    elif draft.status == "done":
-        mark_assets_feedback(db, draft, "completed")
+    if draft.status in {"archived", "deleted"} and not comment.strip():
+        return {"created": 0, "rejected": 0, "skipped": 1}
     original = (draft.original_script or "").strip()
     if not comment.strip() and (not original or original == final):
         return {"created": 0, "rejected": 0, "skipped": 1}
     version = _latest_version(db, draft.id)
+    if not comment.strip() and (not version or version.source != "manual" or version.note or version.script.strip() != final):
+        return {"created": 0, "rejected": 0, "skipped": 1}
+    if version and version.script.strip() != final:
+        version = None
+    learning_key = script_hash(json.dumps([original, final, comment.strip()], ensure_ascii=False))
+    quality = json_dict(draft.quality)
+    if learning_key in quality.get("learned_edits", []):
+        return {"created": 0, "rejected": 0, "skipped": 1}
     client = llm_router.primary_llm(db, "feedback_analysis")
     data = client.chat_json(
         [
@@ -87,8 +63,10 @@ def learn_from_draft(db: Session, draft: Draft, *, comment: str = "") -> dict[st
         ],
         temperature=0.2,
         max_tokens=4000,
-        require=("assets",),
+        require=(),
     )
+    if not isinstance(data.get("assets"), list):
+        raise ValueError("学习结果缺少资产列表")
     stats = {"created": 0, "rejected": 0, "skipped": 0}
     for item in data.get("assets") or []:
         if not isinstance(item, dict):
@@ -97,7 +75,7 @@ def learn_from_draft(db: Session, draft: Draft, *, comment: str = "") -> dict[st
         kind = str(item.get("asset_kind") or "")
         content = str(item.get("content") or "").strip()
         quote = str(item.get("quote") or "").strip()
-        if kind not in {"fact", "viewpoint", "experience", "structure", "expression"} or not content or quote not in final:
+        if kind not in {"fact", "viewpoint", "experience", "structure", "expression"} or not content or not quote or quote not in final:
             stats["rejected"] += 1
             continue
         raw_context = item.get("context")
@@ -115,6 +93,8 @@ def learn_from_draft(db: Session, draft: Draft, *, comment: str = "") -> dict[st
             quality_score=0.9 if draft.status == "done" else 0.4,
         )
         stats["created"] += 1
+    quality.setdefault("learned_edits", []).append(learning_key)
+    draft.quality = json.dumps(quality, ensure_ascii=False)
     db.commit()
     return stats
 
@@ -126,4 +106,4 @@ def generation_feedback_task(db: Session, payload: dict[str, Any]) -> dict[str, 
     return learn_from_draft(db, draft, comment=str(payload.get("comment") or ""))
 
 
-__all__ = ["AUTHOR_EDIT_LEARN_SYSTEM", "generation_feedback_task", "learn_from_draft", "mark_assets_feedback"]
+__all__ = ["AUTHOR_EDIT_LEARN_SYSTEM", "generation_feedback_task", "learn_from_draft"]
