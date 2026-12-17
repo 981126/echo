@@ -1,12 +1,13 @@
 """模型槽位配置（R-138）：模型1/模型2（厂家 + 模型 + API Key）、生成方/评审方、ASR 服务商与模型。
 
 - 配置存 `app_kv` → **保存即生效**（无需重启）。
-- **API Key 明文存本地 DB**（作者 2026-09-11 明确选择）；界面需提示风险并限制数据库访问权限。
+- 凭据从服务端配置读取。历史槽位凭据只在原厂商生效，不再新写或回显。
 - 厂家目录写在代码里：以后接入新供应商只需在 `VENDORS` 加一条，UI 自动出现。
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
 
 from sqlalchemy.orm import Session
@@ -67,14 +68,58 @@ SLOT_KEYS = {
     "model2": ("model2_vendor", "model2_model", "model2_key"),
 }
 ROLES = ("model1", "model2")
+OPENAI_MODELS = ("gpt-6.2-sol", "gpt-6-luna", "gpt-6.3-astra")
+OPENAI_USES = ("writer", "reviewer", "ideas", "video_review")
 # R-240 S4：一次 `key IN (...)` 读全部模型配置键（原来每次 AI 调用 20~21 条 point query）。
 _CONFIG_KEYS: tuple[str, ...] = tuple(
     key for slot_keys in SLOT_KEYS.values() for key in slot_keys
-) + ("gen_role", "referee_role", "generation_model", "asr_mode", "asr_model")
+) + ("gen_role", "referee_role", "generation_model", "asr_mode", "asr_model",
+     "model1_legacy_vendor", "model2_legacy_vendor", "openai_switch",
+     "feature_route_video_review", "feature_route_misc")
 
 
 class ModelConfigError(ValueError):
     """配置非法：API 层转 400，带可读原因。"""
+
+
+def capabilities(vendor: str, model: str) -> dict[str, bool]:
+    audio = vendor == "openai" and model == "gpt-6.3-astra"
+    image = audio or (vendor == "kimi" and model == "kimi-k2.6")
+    return {"text": vendor in VENDORS or (vendor == "openai" and model in OPENAI_MODELS),
+            "image": image, "audio": audio}
+
+
+def openai_key() -> str:
+    value = getattr(get_settings(), "openai_api_key", "")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _switch(data: dict) -> dict:
+    model, enabled, uses = data.get("model"), data.get("enabled"), data.get("uses")
+    if model not in OPENAI_MODELS:
+        raise ModelConfigError("请选择已适配的 OpenAI 型号")
+    if not isinstance(enabled, bool) or not isinstance(uses, list) or any(u not in OPENAI_USES for u in uses):
+        raise ModelConfigError("OpenAI 开关或用途无效")
+    return {"enabled": enabled, "model": model, "uses": list(dict.fromkeys(uses)) if enabled else []}
+
+
+def read_switch(raw: str) -> dict:
+    if raw:
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return _switch(data)
+        except (ValueError, TypeError):
+            pass
+    return {"enabled": False, "model": OPENAI_MODELS[0], "uses": [], "invalid": bool(raw)}
+
+
+def openai_slot(config: dict) -> dict:
+    selected = config["openai"]
+    return {"slot": "openai", "vendor": "openai", "vendor_label": "OpenAI",
+            "model": selected["model"], "api_key": openai_key() if selected["enabled"] else "",
+            "base_url": "https://api.openai.com/v1", "supports_temperature": False,
+            "min_max_tokens": 0, "uses": selected["uses"], "enabled": selected["enabled"]}
 
 
 # ---------- KV 读写 ----------
@@ -163,7 +208,7 @@ def get_model_config(db: Session, config: dict | None = None) -> dict:
         config[slot] = {
             "vendor": vendor,
             "model": model or VENDORS.get(vendor, {}).get("default_model", ""),
-            "key": kv.get(kv_key, ""),
+            "key": kv.get(kv_key, "") if kv.get(f"{slot}_legacy_vendor", kv.get(kv_vendor)) == vendor else "",
         }
 
     gen_role = kv.get("gen_role", "")
@@ -187,13 +232,22 @@ def get_model_config(db: Session, config: dict | None = None) -> dict:
             "asr_mode": asr_mode,
             "asr_model": asr_model,
             "migrated_from_legacy": migrated,
+            "openai": read_switch(kv.get("openai_switch", "")),
+            "routes": {f: kv.get("feature_route_" + g, "") for f, g in
+                       (("video_review", "video_review"), ("ideas", "misc"))},
         }
     )
     return config
 
 
-def save_model_config(db: Session, payload: dict) -> dict:
+def save_model_config(db: Session, payload: dict, *, commit: bool = True) -> dict:
     """保存并校验；非法配置抛 ModelConfigError（API 转 400）。"""
+    previous = _kv_get_many(db, _CONFIG_KEYS)
+    selected = payload.get("openai")
+    if selected is not None:
+        selected = _switch(selected)
+        if selected["enabled"] and not openai_key():
+            raise ModelConfigError("请先在服务端配置 OpenAI API Key 并重新加载")
     for slot, (kv_vendor, kv_model, kv_key) in SLOT_KEYS.items():
         item = payload.get(slot) or {}
         vendor = str(item.get("vendor") or "").strip()
@@ -202,11 +256,11 @@ def save_model_config(db: Session, payload: dict) -> dict:
         model = str(item.get("model") or "").strip() or VENDORS[vendor]["default_model"]
         if len(model) > 120:
             raise ModelConfigError(f"{slot} 的模型名过长")
-        key = str(item.get("key") or "").strip()
-        if len(key) > 300:
-            raise ModelConfigError(f"{slot} 的 API Key 过长")
-        if not key and not env_key_for(vendor):
-            raise ModelConfigError(f"{slot}（{VENDORS[vendor]['label']}）既没填 API Key，.env 里也没有对应 Key")
+        if str(item.get("key") or "").strip():
+            raise ModelConfigError("API Key 只允许在服务端 .env 中配置")
+        owner = previous.get(f"{slot}_legacy_vendor", previous.get(kv_vendor))
+        if not (owner == vendor and previous.get(kv_key)) and not env_key_for(vendor):
+            raise ModelConfigError(f"{slot}（{VENDORS[vendor]['label']}）缺少服务端 API Key")
 
     gen_role = str(payload.get("gen_role") or "").strip()
     referee_role = str(payload.get("referee_role") or "").strip()
@@ -244,14 +298,22 @@ def save_model_config(db: Session, payload: dict) -> dict:
 
     for slot, (kv_vendor, kv_model, kv_key) in SLOT_KEYS.items():
         item = payload[slot]
-        _kv_set(db, kv_vendor, str(item["vendor"]).strip())
-        _kv_set(db, kv_model, str(item.get("model") or VENDORS[item["vendor"]]["default_model"]).strip())
-        _kv_set(db, kv_key, str(item.get("key") or "").strip())
+        vendor = str(item["vendor"]).strip()
+        _kv_set(db, kv_vendor, vendor)
+        _kv_set(db, kv_model, str(item.get("model") or "").strip() or VENDORS[vendor]["default_model"])
+        owner_key = f"{slot}_legacy_vendor"
+        if previous.get(kv_key) and owner_key not in previous:
+            _kv_set(db, owner_key, previous.get(kv_vendor) or "unknown")
+    if selected is not None:
+        _kv_set(db, "openai_switch", json.dumps(selected))
     _kv_set(db, "gen_role", gen_role)
     _kv_set(db, "referee_role", referee_role)
     _kv_set(db, "asr_mode", asr_mode)
     _kv_set(db, "asr_model", asr_model)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return get_model_config(db)
 
 
@@ -335,7 +397,7 @@ def feature_route(db: Session | None, feature: str, config: dict | None = None) 
     return raw if raw in ROLES else "model1"
 
 
-def save_feature_routes(db: Session, routes: dict[str, str]) -> None:
+def save_feature_routes(db: Session, routes: dict[str, str], *, commit: bool = True) -> None:
     """保存功能路由；值限 model1/model2（prompt_opt 组额外允许 gen），非法抛 ModelConfigError。"""
     for group, val in routes.items():
         if group not in FEATURE_GROUPS:
@@ -347,7 +409,8 @@ def save_feature_routes(db: Session, routes: dict[str, str]) -> None:
                 f"「{FEATURE_GROUPS[group]['label']}」的路由必须是 {' / '.join(sorted(allowed))}，收到：{val!r}"
             )
         _kv_set(db, f"feature_route_{group}", val)
-    db.commit()
+    if commit:
+        db.commit()
 
 
 def asr_config(db: Session, config: dict | None = None) -> dict:
@@ -373,10 +436,11 @@ def topics_count(db: Session, default: int = 2) -> int:
     return max(1, min(n, 10))
 
 
-def save_topics_count(db: Session, value: int) -> int:
+def save_topics_count(db: Session, value: int, *, commit: bool = True) -> int:
     n = max(1, min(int(value), 10))
     _kv_set(db, "pipeline_topics_count", str(n))
-    db.commit()
+    if commit:
+        db.commit()
     return n
 
 

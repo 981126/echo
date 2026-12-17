@@ -269,8 +269,8 @@ def db(tmp_path):
 
 def _valid_payload(**over):
     payload = {
-        "model1": {"vendor": "deepseek", "model": "deepseek-flash", "key": "sk-test-1"},
-        "model2": {"vendor": "kimi", "model": "kimi-k2.6", "key": "sk-test-2"},
+        "model1": {"vendor": "deepseek", "model": "deepseek-flash"},
+        "model2": {"vendor": "kimi", "model": "kimi-k2.6"},
         "gen_role": "model1",
         "referee_role": "model2",
         "asr_mode": "tencent",
@@ -291,6 +291,7 @@ def _patch_settings(monkeypatch, **over):
         kimi_api_key="",
     )
     base.update(over)
+    monkeypatch.setattr(ms, "env_key_for", lambda vendor: vendor)
     monkeypatch.setattr(ms, "get_settings", lambda: MagicMock(**base))
 
 

@@ -394,6 +394,9 @@ class PersonaService:
         """
         if self._injected is not None:
             return self._injected
+        if feature in ("ideas", "video_review"):
+            self._active = llm_router.llm_from_snapshot(self._route(), feature)
+            return self._active
         primary = llm_router.model_settings.feature_route(self._db, feature)
         fallback = "model2" if primary == "model1" else "model1"
         client = llm_router.RoutedLLM(feature, self._route(), primary=primary, fallback=fallback)

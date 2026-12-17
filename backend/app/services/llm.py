@@ -1,4 +1,4 @@
-"""LLM 适配器（OpenAI 兼容接口）：DeepSeek / Kimi 可插拔（R-023）。
+"""DeepSeek / Kimi 兼容接口与独立的 OpenAI Responses 适配器。
 
 DeepSeek 与 Kimi 均为 OpenAI 兼容 API；统一实现，
 密钥/地址/模型名全部走 .env（ECHO_DEEPSEEK_* / ECHO_KIMI_*）。
@@ -7,11 +7,13 @@ DeepSeek 与 Kimi 均为 OpenAI 兼容 API；统一实现，
 from __future__ import annotations
 
 import atexit
+import base64
 import inspect
 import json
 import re
 import threading
 import time
+from typing import Any
 
 import httpx
 
@@ -135,7 +137,7 @@ def _client_for(base_url: str) -> httpx.Client:
             client = httpx.Client(
                 timeout=None,
                 limits=_LIMITS,
-                trust_env=True,
+                trust_env=base_url != "https://api.openai.com/v1",
             )
             _CLIENTS[key] = client
     return client
@@ -186,10 +188,10 @@ class OpenAIClient:
             timeout_seconds = int(getattr(get_settings(), "llm_timeout_seconds", 0) or 0) or self.DEFAULT_TIMEOUT_SECONDS
         self.timeout_seconds = max(30, int(timeout_seconds))
 
-    def _post(self, payload: dict) -> dict:
+    def _request(self, payload: dict, path: str) -> dict:
         if not self.api_key:
             raise LLMError("未配置 API Key")
-        url = f"{self.base_url}/chat/completions"
+        url = f"{self.base_url}/{path}"
         headers = {"Authorization": f"Bearer {self.api_key}"}
         deadline = time.monotonic() + self.timeout_seconds
         # read 与墙钟同值（见类注释）：不设 stream 时它等价于「单次调用总时限」。
@@ -202,15 +204,20 @@ class OpenAIClient:
                 client = _client_for(self.base_url)
             except Exception:  # noqa: BLE001 共享池建不起来 → 回退旧行为（每次新建、用完关闭）
                 log.exception("共享 LLM 客户端创建失败，回退每次新建（base_url=%s）", self.base_url)
+                if path == "responses":
+                    raise LLMError("OpenAI 客户端初始化失败") from None
                 fallback_client = httpx.Client(timeout=timeout)
                 client = fallback_client
             try:
                 with client.stream(
                     "POST", url, headers=headers, json=payload, timeout=timeout
                 ) as resp:
-                    if resp.status_code >= 400:
-                        resp.read()
-                        raise LLMError(f"HTTP {resp.status_code}：{(resp.text or '')[:200]}")
+                    if resp.status_code >= 300:
+                        reason = {
+                            401: "请检查服务端凭据", 403: "请检查访问权限",
+                            404: "型号或服务不可用", 429: "请检查账号可用性或稍后再试",
+                        }.get(resp.status_code, "服务异常，请稍后再试")
+                        raise LLMError(f"HTTP {resp.status_code}，{reason}")
                     chunks: list[bytes] = []
                     # 注意用 iter_bytes 而不是 iter_raw：iter_raw 给的是「未解码」字节，
                     # Kimi 的响应是 gzip 压缩的，用 iter_raw 会得到压缩字节并解析失败（R-139 实测踩到）。
@@ -231,10 +238,16 @@ class OpenAIClient:
             data = json.loads(b"".join(chunks).decode("utf-8", "replace"))
         except json.JSONDecodeError as exc:
             raise LLMUnusableOutput(f"响应不是合法 JSON（模型：{self.model}）：{exc}") from exc
+        if not isinstance(data, dict):
+            raise LLMUnusableOutput("模型响应结构错误")
+        return data
+
+    def _post(self, payload: dict) -> dict:
+        data = self._request(payload, "chat/completions")
         try:
             return data["choices"][0]["message"]
         except (KeyError, IndexError, TypeError) as exc:
-            raise LLMUnusableOutput(f"响应缺少 choices[0].message（模型：{self.model}）：{str(data)[:200]}") from exc
+            raise LLMUnusableOutput(f"响应缺少 choices[0].message（模型：{self.model}）") from exc
 
     def chat_completion(
         self,
@@ -288,3 +301,85 @@ class OpenAIClient:
         if not isinstance(result, dict):
             raise LLMUnusableOutput("模型未返回合法 JSON")
         return result
+
+    def observe_media(
+        self, prompt: str, images: list[tuple[int, bytes]], audio: bytes | None, max_tokens: int
+    ) -> dict[str, Any]:
+        responses = isinstance(self, ResponsesClient)
+        text = "input_text" if responses else "text"
+        parts: list[dict] = [{"type": text, "text": prompt}]
+        for index, (timestamp, data) in enumerate(images, 1):
+            url = "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
+            parts.append({"type": text, "text": f"frame_id={index}, time_ms={timestamp}"})
+            if responses:
+                parts.append({"type": "input_image", "image_url": url})
+            else:
+                parts.append({"type": "image_url", "image_url": {"url": url}})
+        if audio and responses:
+            parts.append({"type": "input_audio", "audio_url": "data:audio/mpeg;base64," +
+                          base64.b64encode(audio).decode("ascii")})
+        return self.chat_json([{"role": "user", "content": parts}], max_tokens=max_tokens)
+
+
+class ResponsesClient(OpenAIClient):
+    """独立的 OpenAI Responses 传输。提交前重新检查该用途仍获授权。"""
+
+    def __init__(self, model: str, purpose: str, timeout_seconds: int | None) -> None:
+        super().__init__("https://api.openai.com/v1", "", model, False, timeout_seconds)
+        self.purpose = purpose
+
+    def _chat_json(self, messages: list[dict], temperature: float, max_tokens: int) -> dict:
+        return self._post({"messages": messages, "max_tokens": max_tokens, "json_mode": True})
+
+    def _post(self, payload: dict) -> dict:
+        from ..db import SessionLocal
+        from . import model_settings
+
+        if payload.get("tools"):
+            raise LLMError("此模型入口不支持工具调用")
+        inputs = [
+            {"role": "developer" if m["role"] == "system" else m["role"], "content": m["content"]}
+            for m in payload["messages"]
+        ]
+        body: dict[str, Any] = {
+            "model": self.model, "input": inputs, "store": False,
+            "max_output_tokens": payload["max_tokens"],
+        }
+        if payload.get("json_mode"):
+            inputs.insert(0, {"role": "developer", "content": "请只输出一个合法 JSON 对象。"})
+            body["text"] = {"format": {"type": "json_object"}}
+        with SessionLocal() as db:
+            selected = model_settings.read_switch(model_settings._kv_get(db, "openai_switch"))
+        if (not selected["enabled"] or selected["model"] != self.model
+                or (self.purpose != "test" and self.purpose not in selected["uses"])):
+            raise LLMError("OpenAI 设置已变化，请重新选择模型")
+        self.api_key = model_settings.openai_key()
+        try:
+            data = self._request(body, "responses")
+        except httpx.HTTPError:
+            raise LLMError("OpenAI 网络连接失败，请稍后再试") from None
+        finally:
+            self.api_key = ""
+        if data.get("status") != "completed" or not isinstance(data.get("output"), list):
+            raise LLMUnusableOutput("OpenAI 未完成输出")
+        chunks: list[str] = []
+        for item in data["output"]:
+            if isinstance(item, dict) and item.get("type") == "reasoning":
+                continue
+            if not isinstance(item, dict) or item.get("type") != "message" or not isinstance(item.get("content"), list):
+                raise LLMUnusableOutput("OpenAI 返回了未请求的内容")
+            for part in item.get("content") or []:
+                if not isinstance(part, dict) or part.get("type") != "output_text" or not isinstance(part.get("text"), str):
+                    raise LLMUnusableOutput("OpenAI 拒绝或未返回正文")
+                chunks.append(part["text"])
+        content = "".join(chunks).strip()
+        if not content:
+            raise LLMUnusableOutput("OpenAI 未返回正文")
+        if payload.get("json_mode"):
+            try:
+                result = json.loads(content)
+            except ValueError:
+                raise LLMUnusableOutput("OpenAI 返回的 JSON 不完整") from None
+            if not isinstance(result, dict):
+                raise LLMUnusableOutput("OpenAI 未返回 JSON 对象")
+        return {"role": "assistant", "content": content}

@@ -176,3 +176,65 @@ describe('PromptsPage R-255 提示词清单', () => {
     expect(screen.getByRole('button', { name: /生成脚本/ })).toBeInTheDocument()
   }, 10000)
 })
+
+describe('模型选择与手动测试', () => {
+  const openai = {
+    enabled: false, key_present: true, ready: false, model: 'sample', models: ['sample'],
+    uses: [], capabilities: { text: true, image: false, audio: false }
+  }
+
+  function setup(keyPresent: boolean) {
+    const model1 = { ...modelsPayload.model1, ready: true }
+    const data = { ...modelsPayload, model1, openai: { ...openai, key_present: keyPresent } }
+    apiJson.mockReset()
+    apiJson.mockImplementation(((path: string, init?: RequestInit) => {
+      if (path === '/api/settings/models/test') return Promise.resolve({ task_id: 1 })
+      if (path === '/api/settings/models') {
+        if (init?.body) {
+          const selected = JSON.parse(String(init.body)).openai
+          return Promise.resolve({ ...data, openai: { ...data.openai, ...selected, ready: selected.enabled } })
+        }
+        return Promise.resolve(data)
+      }
+      return Promise.resolve([])
+    }) as never)
+    renderPage()
+  }
+
+  it('无配置时无法开启，浏览不会自动发送测试', async () => {
+    setup(false)
+    expect(await screen.findByRole('switch', { name: '启用 OpenAI' })).toBeDisabled()
+    expect(apiJson.mock.calls.some(([path]) => path === '/api/settings/models/test')).toBe(false)
+  })
+
+  it('仅切换普通稿，保存不带密钥、不发探测，关闭时清除用途', async () => {
+    setup(true)
+    const toggle = await screen.findByRole('switch', { name: '启用 OpenAI' })
+    expect(toggle).not.toBeChecked()
+    await userEvent.click(toggle)
+    await userEvent.click(screen.getByRole('checkbox', { name: '普通脚本写作' }))
+    await userEvent.click(screen.getByRole('button', { name: /保存（立即生效）/ }))
+    const writes = () => apiJson.mock.calls.filter(([, options]) => options?.method === 'PUT')
+    await waitFor(() => expect(writes()).toHaveLength(1))
+    const body = JSON.parse(String(writes()[0][1]?.body))
+    expect(body.openai).toEqual({ model: 'sample', enabled: true, uses: ['writer'] })
+    expect(body.model1).not.toHaveProperty('key')
+    expect(apiJson.mock.calls.some(([path]) => path === '/api/settings/models/test')).toBe(false)
+    await userEvent.click(toggle)
+    await userEvent.click(screen.getByRole('button', { name: /保存（立即生效）/ }))
+    await waitFor(() => expect(writes()).toHaveLength(2))
+    expect(JSON.parse(String(writes()[1][1]?.body)).openai.uses).toEqual([])
+  })
+
+  it('单目标测试需确认，取消不产生调用', async () => {
+    setup(true)
+    const buttons = await screen.findAllByRole('button', { name: '测试连接' })
+    await waitFor(() => expect(buttons[0]).toBeEnabled())
+    await userEvent.click(buttons[0])
+    await userEvent.click(await screen.findByRole('button', { name: '取消' }))
+    expect(apiJson.mock.calls.some(([path]) => path === '/api/settings/models/test')).toBe(false)
+    await userEvent.click(buttons[0])
+    await userEvent.click(await screen.findByRole('button', { name: '发送一次测试' }))
+    expect(apiJson.mock.calls.filter(([path]) => path === '/api/settings/models/test')).toHaveLength(1)
+  })
+})

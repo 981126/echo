@@ -1,11 +1,11 @@
-"""双模型兼容性自检（R-139）：保存模型配置后，用极简样例各跑一次模型1/模型2。
+"""R-279 仅由作者手动测试单个模型。历史双模型测试兼容读取。
 
 目的：保证「模型1、2 都深度学习过同一套系统数据」不是空话——
 - 两个模型吃**同一套提示词与上下文组装**；
 - 参数按厂家归一化（不支持 temperature 的不传、max_tokens 抬到厂家下限）；
 - 用每个功能的**极简样例**验证输出契约，不兼容时在设置页告警「模型2 在 X 功能上不兼容」。
 
-只做很小的调用（每个槽位 3 次），保存设置后异步跑，不阻塞界面。
+旧版测试每个槽位 3 次，保存设置不再触发。
 结果写 `app_kv`（key: `model_selfcheck_result`），由 `GET /api/settings/models` 带回前端。
 """
 
@@ -182,6 +182,53 @@ def save_result(db: Session, result: dict) -> None:
     else:
         row.value = payload
     db.commit()
+
+
+def connection_target(db: Session, target: str) -> dict[str, str]:
+    if target not in (*model_settings.ROLES, "openai"):
+        raise model_settings.ModelConfigError("未知的测试目标")
+    slot = llm_router.snapshot(db).slot(target)
+    if not slot["api_key"]:
+        raise model_settings.ModelConfigError("模型未启用或服务端未配置凭据")
+    return {"target": target, "vendor": slot["vendor"], "model": slot["model"]}
+
+
+def test_target(db: Session, payload: dict) -> dict:
+    """手动探测只提交一次，不发送业务内容，也不回传上游错误正文。"""
+    target = payload["target"]
+    route = llm_router.snapshot(db)
+    slot = route.slot(target)
+    if not slot["api_key"] or any(payload[k] != slot[k] for k in ("vendor", "model")):
+        raise model_settings.ModelConfigError("配置已变化，请重新测试")
+    db.commit()
+    client = llm_router.build_client({**slot, "purpose": "test"}, timeout_seconds=PROBE_TIMEOUT_SECONDS)
+    try:
+        result = client.chat_json(
+            [{"role": "system", "content": SELFCHECK_PROBE_JSON_SYSTEM},
+             {"role": "user", "content": "输出 JSON。"}],
+            max_tokens=llm_router.normalize_max_tokens(slot, 800),
+        )
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, llm_router.LLMError) else "请检查网络及服务状态"
+        raise llm_router.LLMError(f"连接测试失败，{reason}") from None
+    if result.get("ok") is not True:
+        raise llm_router.LLMError("连接成功，但返回内容未通过校验")
+    return {**payload, "ok": True, "checked_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+
+
+def public_history(db: Session) -> dict | None:
+    result = last_result(db)
+    if not result:
+        return None
+    # 旧版 warnings 和探针 reason 可能含厂商原始响应，不发给浏览器。
+    slots = {
+        name: {"label": item.get("label"), "probes": {
+            key: {"label": probe.get("label"), "ok": bool(probe.get("ok"))}
+            for key, probe in item.get("probes", {}).items()
+        }}
+        for name, item in result.get("slots", {}).items()
+    }
+    return {"ok": bool(result.get("ok")), "checked_at": result.get("checked_at"), "slots": slots}
 
 
 def last_result(db: Session) -> dict | None:

@@ -29,6 +29,7 @@ import { Select, SelectValue, SelectTrigger, SelectContent, SelectItem } from '@
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { toast } from '@/components/ui/toaster'
+import { ConnectionTest, ModelSwitch, type OpenAISettings, type Selection } from './model-switch'
 
 interface VendorMeta {
   label: string
@@ -41,7 +42,7 @@ interface VendorMeta {
 interface ModelSlot {
   vendor: string
   model: string
-  key: string
+  ready: boolean
   base_url: string
   key_present: boolean
   key_from_env: boolean
@@ -72,6 +73,7 @@ interface SelfCheck {
 }
 
 interface ModelsPayload {
+  openai?: OpenAISettings
   model1: ModelSlot
   model2: ModelSlot
   gen_role: string
@@ -217,8 +219,9 @@ export default function PromptsPage() {
   const [rejectKey, setRejectKey] = useState('')
 
   // 模型设置表单态
-  const [m1, setM1] = useState({ vendor: '', model: '', key: '' })
-  const [m2, setM2] = useState({ vendor: '', model: '', key: '' })
+  const [m1, setM1] = useState({ vendor: '', model: '' })
+  const [m2, setM2] = useState({ vendor: '', model: '' })
+  const [openai, setOpenai] = useState<Selection>()
   const [genRole, setGenRole] = useState('model1')
   const [refereeRole, setRefereeRole] = useState('model2')
   const [asrMode, setAsrMode] = useState('aliyun')
@@ -279,8 +282,10 @@ export default function PromptsPage() {
 
   useEffect(() => {
     if (!models) return
-    setM1({ vendor: models.model1.vendor, model: models.model1.model, key: models.model1.key || '' })
-    setM2({ vendor: models.model2.vendor, model: models.model2.model, key: models.model2.key || '' })
+    setM1({ vendor: models.model1.vendor, model: models.model1.model })
+    setM2({ vendor: models.model2.vendor, model: models.model2.model })
+    const target = models.openai
+    setOpenai(target && { enabled: target.enabled, model: target.model, uses: target.uses })
     setGenRole(models.gen_role)
     setRefereeRole(models.referee_role)
     setAsrMode(models.asr.mode)
@@ -344,8 +349,9 @@ export default function PromptsPage() {
     setSavingModels(true)
     try {
       const body: Record<string, unknown> = {
-        model1: { vendor: m1.vendor, model: m1.model, key: m1.key },
-        model2: { vendor: m2.vendor, model: m2.model, key: m2.key },
+        model1: m1,
+        model2: m2,
+        openai,
         gen_role: genRole,
         referee_role: refereeRole,
         asr_mode: asrMode,
@@ -355,9 +361,9 @@ export default function PromptsPage() {
         budgets: budgetEdits,
         feature_routes: featureRoutes
       }
-      await apiJson('/api/settings/models', { method: 'PUT', body: JSON.stringify(body) })
-      toast.success('已保存并生效，双模型兼容性自检已入队')
-      qc.invalidateQueries({ queryKey: ['settings', 'models'] })
+      const saved = await apiJson<ModelsPayload>('/api/settings/models', { method: 'PUT', body: JSON.stringify(body) })
+      qc.setQueryData(['settings', 'models'], saved)
+      toast.success('设置已保存并生效')
     } catch (e) {
       toast.error((e as Error).message)
     } finally {
@@ -437,11 +443,12 @@ export default function PromptsPage() {
 
   const pct = (v?: number) => (v == null ? '—' : `${Math.round(v * 100)}%`)
   const sc = models?.selfcheck
+  const slotModel = (slot: string) => slot === 'model2' ? m2.model : m1.model
 
   return (
     <motion.div variants={listVariants} initial="initial" animate="animate" className="space-y-4">
       <motion.p variants={itemVariants} className="text-xs text-muted-foreground">
-        「基础」放日常要用的（模型 / Key / ASR / 每日篇数 / 洗稿讨论轮次），保存即生效；「高级」放推理预算、提示词与版本评测（默认不建议改）。「像不像作者」主要由人设页的运行时上下文决定。
+        「基础」放日常要用的（模型 / ASR / 每日篇数 / 洗稿讨论轮次），保存即生效；「高级」放推理预算、提示词与版本评测（默认不建议改）。「像不像作者」主要由人设页的运行时上下文决定。
       </motion.p>
 
       <motion.div variants={itemVariants}>
@@ -458,6 +465,7 @@ export default function PromptsPage() {
 
           {/* 基础 */}
           <TabsContent value="basic">
+            {modelsQ.isError && <Button variant="outline" onClick={() => modelsQ.refetch()}>模型设置读取失败，重新读取</Button>}
             {modelsQ.isLoading || !models ? (
               <Skeleton className="h-64 w-full" />
             ) : (
@@ -469,7 +477,7 @@ export default function PromptsPage() {
                 <Card>
                   <CardHeader>
                     <CardTitle>模型槽位</CardTitle>
-                    <CardDescription>可分别配厂家 / 模型 / API Key（留空则用 .env）</CardDescription>
+                    <CardDescription>在服务端配置密钥。保存后立即生效，不会自动发送测试请求。</CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-4">
                     {([['model1', m1, setM1, models.model1], ['model2', m2, setM2, models.model2]] as const).map(([slot, st, setSt, meta]) => (
@@ -492,20 +500,17 @@ export default function PromptsPage() {
                               ))}
                             </SelectContent>
                           </Select>
-                          <Input
-                            type="password"
-                            value={st.key}
-                            onChange={(e) => setSt({ ...st, key: e.target.value })}
-                            placeholder={meta.key_hint || 'API Key（留空则用 .env）'}
-                            className="h-9 w-full md:w-64"
-                          />
-                          {meta.key_present ? (
+                          {st.vendor !== meta.vendor ? (
+                            <Badge variant="secondary">保存后核对配置</Badge>
+                          ) : meta.key_present ? (
                             <Badge variant="success">已配置{meta.key_from_env ? '（来自 .env）' : ''}</Badge>
                           ) : (
-                            <Badge variant="destructive">缺少 Key</Badge>
+                            <Badge variant="destructive">未配置</Badge>
                           )}
+                          {models.openai && <ConnectionTest target={slot} vendor={st.vendor} model={st.model}
+                            ready={meta.ready} changed={meta.vendor !== st.vendor || meta.model !== st.model} />}
                         </div>
-                        <p className="mt-1.5 break-words text-xs text-muted-foreground">{meta.vendor_label} · {meta.base_url}</p>
+                        {meta.vendor === st.vendor && <p className="mt-1.5 break-words text-xs text-muted-foreground">{meta.vendor_label} · {meta.base_url}</p>}
                       </div>
                     ))}
 
@@ -530,7 +535,7 @@ export default function PromptsPage() {
                     {/* R-232：功能路由——各功能主用槽位；选项内嵌各槽位当前实际模型名 */}
                     <div className="rounded-lg border border-border p-3">
                       <p className="mb-2 text-xs text-muted-foreground">
-                        功能路由——各功能主用哪个槽位（选中槽位失败时自动兜底另一槽位并通知）
+                        各功能的原模型。已单独选择 OpenAI 的功能以 OpenAI 设置为准。
                       </p>
                       <div className="grid grid-cols-1 gap-2 lg:grid-cols-2">
                         {Object.entries(models.feature_routes || {}).map(([group, fr]) => (
@@ -601,8 +606,15 @@ export default function PromptsPage() {
                   </CardContent>
                 </Card>
 
+                {models.openai && openai && (
+                  <ModelSwitch saved={models.openai} value={openai} onChange={setOpenai} base={{
+                    writer: slotModel(genRole), reviewer: slotModel(refereeRole),
+                    ideas: slotModel(featureRoutes.misc), video_review: slotModel(featureRoutes.video_review)
+                  }} />
+                )}
+
                 <div className="sticky bottom-[calc(56px+env(safe-area-inset-bottom))] z-10 -mx-4 flex flex-wrap items-center gap-2 border-t border-border bg-background px-4 py-2 md:static md:mx-0 md:border-0 md:bg-transparent md:p-0">
-                  <Button onClick={saveModels} disabled={savingModels}>
+                  <Button onClick={saveModels} disabled={savingModels || modelsQ.isError}>
                     {savingModels ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
                     保存（立即生效）
                   </Button>
@@ -616,6 +628,7 @@ export default function PromptsPage() {
 
           {/* 高级 */}
           <TabsContent value="advanced" className="space-y-4">
+            {modelsQ.isError && <Button variant="outline" onClick={() => modelsQ.refetch()}>模型设置读取失败，重新读取</Button>}
             {modelsQ.isLoading || !models ? (
               <Skeleton className="h-64 w-full" />
             ) : (
@@ -659,7 +672,7 @@ export default function PromptsPage() {
                 </Card>
 
                 <div className="sticky bottom-[calc(56px+env(safe-area-inset-bottom))] z-10 -mx-4 flex flex-wrap items-center gap-2 border-t border-border bg-background px-4 py-2 md:static md:mx-0 md:border-0 md:bg-transparent md:p-0">
-                  <Button onClick={saveModels} disabled={savingModels}>
+                  <Button onClick={saveModels} disabled={savingModels || modelsQ.isError}>
                     {savingModels ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
                     保存（立即生效）
                   </Button>
@@ -672,7 +685,7 @@ export default function PromptsPage() {
                   <Card>
                     <CardHeader className="flex-row items-center gap-2">
                       <FlaskConical className="h-4 w-4 text-accent" />
-                      <CardTitle>双模型兼容性自检</CardTitle>
+                      <CardTitle>历史双模型兼容性自检</CardTitle>
                       <Badge variant={sc.ok ? 'success' : 'destructive'}>{sc.ok ? '模型1/2 均兼容' : '发现问题'}</Badge>
                       <span className="text-xs text-muted-foreground">{sc.checked_at}</span>
                     </CardHeader>

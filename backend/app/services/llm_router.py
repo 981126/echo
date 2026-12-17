@@ -24,7 +24,7 @@ import httpx
 from ..config import get_settings
 from ..core.log import get_logger
 from . import model_settings
-from .llm import LLMError, LLMUnusableOutput, OpenAIClient, accepts_timeout
+from .llm import LLMError, LLMUnusableOutput, OpenAIClient, ResponsesClient, accepts_timeout
 
 log = get_logger("llm_router")
 
@@ -143,6 +143,8 @@ def build_client(slot: dict, timeout_seconds: int | None = None) -> OpenAIClient
 
     `timeout_seconds` 是本次调用的单次墙钟预算（R-240 M6）；不传则沿用全局 ECHO_LLM_TIMEOUT_SECONDS。
     """
+    if slot.get("slot") == "openai":
+        return ResponsesClient(slot["model"], slot.get("purpose", ""), timeout_seconds)
     return OpenAIClient(
         base_url=slot.get("base_url", ""),
         api_key=slot.get("api_key", ""),
@@ -169,7 +171,9 @@ def _client_with_timeout(slot: dict, timeout_seconds: int) -> OpenAIClient:
 class RouteSnapshot:
     """一次任务内固定不变的模型配置快照（可安全跨线程使用，无 DB 会话）。"""
 
-    def __init__(self, slots: dict[str, dict], gen_role: str, referee_role: str):
+    def __init__(self, slots: dict[str, dict], gen_role: str, referee_role: str,
+                 routes: dict[str, str] | None = None) -> None:
+        self.routes = routes or {}
         self.slots = slots
         self.gen_role = gen_role
         self.referee_role = referee_role
@@ -177,18 +181,26 @@ class RouteSnapshot:
     def slot(self, name: str) -> dict:
         return self.slots[name]
 
+    def selected(self, purpose: str, base: str) -> str:
+        if purpose in self.slots.get("openai", {}).get("uses", ()):
+            return "openai"
+        return base
+
+    def author_pair(self) -> tuple[dict, dict]:
+        return (self.slot(self.selected("writer", self.gen_role)),
+                self.slot(self.selected("reviewer", self.referee_role)))
+
     def generation_pair(self) -> tuple[dict, dict]:
         """（生成方槽位, 评审方槽位）；两方允许是同一个槽位。"""
         return self.slots[self.gen_role], self.slots[self.referee_role]
 
 
-def snapshot(db: Session) -> RouteSnapshot:
+def snapshot(db: Session, config: dict | None = None) -> RouteSnapshot:
     """一次批读配置 → 派生 slots + 生成方/评审方（R-240 S4：20~21 条 KV → 1 条 `key IN`）。"""
-    config = model_settings.get_model_config(db)
-    return RouteSnapshot(
-        model_settings.resolve_slots(db, config),
-        *model_settings.generation_roles(db, config),
-    )
+    config = model_settings.get_model_config(db, config)
+    slots = model_settings.resolve_slots(db, config)
+    slots["openai"] = model_settings.openai_slot(config)
+    return RouteSnapshot(slots, *model_settings.generation_roles(db, config), config["routes"])
 
 
 def _default_notify(feature: str, detail: str, target: str) -> None:
@@ -234,7 +246,14 @@ class RoutedLLM:
         fallback: str | None = "model2",
         notifier: Callable[[str, str, str], None] | None = None,
         target: str = "/prompts",
-    ):
+        retry: bool = True,
+        purpose: str = "",
+    ) -> None:
+        self.purpose = purpose or feature
+        primary = route.selected(self.purpose, primary)
+        if primary == "openai":
+            fallback, retry = None, False
+        self.retry = retry
         self.feature = feature
         self.route = route
         self.primary_slot_name = primary
@@ -252,6 +271,25 @@ class RoutedLLM:
     @property
     def model(self) -> str:
         return self.used_model
+
+    @property
+    def capabilities(self) -> dict[str, bool]:
+        slot = self.route.slot(self.primary_slot_name)
+        return model_settings.capabilities(slot["vendor"], slot["model"])
+
+    def observe_media(
+        self, prompt: str, images: list[tuple[int, bytes]], audio: bytes | None
+    ) -> dict[str, Any]:
+        from .budget_settings import budget_for
+
+        if (self.purpose != "video_review" or not (images or audio)
+                or (images and not self.capabilities["image"])
+                or (audio and not self.capabilities["audio"])):
+            raise LLMError("当前复盘模型不支持所选媒体")
+        slot = {**self.route.slot(self.primary_slot_name), "purpose": self.purpose}
+        client = build_client(slot, timeout_seconds=feature_timeout_seconds(self.feature))
+        limit = normalize_max_tokens(slot, budget_for(None, "video_review"))
+        return client.observe_media(prompt, images, audio, limit)
 
     def routing(self) -> dict:
         return {
@@ -288,7 +326,10 @@ class RoutedLLM:
         if self.fallback_slot_name and self.fallback_slot_name != self.primary_slot_name:
             names.append(self.fallback_slot_name)
         for i, name in enumerate(names):
-            yield self.route.slot(name), i == 0
+            slot = self.route.slot(name)
+            if name == "openai":
+                slot = {**slot, "purpose": self.purpose}
+            yield slot, i == 0 and self.retry
 
     def _run(
         self,
@@ -348,8 +389,9 @@ class RoutedLLM:
                         self._degrade("；".join(problems) or "主模型不可用", time.time() - started)
                     return out
                 problems.append(f"{_slot_label(slot)} 输出不合法：{reason}")
+        label = "模型1/2 均未产出可用结果" if self.fallback_slot_name else "模型未产出可用结果"
         raise LLMError(
-            f"[{feature_label(self.feature)}] 模型1/2 均未产出可用结果：" + "；".join(problems[-4:])
+            f"[{feature_label(self.feature)}] {label}：" + "；".join(problems[-4:])
         )
 
     # ---------- 与 OpenAIClient 兼容的接口 ----------
@@ -464,12 +506,15 @@ def primary_llm(
     R-232：`primary` 缺省时按**功能路由**解析（AI 设置里每功能选模型1/模型2，
     存 app_kv，默认 model1；prompt_opt 组默认跟随生成方）。
     """
+    route = _snapshot_any(db)
     if primary is None:
-        primary = model_settings.feature_route(db, feature)
+        primary = route.routes.get(feature) or model_settings.feature_route(db, feature)
+        if primary not in model_settings.ROLES:
+            primary = "model1"
     fallback = "model2" if primary == "model1" else "model1"
     return RoutedLLM(
         feature,
-        _snapshot_any(db),
+        route,
         primary=primary,
         fallback=fallback,
         notifier=notifier,
@@ -485,7 +530,9 @@ def llm_from_snapshot(
     target: str = "/prompts",
 ) -> RoutedLLM:
     """线程池场景用：先 `snapshot(db)`，再在每个线程里用它建客户端。"""
-    return RoutedLLM(feature, route, notifier=notifier, target=target)
+    primary = "model2" if route.routes.get(feature) == "model2" else "model1"
+    return RoutedLLM(feature, route, primary=primary, fallback="model1" if primary == "model2" else "model2",
+                     notifier=notifier, target=target)
 
 
 __all__ = [

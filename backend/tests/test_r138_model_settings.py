@@ -39,8 +39,8 @@ def _set_kv(db, key, value):
 
 def _valid_payload(**over):
     payload = {
-        "model1": {"vendor": "deepseek", "model": "deepseek-flash", "key": "sk-test-1"},
-        "model2": {"vendor": "kimi", "model": "kimi-k2.6", "key": "sk-test-2"},
+        "model1": {"vendor": "deepseek", "model": "deepseek-flash"},
+        "model2": {"vendor": "kimi", "model": "kimi-k2.6"},
         "gen_role": "model2",
         "referee_role": "model1",
         "asr_mode": "siliconflow",
@@ -76,6 +76,10 @@ def test_defaults_and_legacy_migration(db, monkeypatch):
 
 
 def test_save_round_trip_and_resolve(db):
+    # 升级前已存在的凭据只能被原厂商继续使用。
+    for slot, vendor in (("model1", "deepseek"), ("model2", "kimi")):
+        _set_kv(db, f"{slot}_vendor", vendor)
+        _set_kv(db, f"{slot}_key", f"sk-test-{slot[-1]}")
     saved = ms.save_model_config(db, _valid_payload())
     assert saved["model1"]["key"] == "sk-test-1"
     assert saved["gen_role"] == "model2" and saved["referee_role"] == "model1"
@@ -97,7 +101,8 @@ def test_reject_missing_key_without_env(db):
     assert "API Key" in str(exc.value)
 
 
-def test_reject_bad_vendor_role_and_asr(db):
+def test_reject_bad_vendor_role_and_asr(db, monkeypatch):
+    monkeypatch.setattr(ms, "env_key_for", lambda vendor: vendor)
     with pytest.raises(ms.ModelConfigError):
         ms.save_model_config(db, _valid_payload(model1={"vendor": "openai", "key": "k"}))
     with pytest.raises(ms.ModelConfigError):
@@ -108,7 +113,8 @@ def test_reject_bad_vendor_role_and_asr(db):
         ms.save_model_config(db, _valid_payload(asr_mode="siliconflow", asr_model=""))
 
 
-def test_asr_and_topics_runtime_override(db):
+def test_asr_and_topics_runtime_override(db, monkeypatch):
+    monkeypatch.setattr(ms, "env_key_for", lambda vendor: vendor)
     ms.save_model_config(db, _valid_payload(asr_mode="mock"))
     assert ms.asr_config(db)["mode"] == "mock"
 
@@ -141,7 +147,8 @@ def client(tmp_path):
     session.close()
 
 
-def test_api_models_get_put(client):
+def test_api_models_get_put(client, monkeypatch):
+    monkeypatch.setattr(ms, "env_key_for", lambda vendor: vendor)
     c, session = client
     got = c.get("/api/settings/models")
     assert got.status_code == 200

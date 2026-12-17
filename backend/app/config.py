@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -35,6 +35,8 @@ class Settings(BaseSettings):
 
     # 访问令牌（Web 入口校验）
     access_token: str = "change-me"
+
+    openai_api_key: str = Field(default="", repr=False)
 
     # DeepSeek（模型名可在 .env 配任意值：ECHO_DEEPSEEK_MODEL）
     deepseek_api_key: str = ""

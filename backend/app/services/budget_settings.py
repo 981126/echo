@@ -132,14 +132,17 @@ def _kv_get(db: Session) -> dict:
     return out
 
 
-def _kv_set(db: Session, overrides: dict) -> None:
+def _kv_set(db: Session, overrides: dict, *, commit: bool) -> None:
     row = db.get(Kv, KV_KEY)
     value = json.dumps(overrides, ensure_ascii=False)
     if row is None:
         db.add(Kv(key=KV_KEY, value=value))
     else:
         row.value = value
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
 
 
 def _session(db: Session | None):
@@ -187,7 +190,7 @@ def budget_map(db: Session | None = None) -> dict[str, dict]:
     return out
 
 
-def save_budgets(db: Session, payload: dict) -> dict[str, dict]:
+def save_budgets(db: Session, payload: dict, *, commit: bool = True) -> dict[str, dict]:
     """保存预算覆盖；非法输入抛 BudgetConfigError（API 转 400）。"""
     if not isinstance(payload, dict):
         raise BudgetConfigError("budgets 必须是对象：{预算项: 整数}")
@@ -205,13 +208,13 @@ def save_budgets(db: Session, payload: dict) -> dict[str, dict]:
                 f"{SLOTS[key]['label']} 的预算需在 {HARD_MIN}～{hi} 之间，收到 {value}"
             )
         overrides[key] = value
-    _kv_set(db, overrides)
+    _kv_set(db, overrides, commit=commit)
     return budget_map(db)
 
 
-def reset_budgets(db: Session) -> dict[str, dict]:
+def reset_budgets(db: Session, *, commit: bool = True) -> dict[str, dict]:
     """清空全部覆盖，回到代码默认。"""
-    _kv_set(db, {})
+    _kv_set(db, {}, commit=commit)
     return budget_map(db)
 
 

@@ -54,6 +54,7 @@ os.environ["ECHO_HOT_SOURCE_MODE"] = "mock"
 os.environ["ECHO_TIKHUB_MODE"] = "mock"
 os.environ["ECHO_DEEPSEEK_API_KEY"] = ""
 os.environ["ECHO_KIMI_API_KEY"] = ""
+os.environ["ECHO_OPENAI_API_KEY"] = ""
 # R-221：邮件是唯一「测试会打到真实外部世界」的通道。`app/config.py` 的 env_file=(".env", "../.env")
 # 让 pytest（CWD=backend）读到仓库根 .env 里的真实 QQ SMTP 配置 —— 于是 tests/test_r208_daily_best.py
 # 里 `push_daily_best` 的夹具稿（选题B / B 的口播稿正文）被当成「今日最佳」真发给了作者，

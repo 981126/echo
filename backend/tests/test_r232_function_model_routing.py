@@ -129,7 +129,8 @@ def test_primary_llm_explicit_primary_overrides_route(db):
 
 
 @pytest.fixture()
-def client(tmp_path):
+def client(tmp_path, monkeypatch):
+    monkeypatch.setattr(ms, "env_key_for", lambda vendor: vendor)
     eng = fresh_engine()
     ensure_schema(eng)
     session = sessionmaker(bind=eng, autoflush=False, autocommit=False)()
@@ -150,8 +151,8 @@ def client(tmp_path):
 
 def _valid_payload(**over):
     payload = {
-        "model1": {"vendor": "deepseek", "model": "deepseek-flash", "key": "sk-test-1"},
-        "model2": {"vendor": "kimi", "model": "kimi-k2.6", "key": "sk-test-2"},
+        "model1": {"vendor": "deepseek", "model": "deepseek-flash"},
+        "model2": {"vendor": "kimi", "model": "kimi-k2.6"},
         "gen_role": "model2",
         "referee_role": "model1",
         "asr_mode": "mock",

@@ -1,22 +1,20 @@
 """AI 设置（R-023/R-108/R-138）：模型1/2 槽位、生成方/评审方、ASR、讨论轮次、每日篇数。
 
-配置全部存 `app_kv`，保存即生效（无需重启）。旧 `/generation-model` 接口保留以兼容。
+模型选择存 `app_kv`，凭据由服务端读取。旧 `/generation-model` 接口保留以兼容。
 """
 
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
-from ..core.log import get_logger
 from ..db import get_db
 from ..models.kv import Kv
-from ..services import budget_settings, model_health, model_settings
+from ..services import budget_settings, llm_router, model_health, model_settings
 
 router = APIRouter()
-log = get_logger("settings")
 
 MODES = ["deepseek", "kimi", "random", "alternate"]
 
@@ -35,7 +33,20 @@ class SlotIn(BaseModel):
     key: str = ""
 
 
+class OpenAIIn(BaseModel):
+    enabled: StrictBool
+    model: str
+    uses: list[str]
+
+
+class TestTargetIn(BaseModel):
+    target: str
+    model: str | None = None
+    vendor: str | None = None
+
+
 class ModelsIn(BaseModel):
+    openai: OpenAIIn | None = None
     model1: SlotIn
     model2: SlotIn
     gen_role: str
@@ -90,11 +101,14 @@ def _feature_routes_payload(db: Session, slots: dict[str, dict]) -> dict:
 
 def _models_payload(db: Session) -> dict:
     config = model_settings.get_model_config(db)
+    route = llm_router.snapshot(db, config)
     slots: dict[str, dict] = {}
     for slot in ("model1", "model2"):
-        item = dict(config[slot])
+        item: dict = {"vendor": config[slot]["vendor"], "model": config[slot]["model"], "key": ""}
         vendor = item["vendor"]
-        has_key, from_env = _effective_key(item, vendor)
+        has_key, from_env = _effective_key(config[slot], vendor)
+        item["ready"] = has_key
+        item["capabilities"] = model_settings.capabilities(vendor, str(item["model"]))
         item["base_url"] = model_settings.env_base_url_for(vendor)
         item["key_present"] = has_key
         item["key_from_env"] = from_env
@@ -102,8 +116,23 @@ def _models_payload(db: Session) -> dict:
         item["key_hint"] = model_settings.VENDORS[vendor]["key_hint"]
         slots[slot] = item
 
+    selected = config["openai"]
+    base = {"writer": route.gen_role, "reviewer": route.referee_role, **route.routes}
+    effective = {}
+    for purpose, default in base.items():
+        target = route.selected(purpose, default if default in model_settings.ROLES else "model1")
+        current = route.slot(target)
+        effective[purpose] = {"target": target, "vendor": current["vendor"], "model": current["model"],
+                              "ready": bool(current["api_key"])}
     return {
         **slots,
+        "openai": {
+            **selected, "models": model_settings.OPENAI_MODELS,
+            "key_present": bool(model_settings.openai_key()),
+            "ready": bool(route.slot("openai")["api_key"]),
+            "capabilities": model_settings.capabilities("openai", selected["model"]),
+        },
+        "effective": effective,
         "gen_role": config["gen_role"],
         "referee_role": config["referee_role"],
         "asr": {
@@ -126,65 +155,60 @@ def _models_payload(db: Session) -> dict:
             }
             for vid, meta in model_settings.VENDORS.items()
         },
-        "warnings": [
-            "API Key 以明文保存在本地数据库（app_kv），请限制数据库访问权限。",
-            "修改后立即生效，无需重启。",
-            *([f"双模型兼容性自检：{w}" for w in (model_health.last_result(db) or {}).get("warnings", [])]),
-        ],
-        "selfcheck": model_health.last_result(db),
+        "warnings": (["OpenAI 配置无法识别，已停用。请重新选择型号并保存。"]
+                     if selected.get("invalid") else ["保存后立即生效。仅手动测试会发送测试请求。"]),
+        "selfcheck": model_health.public_history(db),
         "budgets": budget_settings.budget_map(db),  # R-143：各功能推理预算
-        "feature_routes": _feature_routes_payload(db, model_settings.resolve_slots(db)),  # R-232
+        "feature_routes": _feature_routes_payload(db, route.slots),  # R-232
         "migrated_from_legacy": bool(config.get("migrated_from_legacy")),
     }
 
 
-def _selfcheck_task(db: Session, payload: dict) -> dict:
-    """后台任务：保存模型配置后跑一次双模型兼容性自检（R-139）。"""
-    res = model_health.run_selfcheck(db, triggered_by=str(payload.get("triggered_by") or "save"))
-    if res["ok"]:
-        return {"message": "模型1/2 在样例功能上均兼容"}
-    return {"message": "发现问题：" + "；".join(res["warnings"])[:200]}
-
-
 @router.get("/models", response_model=dict)
-def get_models(db: Session = Depends(get_db)):
+def get_models(db: Session = Depends(get_db)) -> dict:
     """AI 设置 → 模型设置：当前模型1/2、生成方/评审方、ASR、轮次、每日篇数。"""
     return _models_payload(db)
 
 
 @router.put("/models", response_model=dict)
-def put_models(payload: ModelsIn, db: Session = Depends(get_db)):
+def put_models(payload: ModelsIn, db: Session = Depends(get_db)) -> dict:
     """保存模型设置；非法配置返回 400 并给出可读原因。保存后立即生效。"""
     try:
-        model_settings.save_model_config(db, payload.model_dump())
-    except model_settings.ModelConfigError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if payload.debate_rounds is not None:
-        set_rounds(RoundsIn(rounds=payload.debate_rounds), db)
-    if payload.topics_count is not None:
-        model_settings.save_topics_count(db, payload.topics_count)
-    # R-143：推理预算（非法输入 400）
-    try:
+        model_settings.save_model_config(db, payload.model_dump(), commit=False)
+        if payload.debate_rounds is not None:
+            model_settings._kv_set(db, "debate_rounds", str(payload.debate_rounds))
+        if payload.topics_count is not None:
+            model_settings.save_topics_count(db, payload.topics_count, commit=False)
         if payload.reset_budgets:
-            budget_settings.reset_budgets(db)
+            budget_settings.reset_budgets(db, commit=False)
         elif payload.budgets:
-            budget_settings.save_budgets(db, payload.budgets)
-    except budget_settings.BudgetConfigError as exc:
+            budget_settings.save_budgets(db, payload.budgets, commit=False)
+        if payload.feature_routes:
+            model_settings.save_feature_routes(db, payload.feature_routes, commit=False)
+        db.commit()
+    except (model_settings.ModelConfigError, budget_settings.BudgetConfigError) as exc:
+        db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # R-232：功能级模型路由（非法组/非法值 400）
-    if payload.feature_routes:
-        try:
-            model_settings.save_feature_routes(db, payload.feature_routes)
-        except model_settings.ModelConfigError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # R-139：保存后异步跑一次双模型兼容性自检（不阻塞界面；结果回到 GET /models 的 selfcheck）
-    try:
-        from ..tasks import start_task
-
-        start_task("model_selfcheck", {"triggered_by": "save"}, _selfcheck_task)
-    except Exception as exc:  # noqa: BLE001 入队失败不能影响保存本身
-        log.warning("双模型兼容性自检入队失败：%s", exc)
     return _models_payload(db)
+
+
+@router.post("/models/test", status_code=202)
+def test_model(payload: TestTargetIn, db: Session = Depends(get_db)) -> dict[str, int]:
+    from ..tasks import start_task
+
+    if payload.target not in (*model_settings.ROLES, "openai"):
+        raise HTTPException(status_code=400, detail="未知的测试目标")
+    try:
+        target = model_health.connection_target(db, payload.target)
+    except model_settings.ModelConfigError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if ((payload.model and payload.model != target["model"])
+            or (payload.vendor and payload.vendor != target["vendor"])):
+        raise HTTPException(status_code=409, detail="设置已变化，请重新读取后再测试")
+    try:
+        return {"task_id": start_task("model_selfcheck", target, model_health.test_target)}
+    except Exception:
+        raise HTTPException(status_code=502, detail="测试任务暂时无法启动") from None
 
 
 @router.get("/asr", response_model=dict)
@@ -196,16 +220,19 @@ def get_asr_config(db: Session = Depends(get_db)):
 
 # ---------- 兼容旧接口（前端已改用 /models） ----------
 @router.get("/generation-model", response_model=dict)
-def get_mode(db: Session = Depends(get_db)):
+def get_mode(db: Session = Depends(get_db)) -> dict:
     """旧接口：把「生成方」映射回 deepseek/kimi 以便展示。"""
     slots = model_settings.resolve_slots(db)
     gen_role, _ref = model_settings.generation_roles(db)
     gen_vendor = slots[gen_role]["vendor"]
-    return {"mode": "deepseek" if gen_vendor == "deepseek" else "kimi", "modes": MODES, "detailed": True}
+    writer = llm_router.snapshot(db).author_pair()[0]
+    return {"mode": gen_vendor, "modes": MODES, "detailed": True,
+            "effective_writer": {"target": writer["slot"], "vendor": writer["vendor"],
+                                 "model": writer["model"], "ready": bool(writer["api_key"])}}
 
 
 @router.put("/generation-model", response_model=dict)
-def set_mode(payload: ModeIn, db: Session = Depends(get_db)):
+def set_mode(payload: ModeIn, db: Session = Depends(get_db)) -> dict:
     """旧接口：deepseek/kimi 映射为对应槽位当生成方；random/alternate 已下线。"""
     if payload.mode in ("random", "alternate"):
         raise HTTPException(
@@ -213,6 +240,9 @@ def set_mode(payload: ModeIn, db: Session = Depends(get_db)):
             detail="随机/轮流策略已下线；请在「AI 设置 → 模型设置」里直接选择生成方与评审方",
         )
     slots = model_settings.resolve_slots(db)
+    if (llm_router.snapshot(db).author_pair()[0]["slot"] == "openai"
+            or all(slot["vendor"] == payload.mode for slot in slots.values())):
+        raise HTTPException(status_code=409, detail="请通过完整模型设置选择写作模型")
     target = next((slot for slot in ("model1", "model2") if slots[slot]["vendor"] == payload.mode), None)
     if target is None:
         raise HTTPException(status_code=400, detail=f"没有厂家为 {payload.mode} 的模型槽位，请先在「模型设置」里配置")
