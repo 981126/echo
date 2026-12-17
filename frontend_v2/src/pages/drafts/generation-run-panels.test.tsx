@@ -28,6 +28,64 @@ describe('GenerationRunPanels', () => {
     expect(screen.getByText('一个核心承诺')).toBeInTheDocument()
     fireEvent.click(screen.getByText('用此角度重新生成'))
     expect(onAngle).toHaveBeenCalledWith('a2')
+    expect(screen.queryByText(/前 5 秒估读|历史作品参考|未选开场|编辑判断/)).not.toBeInTheDocument()
+  })
+
+  it('shows the original sources and keeps rates distinct from counts per 1,000 plays', () => {
+    const ref = { video_id: 12, post_id: 23, title: '面试追问', quote: '他问我，为什么现在走？',
+      percentile: 82.5, comparison_count: 18, snapshot_date: '2026-12-15' }
+    render(<GenerationRunPanels run={run({ evidence: { references: [
+      { ...ref, focus: 'finish_5s_rate', value: 0.693 },
+      { ...ref, video_id: 13, post_id: 24, title: '作品二', focus: 'finish_rate', value: 0.17 },
+      { ...ref, video_id: 14, post_id: 25, title: '作品三', focus: 'follower_per_1k', value: 2.3467981 },
+      { ...ref, video_id: 15, post_id: 26, title: '作品四', focus: 'comments_per_1k', value: 0 }
+    ] } })} onAngle={vi.fn()} reworking={false} />)
+    expect(screen.getByText('面试追问')).toHaveAttribute('href', '#/videos?edit=12')
+    expect(screen.getByText(/5 秒完播率 69.3%/)).toHaveAttribute('href', '#/video-review?post=23')
+    expect(screen.getByText(/完整播放率 17%/)).toBeInTheDocument()
+    expect(screen.getByText(/每千次播放新增关注 2.35/)).toBeInTheDocument()
+    expect(screen.getByText(/每千次播放评论 0/)).toBeInTheDocument()
+    expect(screen.getAllByText(/18 条.*第 82.5 百分位.*2026-12-15/)).toHaveLength(4)
+    expect(screen.getAllByText(ref.quote)).toHaveLength(4)
+    expect(screen.getByText(/整条作品.*不能.*单句/)).toBeInTheDocument()
+  })
+
+  it('keeps unused openings read-only and locates the reviewed line', () => {
+    const onLocate = vi.fn()
+    const script = '面试官问我，为什么现在走？'
+    const preview = { text: script, characters: 11, sample_count: 7 }
+    const watch = {
+      first5: { score: 4, quote: script, reason: '直接还原了问题' },
+      hold: { score: 3, quote: '先别忙着解释。', reason: '这里可以更快给出答案' }
+    }
+    render(<GenerationRunPanels run={run({
+      blueprint: { hook: { alternatives: ['我会先反问一句。'] } },
+      attempts: { stages: { opening_check: { preview } } },
+      review: { executed: true, watch }
+    })} script={script} onAngle={vi.fn()} onLocate={onLocate} reworking={false} />)
+    expect(screen.getByText('我会先反问一句。').closest('button')).toBeNull()
+    expect(screen.getByText(/前 5 秒估读.*11 字.*7 条本人/)).toBeInTheDocument()
+    expect(screen.getByText(script)).toBeInTheDocument()
+    expect(screen.getByText(/编辑判断.*平台预测/)).toBeInTheDocument()
+    expect(screen.getByText(/五秒留人.*4\/5/)).toBeInTheDocument()
+    expect(screen.getByText(/中段推进.*3\/5/)).toBeInTheDocument()
+    expect(screen.getByText(/直接还原了问题/)).toBeInTheDocument()
+    expect(screen.queryByText(/关注理由/)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByText('定位原句 · ' + script))
+    expect(onLocate).toHaveBeenCalledWith(script)
+  })
+
+  it('labels rough estimates and does not present an old opening as the current draft', () => {
+    const preview = { text: '修改前的开头', characters: 6, sample_count: 0 }
+    const item = run({ attempts: { stages: { opening_check: { preview } } },
+      review: { executed: true, watch: { follow: { score: 2, quote: preview.text, reason: '价值不明' } } } })
+    const props = { run: item, script: preview.text, onAngle: vi.fn(), onLocate: vi.fn(), reworking: false }
+    const { rerender } = render(<GenerationRunPanels {...props} />)
+    expect(screen.getByText(/前 5 秒估读.*粗估/)).toBeInTheDocument()
+    rerender(<GenerationRunPanels {...props} changed script="改过的正文" />)
+    expect(screen.getByText(/上次审稿结果/)).toBeInTheDocument()
+    expect(screen.queryByText(/前 5 秒估读/)).not.toBeInTheDocument()
+    expect(screen.getByText('定位原句 · ' + preview.text)).toBeDisabled()
   })
 
   it('distinguishes needs_input and unexecuted review', () => {

@@ -25,29 +25,28 @@ def test_blind_materials_resume_and_score(tmp_path: Path, monkeypatch: pytest.Mo
     calls = []
 
     def fake(self: Any, messages: list[dict], **_: Any) -> dict:
-        stage = messages[0]["content"]
+        stage = messages[0]["content"].splitlines()[0]
         calls.append(stage)
-        if stage == "author_angle":
-            return {"angles": [{"title": "判断"}]}
+        if stage == "creator_script":
+            assert "openers" in messages[0]["content"] and "五秒估读" in messages[1]["content"]
         return {"script": stage}
 
     monkeypatch.setattr(llm_router.RoutedLLM, "chat_json", fake)
     route = llm_router.RouteSnapshot(
         {"model1": {"slot": "model1", "model": "sample", "vendor": "local"}}, "model1", "model1"
     )
-    prompts = {
-        k: k for k in ("author_angle", "author_blueprint", "author_write", "author_script_compose")
-    }
-    cases = [{"topic": t, "samples": []} for t in TRIAL]
+    prompts = {k: k for k in ("author_script_compose", "creator_script")}
+    cases = [{"topic": t, "samples": [], "pace": (5, 3)} for t in TRIAL]
     for _ in range(2):
         generate(tmp_path, cases, route, prompts)
-    assert len(calls) == len(TRIAL) * 4
+    assert calls == ["author_script_compose", "creator_script"] * len(TRIAL)
     rows = json.loads((tmp_path / "blind.json").read_text())
     keys = json.loads((tmp_path / "private.json").read_text())["keys"]
     with pytest.raises(ValueError):
         score(rows, keys, TRIAL)
     for row in rows:
         row["偏好"] = keys[row["topic"]]
+        assert row[row["偏好"]]["五秒估读"] == "creat"
         for label in ("A", "B"):
             row[label].update({**dict.fromkeys(FIELDS, 4), "关键错误": False})
     assert score(rows, keys, TRIAL)["通过"]

@@ -56,7 +56,15 @@ def test_hypothetical_interview_line_is_not_the_authors_experience() -> None:
                         online_source_ids=set(), evidence_text="")
 
     check(example)
+    check("把每句“我做过”后面的话读完。")
+    with pytest.raises(GenerationValidationError, match="第一人称经历"):
+        check("把每句“我做过”后面的话读完。我做过会计。")
     check("比如你负责对账，你可以说：「我做过自动对账。」")
+    check("出门前别背简历，先打开手机录音，只说一句“我叫某某，我做过的某件事是……”，然后立刻关掉。")
+    with pytest.raises(GenerationValidationError, match="第一人称经历"):
+        check("我先打开手机录音，只说一句“我做过自动对账。”")
+    with pytest.raises(GenerationValidationError, match="第一人称经历"):
+        check("你打开手机录音，只说一句“我做过自动对账。”我做过报销审核。")
     for body in ("“我做过自动对账。”", "假设你要面试。我做过自动对账。", "我当年说：“我做过自动对账。”",
                  example + "我做过同样的事。", "假设你要面试，我说：“我做过销售。”"):
         with pytest.raises(GenerationValidationError, match="第一人称经历"):

@@ -14,6 +14,7 @@ from app.models.platform import Creator
 from app.models.video import Transcript, Video
 from app.services import generation_pipeline as pipeline
 from app.services import llm_router
+from app.services.creator_script import CREATOR_REVIEW_SYSTEM, CREATOR_SCRIPT_SYSTEM, WRITING_CONTRACT
 from app.services.author_assets import (
     content_hash,
     extract_assets_from_videos,
@@ -151,9 +152,9 @@ def test_generation_runs_all_real_stages_and_passes(db, monkeypatch):
 
         def chat_json(self, messages, **_kwargs):
             system = messages[0]["content"]
-            if system == pipeline.AUTHOR_SCRIPT_COMPOSE_SYSTEM:
+            if system == CREATOR_SCRIPT_SYSTEM + "\n" + WRITING_CONTRACT:
                 calls.append("writing")
-                return {"angles": [{
+                return {"openers": ["投简历一直被拒。", "他怎么又没理你？", "换份简历有用吗？"], "angles": [{
                     "angle_id": "a1", "title": "先确认目标", "audience": "做选择的人",
                     "promise": "根据真实目标做可执行选择", "hook": "为什么常见建议会失效",
                     "reasoning": ["先确定目标", "再检查必要条件"], "required_asset_ids": [],
@@ -171,14 +172,23 @@ def test_generation_runs_all_real_stages_and_passes(db, monkeypatch):
                     "ending": "回扣目标",
                 },
                     "title": "先确认目标", "cover_text": "别急着选",
-                    "script": "投简历一直被拒。先确定目标，再检查必要条件。",
+                    "script": "投简历一直被拒。你把同一个岗位的要求拿出来，和原稿对一遍。先确定目标，再检查必要条件。",
                     "shells": {}, "claims": [{"text": "先确定目标", "type": "opinion", "evidence_ids": []}],
                 }
-            if system == pipeline.AUTHOR_SCRIPT_VERIFY_SYSTEM:
+            if system == CREATOR_REVIEW_SYSTEM:
                 assert "根据真实目标做可执行选择" in messages[1]["content"]
                 assert "目标变化时结论变化" in messages[1]["content"]
                 calls.append("review")
                 return {"logic_passed": True, "hard_issues": [], "attraction_score": 4, "author_score": 4, "issues": [],
+                        "edits": [
+                            {"quote": "投简历一直被拒。", "replacement": "投了四十多份简历。", "reason": "补数字"},
+                            {"quote": "投简历一直被拒。", "replacement": "简历又被拒了？", "reason": "换个开场"},
+                        ],
+                        "watch": {
+                            k: {"quote": v, "score": 4, "reason": "用岗位要求对照原稿，具体回答投递问题"}
+                            for k, v in {"first5": "投简历一直被拒。", "hold": "先确定目标，再检查必要条件。",
+                                         "follow": "和原稿对一遍", "response": "投简历一直被拒。"}.items()
+                        },
                         "promise_quote": "投简历一直被拒。", "payoff_quote": "先确定目标，再检查必要条件。"}
             raise AssertionError(system)
 
@@ -191,6 +201,11 @@ def test_generation_runs_all_real_stages_and_passes(db, monkeypatch):
     assert result["status"] == "succeeded"
     assert calls == ["writing", "review"]
     assert run.quality_passed is True
+    assert [edit["replacement"] for edit in json.loads(run.reviews_json)[-1]["edits"]] == ["简历又被拒了？"]
+    assert json.loads(run.blueprint_json)["hook"]["alternatives"] == ["他怎么又没理你？", "换份简历有用吗？"]
+    assert json.loads(run.model_trace_json)["writing"]["prompt_key"] == "creator_script"
+    assert json.loads(run.model_trace_json)["review"]["prompt_key"] == "creator_review"
+    assert json.loads(run.attempts_json)["stages"]["opening_check"]["preview"]["text"].startswith("投简历")
     assert json.loads(draft.quality)["passed"] is True
     assert "rounds" not in json.loads(draft.quality)
     assert compute_quality_passed(run) is True
@@ -214,7 +229,7 @@ def test_generation_runs_all_real_stages_and_passes(db, monkeypatch):
 
     original = _Client.chat_json
     def fail_review(self, messages, **kwargs):
-        if messages[0]["content"] == pipeline.AUTHOR_SCRIPT_VERIFY_SYSTEM:
+        if messages[0]["content"] == CREATOR_REVIEW_SYSTEM:
             calls.append("review_failed")
             raise LLMError("评审超时")
         return original(self, messages, **kwargs)
@@ -251,7 +266,7 @@ def test_generation_runs_all_real_stages_and_passes(db, monkeypatch):
     def check_experiment(self, messages, **kwargs):
         assert "作者指定讲法" in messages[1]["content"] and "用投简历的场景开头" in messages[1]["content"]
         result = original(self, messages, **kwargs)
-        if messages[0]["content"] == pipeline.AUTHOR_SCRIPT_VERIFY_SYSTEM:
+        if messages[0]["content"] == CREATOR_REVIEW_SYSTEM:
             result.update(angle_quote="先确定目标", experiment_quote=experiment_quote)
         return result
     monkeypatch.setattr(_Client, "chat_json", check_experiment)
@@ -305,8 +320,47 @@ def test_generation_runs_all_real_stages_and_passes(db, monkeypatch):
     assert pipeline.run_generation_pipeline(db, rework, draft)["status"] == "succeeded"
     writing, review = prompts
     assert "旧稿待改。" in writing and "旧稿待改。" not in review
-    assert "连续8字" in writing and "对方" in json.loads(writing)["本题口播提醒"]
-    assert "自我介绍刚讲完" in review
+    assert "连续8字" in WRITING_CONTRACT and "五秒" in writing and "本题口播提醒" not in writing
+    assert "自我介绍刚讲完你就坐" in writing and "你都知道对方要招人" not in writing
+    assert "你都知道对方要招人" in review
+
+    # 作者经历必须能逐句回源。只豁免已核实的一句，重复照搬仍失败。
+    experience = "我之前在深圳找工作的时候被拒过。"
+    source = _video(db, owner, experience, "找工作")
+    source.status = "published"
+    asset = _asset(db, owner, source, experience, experience, kind="experience")
+    monkeypatch.setattr(pipeline, "retrieve_author_assets", lambda *a, **kw: [
+        {"id": asset.id, "kind": "experience", "context": "", "evidence_refs": [{"quote": experience}]}
+    ])
+    monkeypatch.setattr(pipeline, "script_references", lambda *a: [
+        {"focus": "finish_rate", "quote": experience}
+    ])
+    copies = 1
+
+    def with_experience(self, messages: list[dict], **kwargs) -> dict:
+        result = original(self, messages, **kwargs)
+        if "script" in result:
+            result["script"] += experience * copies
+            result["claims"].append({"type": "author_experience", "text": experience, "evidence_ids": [asset.id]})
+        return result
+
+    monkeypatch.setattr(_Client, "chat_json", with_experience)
+    for copies, status in [(1, "succeeded"), (2, "needs_review")]:
+        checked = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic="找工作")
+        assert pipeline.run_generation_pipeline(db, checked, draft)["status"] == status
+
+    # 写完了但角度依据不足时，不覆盖作者当前稿，也不遗失候选。
+    def low_score(self, messages: list[dict], **kwargs) -> dict:
+        result = original(self, messages, **kwargs)
+        result["angles"][0]["author_fit"] = 4
+        return result
+
+    monkeypatch.setattr(_Client, "chat_json", low_score)
+    weak = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic="找工作")
+    assert pipeline.run_generation_pipeline(db, weak, draft)["status"] == "needs_review"
+    assert "低于 65" in weak.error
+    assert experience in draft.script
+    assert pipeline.generation_run_payload(weak, draft)["candidate"]["script"].startswith("投简历")
 
 
 def test_no_qualified_angle_does_not_write_or_pass(db, monkeypatch):

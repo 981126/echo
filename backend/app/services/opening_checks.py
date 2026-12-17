@@ -9,8 +9,14 @@
 
 from __future__ import annotations
 
+import json
 import re
 from difflib import SequenceMatcher
+from statistics import median
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ..models.video import Video
 
 MAX_FIRST_CHARS = 25
 WINDOW_CHARS = 70
@@ -158,9 +164,9 @@ def evaluate_opening(script: str, payoff: str = "", samples: list[str] | None = 
     if payoff.strip() and result["metrics"].get("payoff_ratio") is None:
         result["warnings"].append({"rule": "payoff_missing", "detail": "未找到提纲中的兑现原句，需结合审稿核对"})
     head = clean_text(script)[:OVERLAP_SCAN_CHARS]
-    for quote in allowed_quotes or []:
-        if len(clean_text(quote)) >= MIN_SAMPLE_OVERLAP and quote in script:
-            head = head.replace(clean_text(quote), "□" * len(clean_text(quote)), 1)
+    for excerpt in dict.fromkeys(clean_text(q) for q in allowed_quotes or [] if q in script):
+        if len(excerpt) >= MIN_SAMPLE_OVERLAP:
+            head = head.replace(excerpt, "□" * len(excerpt), 1)
     overlap = max_sample_overlap(head, samples or [])
     result["metrics"]["max_overlap"] = overlap
     if overlap >= MIN_SAMPLE_OVERLAP:
@@ -173,3 +179,75 @@ def evaluate_opening(script: str, payoff: str = "", samples: list[str] | None = 
         )
     result["passed"] = not result["issues"]
     return result
+
+
+_SPOKEN_CHAR = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
+_TRAILING_MARKS = re.compile(r"""[。！？!?….”’」』）】"')\]]*""")
+
+
+def opening_pace(corpus: list[tuple[Video, str]]) -> tuple[int, int]:
+    """估算本人开头五秒能念的字数。时间从成片起点算，不补偿静默。"""
+    counts: list[float] = []
+    for video, _ in corpus:
+        tr = video.transcript
+        if not tr or tr.timeline_precision != "sentence":
+            continue
+        try:
+            rows = json.loads(tr.sentences)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(rows, list):
+            continue
+        previous, total = 0, 0.0
+        for row in rows:
+            if not isinstance(row, dict):
+                break
+            start, end, text = row.get("start_ms"), row.get("end_ms"), row.get("text")
+            if type(start) is not int or type(end) is not int or not previous <= start < end:
+                break
+            if not isinstance(text, str) or not text.strip():
+                break
+            if start < 5000:
+                total += len(_SPOKEN_CHAR.findall(text)) * (min(end, 5000) - start) / (end - start)
+            previous = end
+        else:
+            if previous >= 5000 and 5 <= total <= 50:
+                counts.append(total)
+    return (int(median(counts) + 0.5), len(counts)) if len(counts) >= 3 else (20, 0)
+
+
+def opening_preview(script: str, pace: tuple[int, int]) -> dict[str, Any]:
+    characters, sample_count = pace
+    text = script.strip()
+    for index, char in enumerate(_SPOKEN_CHAR.finditer(text), 1):
+        if index == characters:
+            marks = _TRAILING_MARKS.match(text, char.end())
+            text = text[:marks.end() if marks else char.end()]
+            break
+    return {"text": text, "characters": characters, "sample_count": sample_count}
+
+
+def alternative_openings(raw: Any, script: str, samples: list[str]) -> list[str]:
+    """保留最多两个未被正文采用、未照抄原片且彼此不同的短开场。"""
+    if not isinstance(raw, list):
+        return []
+
+    def plain(text: str) -> str:
+        return "".join(_SPOKEN_CHAR.findall(text)).lower()
+
+    body = plain(script)
+    originals = [plain(sample) for sample in samples]
+    alternatives: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or len(item.strip()) > 60:
+            continue
+        key = plain(item)
+        if not key or max_sample_overlap(key, originals) >= MIN_SAMPLE_OVERLAP:
+            continue
+        others = [body[:len(key)], *(plain(other) for other in alternatives)]
+        if any(SequenceMatcher(None, key, other).ratio() >= 0.8 for other in others):
+            continue
+        alternatives.append(item.strip())
+        if len(alternatives) == 2:
+            break
+    return alternatives

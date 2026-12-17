@@ -118,6 +118,8 @@ R-279 至 R-282 复用 JSON 字段。`model_trace_json` 记录实际模型。`ev
 
 **索引**：`ix_generation_runs_draft_id_id`、`ix_generation_runs_creator_status`。
 
+R-280 的 `evidence_json.references` 记录同题作品片段、单项表现及比较范围，`blueprint_json.hook.alternatives` 保存未选开场。`attempts_json.watch_version=1` 时按 `stages.opening_check.preview` 的估读片段核查 `reviews_json[].watch` 中前五秒、中段、关注和讨论共鸣的分数、引文与判断。旧记录不回填。
+
 **外键**：`creator_id` → `creators.id`；`draft_id` → `drafts.id`
 
 ---

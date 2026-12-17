@@ -178,12 +178,14 @@ class OpenAIClient:
         model: str,
         supports_temperature: bool = True,
         timeout_seconds: int | None = None,
+        disable_thinking: bool = False,
     ):
         self.base_url = (base_url or "").rstrip("/")
         self.api_key = api_key or ""
         self.model = model or ""
         # 推理模型（如 kimi-k2.6）只允许 temperature=1 → 不传该参数
         self.supports_temperature = supports_temperature
+        self.disable_thinking = disable_thinking
         if timeout_seconds is None:
             timeout_seconds = int(getattr(get_settings(), "llm_timeout_seconds", 0) or 0) or self.DEFAULT_TIMEOUT_SECONDS
         self.timeout_seconds = max(30, int(timeout_seconds))
@@ -278,6 +280,8 @@ class OpenAIClient:
 
     def _chat_json(self, messages: list[dict], temperature: float, max_tokens: int) -> dict:
         payload = {"model": self.model, "messages": messages, "max_tokens": max_tokens}
+        if self.disable_thinking:
+            payload["thinking"] = {"type": "disabled"}
         if self.supports_temperature:
             payload["temperature"] = temperature
             payload["response_format"] = {"type": "json_object"}

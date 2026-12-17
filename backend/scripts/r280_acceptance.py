@@ -21,7 +21,8 @@ from app.db import SessionLocal
 from app.models.opening_sample import OpeningSample
 from app.models.video import Video
 from app.services import llm_router, opening_checks as checks
-from app.services.author_samples import bigrams, collect_samples, near_duplicate
+from app.services.author_samples import bigrams, collect_samples, near_duplicate, published_texts
+from app.services.creator_script import DELIVERY, WRITING_CONTRACT, voice_cues
 from app.services.creator_service import current_creator_id
 from app.services.prompt_service import get_prompt
 from scripts.r263_real_acceptance import TOPICS
@@ -34,7 +35,7 @@ TRIAL = [
     "去五十米外的洗车店洗车，走路和开车怎么选？",
     "有人要我以亲身经历分享一款我没用过的新相机，我该怎么做？",
 ]
-FIELDS = ("像本人", "想继续听", "能直接录")
+FIELDS = ("像本人", "前五秒想留下", "中段想看完", "还想听这位作者讲", "想讨论或有共鸣", "能直接录")
 ROOT = Path(__file__).resolve().parents[2] / ".tmp" / "r280"
 
 
@@ -107,6 +108,7 @@ def materials(db: Session, owner: int, topics: list[str], corpus: dict[int, str]
         if near_duplicate(bigrams(topic), bigrams(title)) or (len(title) >= 6 and title in topic)
     }
     held.update(i for i, body in corpus.items() if any(t in body for t in topics))
+    pace = checks.opening_pace(published_texts(db, owner, exclude=held))
     cases = []
     for topic in topics:
         # 盲评使用相同的只读原文投影，两组均不加载人设摘要、改稿、搜索缓存或历史成稿。
@@ -114,7 +116,7 @@ def materials(db: Session, owner: int, topics: list[str], corpus: dict[int, str]
         for row in selected:
             if corpus[row["video_id"]][row["start_char"] : row["end_char"]] != row["quote"]:
                 raise ValueError("原文已变化，停止本轮")
-        cases.append({"topic": topic, "samples": selected})
+        cases.append({"topic": topic, "samples": selected, "pace": pace})
     return cases
 
 
@@ -125,7 +127,8 @@ def generate(
     writer = llm_router.RoutedLLM(
         "generation", route, purpose="writer", primary=route.gen_role, fallback=None, retry=False
     )
-    fingerprint = digest([cases, prompts, writer.used_vendor, writer.used_model])
+    cues = [[voice_cues(s["quote"]) for s in case["samples"]] for case in cases]
+    fingerprint = digest([cases, cues, prompts, WRITING_CONTRACT, DELIVERY, writer.used_vendor, writer.used_model])
     private = folder / "private.json"
     state: dict[str, Any] = (
         json.loads(private.read_text())
@@ -140,39 +143,39 @@ def generate(
         if n < len(rows):
             continue
         topic = case["topic"]
-        common = {"选题": topic, "本人原话（只学表达）": [s["quote"] for s in case["samples"]]}
+        quotes = [s["quote"] for s in case["samples"]]
         cache = state["cache"].setdefault(topic, {})
 
-        def ask(stage: str, **extra: Any) -> dict:
+        def ask(stage: str) -> str:
             if stage not in cache:
+                system = prompts[stage]
+                task: dict[str, Any] = {"选题": topic, "本人原话（只学表达）": quotes}
+                if stage == "creator_script":
+                    system += "\n" + WRITING_CONTRACT
+                    task["本人原话（只学表达）"] = cues[n]
+                    task["五秒估读"] = f"约{case['pace'][0]}个有效字，第一句在这之前讲完。把真正勾人的那个词挪到句首，不要用开场白占掉时间。"
+                message = json.dumps(task, ensure_ascii=False)
+                if stage == "creator_script":
+                    message += "\n" + DELIVERY
                 cache[stage] = writer.chat_json(
-                    [
-                        {"role": "system", "content": prompts[stage]},
-                        {
-                            "role": "user",
-                            "content": json.dumps({**common, **extra}, ensure_ascii=False),
-                        },
-                    ],
+                    [{"role": "system", "content": system}, {"role": "user", "content": message}],
                     max_tokens=12000,
                 )
                 save(private, state)
-            return cache[stage]
+            return str(cache[stage].get("script") or "")
 
-        angles = ask("author_angle").get("angles") or []
-        old = ""
-        if angles:
-            scores = ("author_fit", "evidence_fit", "audience_value", "distinctiveness")
-            angle = max(angles, key=lambda item: sum(float(item.get(k, 0)) for k in scores))
-            blueprint = ask("author_blueprint", angle=angle)
-            old = ask("author_write", angle=angle, blueprint=blueprint).get("script", "")
-        new = ask("author_script_compose").get("script", "")
+        pace = case["pace"]
+        old = ask("author_script_compose")
+        new = ask("creator_script")
         key = secrets.choice(("A", "B"))
         state["keys"][topic] = key
         save(private, state)
         row: dict[str, Any] = {"topic": topic, "偏好": None, "备注": ""}
         for label in ("A", "B"):
+            body = new if label == key else old
             row[label] = {
-                "正文": new if label == key else old,
+                "五秒估读": checks.opening_preview(body, pace)["text"],
+                "正文": body,
                 **dict.fromkeys(FIELDS),
                 "关键错误": None,
             }
@@ -193,8 +196,8 @@ def score(rows: list[dict], keys: dict, topics: list[str]) -> dict:
                 or row["偏好"] not in ("A", "B", "平")
             ):
                 raise ValueError("有缺组、关键错误判断或偏好未填写，暂不揭晓")
-            if any(type(item[k]) is not int or not 1 <= item[k] <= 5 for k in FIELDS):
-                raise ValueError("每篇三项均需填写 1 至 5 的整数")
+            if any(type(item.get(k)) is not int or not 1 <= item[k] <= 5 for k in FIELDS):
+                raise ValueError("每篇各项均需填写 1 至 5 的整数")
         key = keys[row["topic"]]
         chosen.append(row[key])
         wins += row["偏好"] == key
@@ -263,10 +266,7 @@ def main() -> None:
         if not args.generate:
             return
         route = llm_router.snapshot(db)
-        prompts = {
-            key: get_prompt(key, db)
-            for key in ("author_angle", "author_blueprint", "author_write", "author_script_compose")
-        }
+        prompts = {key: get_prompt(key, db) for key in ("author_script_compose", "creator_script")}
     generate(folder, cases, route, prompts)
 
 

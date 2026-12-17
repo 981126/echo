@@ -45,6 +45,15 @@ export interface GenerationAsset {
   score?: number
 }
 
+const REFERENCE_LABELS = {
+  finish_5s_rate: '5 秒完播率',
+  finish_rate: '完整播放率',
+  follower_per_1k: '每千次播放新增关注',
+  comments_per_1k: '每千次播放评论'
+}
+
+const WATCH_LABELS = { first5: '五秒留人', hold: '中段推进', follow: '关注理由', response: '讨论或共鸣' }
+
 export interface GenerationReview {
   executed?: boolean
   logic_passed?: boolean
@@ -53,6 +62,7 @@ export interface GenerationReview {
   edits?: { quote: string; replacement: string; reason: string }[]
   attraction_score?: number
   author_score?: number
+  watch?: Partial<Record<keyof typeof WATCH_LABELS, { score: number; quote: string; reason: string }>>
   hard_issues?: { quote?: string; problem?: string; fix?: string }[]
   issues?: { dimension?: string; quote?: string; problem?: string; fix?: string }[]
 }
@@ -69,19 +79,26 @@ export interface GenerationRun {
   current?: boolean
   can_review?: boolean
   candidate?: ScriptCandidate
-  attempts?: { stages?: { opening_check?: { warnings?: { detail: string }[] } } }
+  attempts?: { stages?: { opening_check?: {
+    warnings?: { detail: string }[]
+    preview?: { text: string; characters: number; sample_count: number }
+  } } }
   selected_angle?: GenerationAngle
   angles?: GenerationAngle[]
   blueprint?: {
     goal?: unknown
     audience?: unknown
     core_promise?: unknown
-    hook?: { text?: string; payoff?: string }
+    hook?: { text?: string; payoff?: string; alternatives?: string[] }
     reasoning_steps?: { claim?: string; inference?: string; limitations?: string }[]
     actions?: { precondition?: string; action?: string; expected_result?: string }[]
     ending?: string
   }
   evidence?: {
+    references?: {
+      video_id: number; post_id: number; title: string; quote: string; focus: keyof typeof REFERENCE_LABELS
+      value: number; percentile: number; comparison_count: number; snapshot_date: string
+    }[]
     author_assets?: GenerationAsset[]
     samples?: { video_id: number; title: string; quote: string; reason: string; scene: string; start_char: number }[]
     limitations?: string[]
@@ -144,10 +161,12 @@ export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onAppl
   const origin = run.origin
   const current = !changed && run.current !== false
   const busy = reworking || run.status === 'running' || run.status === 'queued'
-  const warnings = run.attempts?.stages?.opening_check?.warnings ?? []
+  const { warnings = [], preview } = run.attempts?.stages?.opening_check ?? {}
+  const openings = run.blueprint?.hook?.alternatives
   const selected = run.selected_angle?.angle_id
   const alternatives = (run.angles || []).filter((angle) => angle.angle_id !== selected && !angle.reject_reasons?.length)
   const review = run.review || { executed: false }
+  const watch = review.watch
   return (
     <div className="space-y-2" data-testid="generation-run-panels">
       {run.legacy_unverified && (
@@ -201,6 +220,10 @@ export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onAppl
             )}
           </>
         ) : <p className="text-muted-foreground">角度尚未确定，或本次没有合格角度。</p>}
+        {!!openings?.length && <div className="space-y-1">
+          <span className="text-muted-foreground">未选开场 · 仅供参考</span>
+          {openings.map((line, i) => <p key={i}>{line}</p>)}
+        </div>}
         {!!alternatives.length && (
           <div className="space-y-2 border-t border-border/60 pt-2">
             <span className="text-muted-foreground">备选角度（切换前会保存当前版本）</span>
@@ -232,6 +255,21 @@ export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onAppl
           </>}
         </div>}
         {run.evidence?.limitations?.map(text => <p key={text} className="text-muted-foreground">{text}</p>)}
+        {!!run.evidence?.references?.length && <div className="space-y-2">
+          <b>历史作品参考</b>
+          <p className="text-muted-foreground">数据反映整条作品的表现，不能归因于单句。评论多也可能是批评。</p>
+          {run.evidence.references.map(ref => (
+            <div key={ref.post_id}>
+              <a href={`#/videos?edit=${ref.video_id}`} className="text-accent hover:underline">{ref.title || `原视频 #${ref.video_id}`}</a>
+              {' · '}
+              <a href={`#/video-review?post=${ref.post_id}`} className="text-accent hover:underline">
+                {REFERENCE_LABELS[ref.focus]} {ref.focus.endsWith('_rate') ? Number((ref.value * 100).toFixed(1)) + '%' : Number(ref.value.toFixed(2))}
+              </a>
+              <p className="text-muted-foreground">同账号可比作品 {ref.comparison_count} 条 · 第 {ref.percentile} 百分位 · {ref.snapshot_date}</p>
+              <blockquote className="mt-1 whitespace-pre-line border-l-2 border-accent/40 pl-2">{ref.quote}</blockquote>
+            </div>
+          ))}
+        </div>}
         {!!run.evidence?.samples?.length && <b>本人连续口播 · 仅参考表达和节奏</b>}
         {run.evidence?.samples?.map(sample => <div key={sample.video_id}>
           <a href={`#/videos?edit=${sample.video_id}`} className="text-accent hover:underline">{sample.title || `原视频 #${sample.video_id}`}</a>
@@ -278,6 +316,22 @@ export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onAppl
             {run.models.review?.model && <span>审稿 · {run.models.review.model}</span>}
           </p>
         )}
+        {current && preview?.text && <div>
+          <p className="text-muted-foreground">前 5 秒估读 · 约 {preview.characters} 字 · {preview.sample_count ? `按 ${preview.sample_count} 条本人口播的语速估算` : '粗估'}</p>
+          <blockquote className="mt-1 whitespace-pre-line border-l-2 border-accent/40 pl-2">{preview.text}</blockquote>
+        </div>}
+        {watch && Object.keys(watch).length > 0 && <div className="space-y-2">
+          <p className="text-muted-foreground">编辑判断 · 仅供改稿参考，不代表平台预测</p>
+          {(Object.keys(WATCH_LABELS) as (keyof typeof WATCH_LABELS)[]).map(key => {
+            const item = watch[key]
+            return item && <div key={key}>
+              <b>{WATCH_LABELS[key]} · {item.score}/5</b>
+              <p>{item.reason}</p>
+              {item.quote && <button type="button" disabled={busy || !current || !onLocate || !script?.includes(item.quote)}
+                className="text-left underline disabled:opacity-60" onClick={() => onLocate?.(item.quote)}>定位原句 · {item.quote}</button>}
+            </div>
+          })}
+        </div>}
         {review.promise_quote && <p>开头承诺 · {formatValue(review.promise_quote)}</p>}
         {review.payoff_quote && <p>正文兑现 · {formatValue(review.payoff_quote)}</p>}
         {warnings.map(({ detail }) => <p key={detail} className="text-muted-foreground">提示 · {detail}</p>)}

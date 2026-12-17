@@ -17,20 +17,25 @@ from . import budget_settings, draft_status, llm_router
 from .author_assets import _cosine, retrieve_author_assets
 from .evidence import gather_online_cached, mark_logs_used, public_items
 from .llm import LLMError
-from .opening_checks import MIN_SAMPLE_OVERLAP, OVERLAP_SCAN_CHARS, evaluate_opening
-from .author_samples import collect_samples
+from .opening_checks import alternative_openings, evaluate_opening, opening_pace, opening_preview
+from .author_samples import collect_samples, published_texts
+from .creator_script import DELIVERY, REVIEW_CONTRACT, WRITING_CONTRACT, voice_cues
+from .script_references import script_references
 from .author_style import _avoid_words
 from .generation_validators import (
     GenerationValidationError,
     compute_quality_passed,
     content_hash,
     draft_hash,
+    extract_numbers,
     json_dict,
     json_list,
     script_hash,
     validate_angles,
     validate_blueprint,
     validate_claims,
+    watch_problem,
+    WATCH_CRITERIA,
 )
 from .prompt_service import get_prompt, get_prompt_version
 
@@ -189,9 +194,12 @@ def _call_json(
     require: tuple[str, ...],
 ) -> dict[str, Any]:
     version = get_prompt_version(prompt_key, db)
+    system = get_prompt(prompt_key, db)
+    if prompt_key == "creator_script":
+        system += "\n" + WRITING_CONTRACT
     data = client.chat_json(
         [
-            {"role": "system", "content": get_prompt(prompt_key, db)},
+            {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
         temperature=0.35 if stage == "review" else 0.65,
@@ -246,8 +254,14 @@ def _review_shape(raw: dict[str, Any], digest: str, script: str) -> dict[str, An
         quote = str(issue.get("quote") or "").strip()
         if not quote or quote not in script:
             raise GenerationValidationError("逻辑硬失败引用的正文原句不存在")
+    watch = raw.get("watch")
+    items = watch if isinstance(watch, dict) else {}
     return {
         **raw,
+        "watch": {key: item for key, item in items.items()
+                  if key in WATCH_CRITERIA and isinstance(item, dict)
+                  and type(item.get("score")) in (int, float) and 1 <= item["score"] <= 5
+                  and isinstance(item.get("quote"), str) and isinstance(item.get("reason"), str)},
         "executed": True,
         "script_hash": digest,
         "hard_issues": hard,
@@ -304,20 +318,6 @@ def _dump(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _delivery_note(topic: str, has_samples: bool) -> str:
-    if re.search(r"(?:怎么|怎样|如何).{0,8}(?:说|介绍|开口|回|问|谈|聊|拒绝|沟通|表达|解释|接话)", topic):
-        note = ("观众要听一句能照着说的话。没有指定开场时直接演，先让人听见那句说砸了的话，"
-                "接住其中一个词，当场换句话给他听。对方听完会追问什么？顺着这句问话再接一嘴。"
-                "前后用同一件小事。台词里直接说谁干了什么，别绕成‘我做过一件……的事’。"
-                "拿一个具体的麻烦把问答演完，别让观众自己去补答案。")
-    else:
-        note = "沿着本题这件事往下说。每句都接住上句的具体细节，不用旁白解释自己的写法。"
-    if has_samples:
-        note += (f"另起一个新场面，前{OVERLAP_SCAN_CHARS}字与样本去标点后不得连续{MIN_SAMPLE_OVERLAP}字相同。"
-                 "不要改几个字复述原片，也不要把提示语写进台词。")
-    return note
-
-
 def _verified_writer(db: Session, run: GenerationRun) -> GenerationRun | None:
     """只在同一作者和草稿内沿服务端生成的向前引用，找到实际写稿记录。"""
     current = run
@@ -367,11 +367,21 @@ def run_generation_pipeline(
     _set_stage(db, run, "assets", "正在查找本人连续口播和相关事实…")
     attempts = _attempts(run)
     attempts["pipeline_version"] = "R-280"
+    attempts["watch_version"] = 1
     _save_attempts(db, run, attempts)
     persona = _persona(db, run.creator_id, retrieval_query)
-    context = collect_samples(db, run.creator_id, retrieval_query, draft_id=draft.id)
-    assets = retrieve_author_assets(db, run.creator_id, retrieval_query, samples=context["samples"])
+    corpus = published_texts(db, run.creator_id)
+    pace = opening_pace(corpus)
+    context = collect_samples(db, run.creator_id, retrieval_query, draft_id=draft.id, corpus=corpus)
+    references = script_references(db, run.creator_id, run.topic, corpus)
+    context["references"] = references
+    sample_texts = [row["quote"] for row in context["samples"] + references]
     old = json_dict(prior.evidence_json) if prior else {}
+    required = set((selected or {}).get("required_asset_ids", []))
+    if inputs.get("review_only"):
+        required.update(a["id"] for a in old.get("author_assets", []))
+    assets = retrieve_author_assets(db, run.creator_id, retrieval_query, samples=context["samples"],
+                                    focus=run.topic, required_ids=required)
     online = old.get("online_sources", []) if selected or inputs.get("review_only") or inputs.get("retry") else []
     if not online and requires_external_facts(query, inputs.get("query_source", "")) and not inputs.get("review_only"):
         raw = gather_online_cached(db, run.topic, material=query, draft_id=draft.id,
@@ -395,11 +405,27 @@ def run_generation_pipeline(
             "本人原话（仅学表达）": [{"scene": r["scene"], "reason": r["reason"], "quote": r["quote"]}
                                  for r in context["samples"]]}
     message = _dump(task)
+    # 审稿方能逐字比对，写作方只取同题原话的语气，避免把旧故事拼成新稿。
+    task["本人原话（仅学表达）"] = [
+        {"场景": r["scene"], "接话和停顿": voice_cues(r["quote"])} for r in context["samples"]
+    ]
+    task["本人已确认人设及禁区"] = {
+        **persona, "tags": [tag if tag["label"] in persona["redlines"] or tag["conditions"] else tag["label"]
+                            for tag in persona["tags"]]
+    }
     if inputs.get("rework"):
         task["本次回炉"] = inputs["rework"]
-    task["本题口播提醒"] = _delivery_note(run.topic, bool(context["samples"]))
-    writing_message = _dump(task)
-    signature = script_hash(writing_message + get_prompt("author_script_compose", db) + get_prompt("author_script_verify", db))
+    focus_labels = {"finish_5s_rate": "五秒留人", "finish_rate": "同长度完播",
+                    "follower_per_1k": "千播涨粉", "comments_per_1k": "千播评论，未必赞同"}
+    task["同账号表现靠前的作品片段（仅供写法参考，不能归因单句）"] = [
+        {"整条作品的优势": focus_labels[r["focus"]], "接话和停顿": voice_cues(r["quote"])} for r in references
+    ]
+    task["五秒估读"] = f"约{pace[0]}个有效字，第一句在这之前讲完。把真正勾人的那个词挪到句首，不要用开场白占掉时间。"
+    if not any(a["kind"] == "experience" for a in sources) and not supplement:
+        task["经历边界"] = "本题没有可用的本人亲历。可以说自己的判断，不讲自己的履历和往事。不要填写 author_experience。"
+    writing_message = _dump(task) + "\n" + DELIVERY
+    signature = script_hash(writing_message + message + WRITING_CONTRACT + REVIEW_CONTRACT
+                            + get_prompt("creator_script", db) + get_prompt("creator_review", db))
     _complete_stage(db, run, "assets", {"input_hash": signature, "asset_count": len(assets), "sample_count": len(context["samples"])})
     reuse = bool(prior and (inputs.get("review_only") or (
         inputs.get("retry") and prior.status == "failed" and prior.stage == "review" and
@@ -441,12 +467,17 @@ def run_generation_pipeline(
                             selected_angle_id=json_dict(prior.selected_angle_json).get("angle_id"))
             selected = json_dict(prior.selected_angle_json)
         else:
-            _set_stage(db, run, "writing", "正在选择切入点并写口播正文…")
+            _set_stage(db, run, "writing", "正在比较开场并写完整口播…")
             attempts = _attempts(run)
             attempts["write_count"] += 1
             _save_attempts(db, run, attempts)
-            composed = _call_json(db, run, client=writer, stage="writing", prompt_key="author_script_compose",
+            composed = _call_json(db, run, client=writer, stage="writing", prompt_key="creator_script",
                                   user=writing_message, budget_key="debate_initial", require=())
+        data = {k: composed.get(k) for k in ("title", "cover_text", "script", "claims", "shells")}
+        for key in ("title", "cover_text", "script"):
+            data[key] = str(data[key] or "").strip() if not inputs.get("review_only") else str(data[key] or "")
+        if data["script"]:
+            run.draft_json = _dump(data)
         needs_input = composed.get("angles") == [] and composed.get("questions")
         accepted, rejected, questions = validate_angles(
             {"angles": json_list(run.angles_json)} if selected_angle_id and not needs_input else composed,
@@ -454,24 +485,25 @@ def run_generation_pipeline(
         accepted.sort(key=lambda a: (-a["total_score"], -float(a["audience_value"]), -float(a["distinctiveness"]), a["angle_id"]))
         run.angles_json = _dump(accepted + rejected)
         if not accepted:
+            if data["script"]:
+                reason = rejected[0]["reject_reasons"][0] if rejected else "没有可核实的创作角度"
+                return finish("needs_review", f"已保留候选稿，请核实角度与材料。{reason}")
             evidence["questions"] = questions[:1] or ["这条视频最想回答谁的什么具体问题？"]
             run.evidence_json = _dump(evidence)
             return finish("needs_input", evidence["questions"][0])
         angle = selected or accepted[0]
         if angle["angle_id"] not in {a["angle_id"] for a in accepted}:
-            return finish("needs_input", "原角度的材料已失效，请重选角度")
+            return finish("needs_review" if data["script"] else "needs_input", "原角度的材料已失效，请重选角度")
         run.selected_angle_json = _dump(angle)
         reused = {"reused_from": prior.id} if prior and reuse else {}
         _complete_stage(db, run, "angles", {**reused, "accepted": len(accepted), "rejected": len(rejected)})
-        data = {k: composed.get(k) for k in ("title", "cover_text", "script", "claims", "shells")}
-        for key in ("title", "cover_text", "script"):
-            data[key] = str(data[key] or "").strip() if not inputs.get("review_only") else str(data[key] or "")
-        run.draft_json = _dump(data)
         if not inputs.get("review_only") and (not data["title"] or len(data["title"]) > 255 or len(data["cover_text"]) > 100):
             raise GenerationValidationError("标题为空或标题、封面字过长，请核对")
         if composed.get("selected_angle_id") != angle["angle_id"]:
             raise GenerationValidationError("成稿采用的角度与选定角度不一致，请核对")
         blueprint = validate_blueprint(composed.get("blueprint"), angle=angle, asset_ids=set(kinds), online_source_ids=online_ids)
+        openings = blueprint["hook"].get("alternatives") if reuse else composed.get("openers")
+        blueprint["hook"]["alternatives"] = alternative_openings(openings, data["script"], sample_texts)
         run.blueprint_json = _dump(blueprint)
         _complete_stage(db, run, "blueprint", reused)
         body = data["script"]
@@ -491,31 +523,37 @@ def run_generation_pipeline(
         allowed_quotes = [q["text"] for q in (origin.get("evidence") or {}).get("quotes", [])
                           if isinstance(q, dict) and isinstance(q.get("text"), str)]
         allowed_quotes += re.findall(r"[“「]([^”」]+)[”」]", supplement)
-        opening = evaluate_opening(body, str(blueprint["hook"]["payoff"]), [r["quote"] for r in context["samples"]],
-                                   allowed_quotes=allowed_quotes)
+        # 亲历须先经过上面的完整句核实。只豁免该句一次，不放行相邻口播。
+        allowed_quotes.extend(str(c["text"]) for c in data["claims"] if c["type"] == "author_experience"
+                              and c.get("field", "script") == "script")
+        preview = opening_preview(body, pace)
+        opening = evaluate_opening(body, str(blueprint["hook"]["payoff"]), sample_texts, allowed_quotes=allowed_quotes)
+        opening["preview"] = preview
         _complete_stage(db, run, "opening_check", {**opening, "rewritten": False})
         if not opening["passed"]:
             raise GenerationValidationError("；".join(item["detail"] for item in opening["issues"]))
-        _set_stage(db, run, "review", "正在核对原话、事实和开头承诺是否兑现…")
+        _set_stage(db, run, "review", "正在核对前五秒、正文推进、关注理由和讨论点…")
         attempts = _attempts(run)
         attempts["review_count"] += 1
         _save_attempts(db, run, attempts)
         brief = {"已选角度": angle["title"], "核心承诺": angle["promise"], "受众": blueprint["audience"],
-                 "开头和兑现": blueprint["hook"], "判断与边界": blueprint["reasoning_steps"], "建议前提": blueprint["actions"]}
-        review_task = "核对所选承诺是否兑现。指定讲法和待验证改动若非空，分别用 angle_quote、experiment_quote 返回对应正文原句。未落实任一要求，logic_passed 为 false。"
-        raw_review = _call_json(db, run, client=reviewer, stage="review", prompt_key="author_script_verify",
-                                user=review_task + "\n" + message + "\n已选创作要求\n" + _dump(brief) + "\n待核对成稿\n" + _dump(data),
+                 "判断与边界": blueprint["reasoning_steps"], "建议前提": blueprint["actions"]}
+        review_task = ("先单看五秒估读原文\n" + preview["text"] + "\n完整成稿\n" + _dump(data)
+                       + "\n原任务与依据\n" + message + "\n创作要求\n" + _dump(brief) + "\n" + REVIEW_CONTRACT)
+        raw_review = _call_json(db, run, client=reviewer, stage="review", prompt_key="creator_review",
+                                user=review_task,
                                 budget_key="debate_critique", require=("logic_passed", "attraction_score", "author_score"))
         review = _review_shape(raw_review, run.final_script_hash, body)
         review["content_hash"] = content_hash(data["title"], data["cover_text"], body)
         review["edits"] = [x for x in review.get("edits") or [] if isinstance(x, dict)
                            and all(isinstance(x.get(k), str) and x[k].strip() for k in ("quote", "replacement", "reason"))
-                           and body.count(x["quote"]) == 1]
+                           and body.count(x["quote"]) == 1
+                           and set(extract_numbers(x["replacement"])) <= set(extract_numbers(x["quote"]))
+                           and not any(word and word in x["replacement"] for word in persona["redlines"])]
         run.reviews_json = _dump([review])
-        promise = str(review.get("promise_quote") or "").strip()
-        payoff = str(review.get("payoff_quote") or "").strip()
-        if not promise or not payoff or promise not in body or body.find(payoff, body.find(promise) + len(promise)) < 0:
-            return finish("needs_review", "未能在正文中依次核实开头承诺和兑现原句")
+        issue = watch_problem(review, body.strip(), preview["text"])
+        if issue:
+            return finish("needs_review", issue)
         for requirement, field, label in ((requested_angle, "angle_quote", "指定讲法"), (experiment, "experiment_quote", "待验证改动")):
             quote = str(review.get(field) or "").strip()
             if requirement and (not quote or quote not in body):
@@ -607,6 +645,8 @@ def generation_run_payload(run: GenerationRun, draft: Draft | None = None) -> di
     evidence = json_dict(run.evidence_json)
     current = bool(draft and reviews and reviews[-1].get("content_hash") == draft_hash(draft))
     data = json_dict(run.draft_json)
+    if not reviews and draft and data.get("script") and _attempts(run).get("watch_version"):
+        current = content_hash(data.get("title"), data.get("cover_text"), data["script"]) == draft_hash(draft)
     candidate = (data if draft and data.get("script") and run.status in ("failed", "needs_review")
                  and content_hash(data.get("title"), data.get("cover_text"), data["script"]) != draft_hash(draft) else None)
     return {
@@ -628,6 +668,7 @@ def generation_run_payload(run: GenerationRun, draft: Draft | None = None) -> di
             "online_sources": evidence.get("online_sources") or [],
             "questions": evidence.get("questions") or [],
             "samples": evidence.get("samples") or [],
+            "references": evidence.get("references") or [],
             "limitations": evidence.get("limitations") or [],
             "edit_pair": evidence.get("edit_pair"),
         },

@@ -276,10 +276,11 @@ def matches_experience(text: str, quotes: list[str]) -> bool:
     ))
 
 
-# 仅限明确假设、让观众试说且引号成对的台词。数字和主动声明的经历仍用全文逐条核实。
+# 仅限明确假设或请观众录音试说且引号成对的台词。数字和主动声明的经历仍用全文逐条核实。
 _AUDIENCE_EXAMPLE = re.compile(
-    r"(?:假设|假如|比如|比方说)你[^我“”「」\n]{0,80}"
+    r"(?:(?:假设|假如|比如|比方说)你[^我“”「」\n]{0,80}"
     r"(?:你(?:可以|就|不妨)?(?:这么|这样)?(?:说|讲|回答)|(?:那几句|这句话|你)就?换成)"
+    r"|(?:你(?:现在|先)?|请|(?:^|[。！？，\n])先)打开(?:手机)?录音[，, ]*(?:只|试着)?说一句)"
     r"[：:，, ]*(?:“[^“”\n]{1,180}”|「[^「」\n]{1,180}」)"
 )
 
@@ -345,6 +346,9 @@ def validate_claims(
     for name in ("title", "cover_text", "script"):
         narration = _AUDIENCE_EXAMPLE.sub(" ", script) if name == "script" else _text(draft.get(name))
         for match in re.finditer(r"我曾经|我之前|我当年|我亲测|我试过|我花了|我赚了|我遇到过|我的经历|我做过", narration):
+            # 单独引用经历动词讨论措辞，不代表声称做过某件事。
+            if name == "script" and (narration[match.start()-1:match.start()], narration[match.end():match.end()+1]) in {("“", "”"), ("「", "」")}:
+                continue
             declared = any(isinstance(item, dict) and item.get("field", "script") == name
                            and item.get("type") == "author_experience" and match[0] in _text(item.get("text"))
                            for item in claims)
@@ -362,6 +366,47 @@ def validate_claims(
             problems.append(f"数字无证据或计算过程：{number}")
     if problems:
         raise GenerationValidationError("；".join(dict.fromkeys(problems)))
+
+
+WATCH_CRITERIA = {
+    "first5": ("前五秒留人", 4), "hold": ("中段推进", 4),
+    "follow": ("关注理由", 3), "response": ("讨论或共鸣", 3),
+}
+
+
+def watch_problem(review: dict[str, Any], script: str, preview: str) -> str:
+    """核验编辑判断的依据，不把模型打分当作平台留存率。"""
+    def words(text: str) -> str:
+        return re.sub(r"[\W_]", "", text).lower()
+
+    promise, payoff = _text(review.get("promise_quote")), _text(review.get("payoff_quote"))
+    if not preview or not script.startswith(preview) or not words(promise) or promise not in preview:
+        return "前五秒没有可核实的开场，请检查开头是否切题"
+    if (words(payoff) in words(promise)
+            or script.find(payoff, script.find(promise) + len(promise)) < 0):
+        return "正文未兑现开场，或只是重复了开头"
+    watch = review.get("watch")
+    if not isinstance(watch, dict):
+        return "缺少分项审稿依据"
+    for key, (label, minimum) in WATCH_CRITERIA.items():
+        item = watch.get(key)
+        if not isinstance(item, dict):
+            return f"缺少{label}的判断"
+        score, quote, reason = item.get("score"), item.get("quote"), item.get("reason")
+        if (isinstance(score, bool) or not isinstance(score, (int, float)) or not 1 <= score <= 5
+                or not isinstance(reason, str) or not reason.strip()):
+            return f"{label}缺少有效评分或理由"
+        source = preview if key == "first5" else script[len(preview):] if key == "hold" else script
+        if not isinstance(quote, str) or not words(quote) or quote.strip() not in source:
+            return f"{label}未能定位对应片段，请对照正文核实"
+        if key == "hold" and words(quote) in words(preview):
+            return "中段推进只引用了开场，请核实正文是否有新信息"
+        if score < minimum:
+            return f"{label}需要修改，{reason[:120]}"
+    attraction = review.get("attraction_score")
+    if not isinstance(attraction, (int, float)) or not 4 <= attraction <= 5:
+        return "吸引力不足，请查看审稿意见"
+    return ""
 
 
 def compute_quality_passed(run: Any, *, verified_parent_id: int | None = None) -> bool:
@@ -383,6 +428,10 @@ def compute_quality_passed(run: Any, *, verified_parent_id: int | None = None) -
         data = json_dict(run.draft_json)
         if final_review.get("content_hash") != content_hash(data.get("title"), data.get("cover_text"), data.get("script")):
             return False
+        if attempts.get("watch_version") and watch_problem(
+            final_review, _text(data.get("script")), ((opening or {}).get("preview") or {}).get("text", "")
+        ):
+            return False
         if verified_parent_id and completed and isinstance(stages, dict):
             written |= (json_dict(run.input_context).get("parent_run_id") == verified_parent_id
                         and stages["writing"].get("reused_from") == verified_parent_id)
@@ -397,7 +446,7 @@ def compute_quality_passed(run: Any, *, verified_parent_id: int | None = None) -
         and final_hash
         and final_review.get("logic_passed") is True
         and not final_review.get("hard_issues")
-        # R-266：吸引力分改为诊断项，不再参与硬门禁；开头检查成为必要条件
+        # 历史稿保留原判定，新版口播还须满足上面的逐项要求。
         and float(final_review.get("author_score") or 0) >= 4
         and isinstance(opening, dict)
         and opening.get("status") == "completed"

@@ -18,6 +18,7 @@ from ..models.video import Transcript, Video
 from . import llm_router
 from .generation_validators import json_dict, json_list
 from .prompt_service import get_prompt
+from .script_references import reference_topics
 
 ASSET_KINDS = {"fact", "viewpoint", "experience", "structure", "expression"}
 TOPIC_KINDS = {"fact", "viewpoint", "experience"}
@@ -408,40 +409,67 @@ def _cosine(query: str, document: str) -> float:
 def retrieve_author_assets(
     db: Session, creator_id: int, topic: str, input_text: str = "", *,
     samples: list[dict[str, Any]] | None = None,
+    focus: str | None = None,
+    required_ids: set[int] | None = None,
 ) -> list[dict[str, Any]]:
     """先找相关材料再验证原文，检索不改变作者资产的时间和权重。"""
     rows = (db.query(AuthorAsset)
             .filter(AuthorAsset.creator_id == creator_id, AuthorAsset.status == "active")
             .order_by(AuthorAsset.id).all())
-    query = f"{topic}\n{input_text}".strip()
-    topic_rows = [a for a in rows if a.asset_kind in TOPIC_KINDS]
-    docs = [a.content + " " + a.context_json for a in topic_rows]
+    query = focus if focus is not None else f"{topic}\n{input_text}".strip()
+    required = required_ids or set()
+    terms = reference_topics(focus) if focus is not None else set()
+    matched: dict[int, list[dict[str, Any]]] = {}
+    topic_rows: list[AuthorAsset] = []
+    docs: list[str] = []
+    for asset in rows:
+        if asset.asset_kind not in TOPIC_KINDS or asset.id in required:
+            continue
+        if focus is None:
+            docs.append(asset.content + " " + asset.context_json)
+        else:
+            # 先查可引用原句，再排前六。摘要、附带材料和其他引文不能替原句证明切题。
+            refs = [ref for ref in json_list(asset.evidence_refs)
+                    if isinstance(ref, dict) and isinstance(ref.get("quote"), str)
+                    and any(term in ref["quote"].lower() for term in terms)]
+            if not refs:
+                continue
+            matched[asset.id] = refs
+            docs.append("\n".join(ref["quote"] for ref in refs))
+        topic_rows.append(asset)
     ranked: list[tuple[float, int, float, int, AuthorAsset]] = []
     for hit in TfidfIndex().build(docs).search(query, top_k=40):
         i = int(hit["index"])
         asset = topic_rows[i]
         r = _cosine(query, docs[i])
-        if r < 0.08:
+        if focus is None and r < 0.08:
             continue
-        count = len({ref["video_id"] for ref in json_list(asset.evidence_refs) if ref.get("video_id")})
+        evidence = matched.get(asset.id) or json_list(asset.evidence_refs)
+        count = len({ref["video_id"] for ref in evidence if isinstance(ref, dict) and ref.get("video_id")})
         ranked.append((-r, -count, -asset.quality_score, asset.id, asset))
 
     selected: list[dict[str, Any]] = []
 
     def include(item: AuthorAsset, score: float, reason: str) -> None:
         selected.append({"id": item.id, "kind": item.asset_kind, "content": item.content,
-                         "context": json_dict(item.context_json), "evidence_refs": json_list(item.evidence_refs),
+                         "context": json_dict(item.context_json),
+                         "evidence_refs": matched.get(item.id) or json_list(item.evidence_refs),
                          "score": round(score * 100, 3), "score_parts": {"reason": reason}})
 
+    for asset in rows:
+        if asset.id in required and validate_asset_evidence(db, asset):
+            include(asset, 1.0, "指定角度或复核的原始依据")
+    remaining = 6 - sum(item["kind"] in TOPIC_KINDS for item in selected)
     for neg_score, _, _, _, asset in sorted(ranked):
+        if remaining <= 0:
+            break
         if validate_asset_evidence(db, asset):
             include(asset, -neg_score, "主题与原文对应")
-            if len(selected) == 6:
-                break
+            remaining -= 1
     quotes = {x["video_id"]: x["quote"] for x in samples or []}
     counts: Counter[str] = Counter()
     for asset in rows:
-        if asset.asset_kind not in {"structure", "expression"} or counts[asset.asset_kind] >= 2:
+        if asset.id in required or asset.asset_kind not in {"structure", "expression"} or counts[asset.asset_kind] >= 2:
             continue
         refs = json_list(asset.evidence_refs)
         if json_dict(asset.context_json).get("generated_by") == "programmatic_counts" or ("sample_size" in json_dict(asset.context_json) and not asset.source_id):

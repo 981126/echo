@@ -151,6 +151,7 @@ def build_client(slot: dict, timeout_seconds: int | None = None) -> OpenAIClient
         model=slot.get("model", ""),
         supports_temperature=bool(slot.get("supports_temperature", True)),
         timeout_seconds=timeout_seconds,
+        disable_thinking=slot.get("vendor") == "deepseek" and slot.get("purpose") in ("writer", "reviewer"),
     )
 
 
@@ -326,9 +327,7 @@ class RoutedLLM:
         if self.fallback_slot_name and self.fallback_slot_name != self.primary_slot_name:
             names.append(self.fallback_slot_name)
         for i, name in enumerate(names):
-            slot = self.route.slot(name)
-            if name == "openai":
-                slot = {**slot, "purpose": self.purpose}
+            slot = {**self.route.slot(name), "purpose": self.purpose}
             yield slot, i == 0 and self.retry
 
     def _run(

@@ -115,6 +115,7 @@ def _recent_edit(db: Session, creator_id: int, draft_id: int | None) -> dict[str
 def collect_samples(
     db: Session, creator_id: int, query: str, *, draft_id: int | None = None,
     limit: int | None = None, exclude: set[int] | None = None,
+    corpus: list[tuple[Video, str]] | None = None,
 ) -> dict[str, Any]:
     anchors = _style_anchor_ids(db) if exclude is None else []
     setting = db.get(Kv, "style_sample_count")
@@ -129,7 +130,11 @@ def collect_samples(
     previous = {x.get("quote") for x in (json_dict(prior[0]).get("samples") or [])} if prior else set()
     candidates: list[tuple[tuple, dict[str, Any]]] = []
     scene_only: list[tuple[tuple, dict[str, Any]]] = []
-    for video, text in published_texts(db, creator_id, exclude):
+    if corpus is None or exclude is not None:
+        corpus = published_texts(db, creator_id, exclude)
+    for video, text in corpus:
+        if video.creator_id != creator_id:
+            continue
         tr = video.transcript
         if not tr:
             continue
