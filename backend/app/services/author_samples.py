@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import or_
 from sqlalchemy.orm import Session, selectinload
 
+from ..core.retrieval import tokenize
 from ..core.style_profile import sentence_spans
 from ..models.author_generation import GenerationRun
 from ..models.draft import Draft
@@ -118,12 +119,16 @@ def collect_samples(
     anchors = _style_anchor_ids(db) if exclude is None else []
     setting = db.get(Kv, "style_sample_count")
     cap = limit or (max(3, min(8, int(setting.value))) if setting and setting.value.isdigit() else 5)
+    query = re.sub(r"从「([^」]+)」切入，(?:说明需要先判断的条件。)?", r"\1 ", query)
     scenes = set(_scenes(query))
+    subject = re.sub(r"为什么|怎么办|怎么|怎样|如何|要不要|该不该|是不是|到底|还是|哪些|哪里|我想|不是|你能", " ", query)
+    keywords = set(tokenize(subject)) - set("你我他她它的了在是都要有能也就还吗呢啊")
     prior = (db.query(GenerationRun.evidence_json)
              .filter(GenerationRun.creator_id == creator_id, GenerationRun.status == "succeeded")
              .order_by(GenerationRun.id.desc()).first()) if exclude is None else None
     previous = {x.get("quote") for x in (json_dict(prior[0]).get("samples") or [])} if prior else set()
     candidates: list[tuple[tuple, dict[str, Any]]] = []
+    scene_only: list[tuple[tuple, dict[str, Any]]] = []
     for video, text in published_texts(db, creator_id, exclude):
         tr = video.transcript
         if not tr:
@@ -135,29 +140,38 @@ def collect_samples(
             quote = text[a:b]
             labels = _scenes(quote)
             match = bool(scenes.intersection(labels))
-            r = _cosine(query, " ".join([video.title, *tags, quote]))
-            if not (match or anchor or r >= 0.08):
+            coverage = len(keywords.intersection(tokenize(quote))) / max(1, len(keywords))
+            r = _cosine(subject, " ".join([video.title, *tags, quote]))
+            relevant = bool(coverage or r >= 0.08)
+            if not (match or anchor or relevant):
                 continue
-            score = round(0.55*r + 0.35*match + 0.10*topic_hit, 4)
-            reason = "本人指定范本" if anchor else "场景相同" if match else "话题相关"
+            score = round(0.50*coverage + 0.30*r + 0.10*match + 0.10*topic_hit, 4)
+            reason = "本人指定范本" if anchor else "原话切题" if coverage else "话题相关" if relevant else "仅场景相同"
             if not re.search(r"[。！？!?…]", quote):
                 reason += "，断句不明"
             row = {
                 "video_id": video.id, "transcript_id": tr.id, "title": video.title,
                 "field": "corrected_text" if tr.corrected_text.strip() else "transcript_text",
                 "start_char": a, "end_char": b, "quote": quote,
-                "scene": (labels or ["未分类"])[0], "reason": reason,
+                "scene": next((label for label in labels if label in scenes), (labels or ["未分类"])[0]), "reason": reason,
                 "score": score, "purpose": "仅参考表达和节奏",
             }
             penalty = 0.05 if not anchor and match and quote in previous else 0
             key = (anchors.index(video.id) if anchor else len(anchors), -(score-penalty), bool(penalty),
                    -((video.published_at or datetime.min) - datetime.min).total_seconds(), video.id, a)
-            candidates.append((key, row))
+            pool = candidates if anchor or relevant else scene_only
+            pool.append((key, row))
+    if not candidates and scene_only:
+        candidates = [min(scene_only, key=lambda item: item[0])]
+    # 有精准原话时，别用只沾到一个泛词的旧故事填满剩余名额。
+    best = max((row["score"] for _, row in candidates if row["video_id"] not in anchors), default=0)
     selected: list[dict[str, Any]] = []
     ids: set[int] = set()
     terms: list[set[str]] = []
     remaining = 1000
     for _, sample in sorted(candidates, key=lambda x: x[0]):
+        if sample["video_id"] not in anchors and sample["score"] < best * 0.5:
+            continue
         if sample["video_id"] in ids or len(sample["quote"]) > remaining:
             continue
         tokens = bigrams(sample["quote"])

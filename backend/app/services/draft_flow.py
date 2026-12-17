@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+from difflib import SequenceMatcher
 from typing import Any
 
 from fastapi import HTTPException
@@ -22,7 +24,7 @@ from .generation_pipeline import (
     create_generation_run,
     run_generation_pipeline,
 )
-from .generation_validators import json_dict
+from .generation_validators import json_dict, json_list
 
 
 def generation_task(db: Session, payload: dict) -> dict:
@@ -135,6 +137,40 @@ def start_generation(db: Session, topic: str, query_source: str = "", *, origin:
     return task_id, draft.id, run.id
 
 
+def _rework_reference(draft: Draft, latest: GenerationRun | None) -> dict[str, Any]:
+    body = draft.script.strip()
+    excerpts = [{"kind": "current", "quote": body}]
+    if len(body) > 1000:
+        excerpts = [{"kind": "opening", "quote": body[:200]}]
+        if draft.original_script and draft.original_script.strip() != body:
+            # 按句对比，长段无标点时也分块，避免只留下首尾。
+            chunks = re.compile(r"[^。！？!?\n]{1,80}[。！？!?\n]*|[。！？!?\n]+")
+            current = chunks.findall(body)
+            diff = SequenceMatcher(None, chunks.findall(draft.original_script.strip()), current)
+            for op, _, _, start, end in diff.get_opcodes():
+                if op == "equal" or start == end:
+                    continue
+                offset = max(0, sum(map(len, current[:start])) - 40)
+                excerpts.append({"kind": "edit", "quote": body[offset:offset + 200]})
+                if len(excerpts) == 4:
+                    break
+        if len(excerpts) == 1:
+            mid = len(body) // 2
+            excerpts.append({"kind": "middle", "quote": body[mid - 300:mid + 300]})
+        excerpts.append({"kind": "ending", "quote": body[-200:]})
+    reviews = json_list(latest.reviews_json) if latest else []
+    review = reviews[-1] if reviews and isinstance(reviews[-1], dict) else {}
+    issues: list[dict[str, str]] = []
+    for key in ("hard_issues", "issues"):
+        for item in review[key] if isinstance(review.get(key), list) else []:
+            if not isinstance(item, dict):
+                continue
+            quote, problem, fix = (str(item.get(k) or "").strip() for k in ("quote", "problem", "fix"))
+            if quote and len(quote) <= 200 and problem and body.count(quote) == 1 and len(issues) < 3:
+                issues.append({"quote": quote, "problem": problem[:140], "fix": fix[:140]})
+    return {"purpose": "仅供修改参考，保留手改意图，不能作为事实或亲历证据。", "excerpts": excerpts, "issues": issues}
+
+
 def start_rework(db: Session, draft_id: int, angle_id: str = "", *, supplement: str | None = None, retry: bool = False, review_only: bool = False) -> tuple[int, int]:
     draft = db.get(Draft, draft_id, with_for_update=True, populate_existing=True)
     if draft is None:
@@ -184,6 +220,11 @@ def start_rework(db: Session, draft_id: int, angle_id: str = "", *, supplement: 
         angle_id = old.get("angle_id", "")
     if angle_id:
         context["angle_id"] = angle_id
+    if not context.get("review_only") and not angle_id and supplement is None:
+        if retry and isinstance(old.get("rework"), dict):
+            context["rework"] = old["rework"]
+        elif not retry and draft.script.strip() not in ("", GENERATION_PLACEHOLDER):
+            context["rework"] = _rework_reference(draft, latest)
     if draft.script.strip():
         note = "复核前" if context.get("review_only") else "重新生成前"
         db.add(DraftVersion(draft_id=draft.id, source="manual", note=note, title=draft.title,

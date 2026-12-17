@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import re
+from hashlib import sha256
 
 from sqlalchemy.orm import Session
 
@@ -297,14 +298,43 @@ def run_r255_video_review_upgrade_once(db: Session) -> bool:
     return changed
 
 
+_R280_SCRIPT_SEEDS = {
+    "author_script_compose": {
+        "86739052637dea84984a1c0aa39d042a8c8761b4c8a2f88729ea19cde3eb11a6",
+        "f43981b718b4621351e6c6acfa0fb8b84c4d4e66da7b59a1935eb30de42926ef",
+    },
+    "author_script_verify": {
+        "7c5150bb20842b3137fb40682ed2b0109d8b2c7c18426297fa3d632377341797",
+        "b17c234a67ae46d73b5eb9f83348b00392ec9c11e8284590f115f658e8b51a98",
+    },
+}
+
+
+def _upgrade_script_seeds(db: Session) -> None:
+    """仅升级未经修改的唯一系统 v1。存在其他版本时尊重作者的启用或回退选择。"""
+    for key, hashes in _R280_SCRIPT_SEEDS.items():
+        rows = db.query(AiPrompt).filter_by(key=key).with_for_update().limit(2).all()
+        if len(rows) != 1:
+            continue
+        row = rows[0]
+        if row.version != 1 or row.status != "enabled" or row.note not in ("系统默认", PROMPT_CATALOG_SEED_NOTE):
+            continue
+        if sha256(row.content.encode()).hexdigest() not in hashes:
+            continue
+        target = default_content(key).strip()
+        if target and target != row.content:
+            save_new_version(db, key, target, note="R-280 升级写稿与审稿默认提示词")
+
+
 def init_prompt_registry_on_startup() -> None:
-    """R-255 启动初始化（注册表补种 + video_review 升级）；失败不阻断启动，下次重试。"""
+    """注册表补种和默认提示词升级。失败不阻断启动，下次重试。"""
     from ..db import SessionLocal
 
     db = SessionLocal()
     try:
         ensure_prompt_catalog(db)
         run_r255_video_review_upgrade_once(db)
+        _upgrade_script_seeds(db)
     except Exception:  # noqa: BLE001 初启动失败不阻断服务
         db.rollback()
         log.exception("R-255 提示词注册表启动初始化失败（下次启动重试）")

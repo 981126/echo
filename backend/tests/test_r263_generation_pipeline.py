@@ -223,6 +223,17 @@ def test_generation_runs_all_real_stages_and_passes(db, monkeypatch):
     with pytest.raises(LLMError):
         draft_flow.generation_task(db, {"draft_id": draft.id, "run_id": failed.id})
     assert failed.stage == "review" and failed.status == "failed"
+    assert draft.title == "给求职者的建议"
+    # 首次写稿已通过本地校验。审稿服务不可用时也应能直接阅读，不能标成通过。
+    fresh = Draft(creator_id=owner.id, title=run.topic, script=pipeline.GENERATION_PLACEHOLDER, source="ai")
+    db.add(fresh)
+    db.commit()
+    pending = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=fresh.id, topic=run.topic)
+    with pytest.raises(LLMError):
+        draft_flow.generation_task(db, {"draft_id": fresh.id, "run_id": pending.id})
+    assert fresh.script == json.loads(pending.draft_json)["script"]
+    assert not json.loads(fresh.quality)["passed"] and not json.loads(fresh.quality)["review_executed"]
+    assert pending.status == "failed" and pending.stage == "review"
     monkeypatch.setattr(_Client, "chat_json", original)
     retry = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic=run.topic,
         context={"parent_run_id": failed.id, "retry": True})
@@ -279,6 +290,24 @@ def test_generation_runs_all_real_stages_and_passes(db, monkeypatch):
     assert draft.script == "作者已经修改正文。"
     assert pipeline.generation_run_payload(race, draft)["candidate"]["script"].startswith("投简历")
 
+    # 本人原话与审稿共用，旧稿的措辞与旧问题只送给写作方。
+    video = _video(db, owner, "自我介绍刚讲完你就坐那儿等着被问？你都知道对方要招人，你干过什么活儿你得说呀。")
+    video.status = "published"
+    rework = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic="面试怎么自我介绍",
+        context={"rework": {"excerpts": [{"kind": "current", "quote": "旧稿待改。"}]}})
+    prompts: list[str] = []
+
+    def capture(self, messages: list[dict], **kwargs) -> dict:
+        prompts.append(messages[1]["content"])
+        return original(self, messages, **kwargs)
+
+    monkeypatch.setattr(_Client, "chat_json", capture)
+    assert pipeline.run_generation_pipeline(db, rework, draft)["status"] == "succeeded"
+    writing, review = prompts
+    assert "旧稿待改。" in writing and "旧稿待改。" not in review
+    assert "连续8字" in writing and "对方" in json.loads(writing)["本题口播提醒"]
+    assert "自我介绍刚讲完" in review
+
 
 def test_no_qualified_angle_does_not_write_or_pass(db, monkeypatch):
     owner = _owner(db)
@@ -303,6 +332,17 @@ def test_no_qualified_angle_does_not_write_or_pass(db, monkeypatch):
     assert result["questions"]
     assert run.quality_passed is False
     assert json.loads(run.reviews_json) == []
+
+    # 选择旧备选时，新一轮的追问仍然有效，旧角度不能冒充新成稿。
+    followup = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic=draft.title)
+    followup.angles_json = json.dumps([{
+        "angle_id": "a1", "title": "先确认目标", "audience": "准备面试的人", "promise": "知道怎么回答",
+        "hook": "现场开口", "reasoning": ["还原现场"], "required_asset_ids": [], "author_fit": 20,
+        "evidence_fit": 20, "audience_value": 20, "distinctiveness": 20,
+    }])
+    result = pipeline.run_generation_pipeline(db, followup, draft, selected_angle_id="a1")
+    assert result["status"] == "needs_input"
+    assert result["questions"] == ["这篇内容最希望读者采取什么行动？"]
 
 
 def test_review_failure_never_passes(db, monkeypatch):

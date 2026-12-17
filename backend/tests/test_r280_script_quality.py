@@ -48,6 +48,25 @@ def test_number_substrings_and_missing_source() -> None:
                          "evidence_ids": ["input:topic"]}]}, asset_kinds={}, online_source_ids=set(), evidence_text="")
 
 
+def test_hypothetical_interview_line_is_not_the_authors_experience() -> None:
+    example = "假设你每周要把几个表拼成一张。那几句就换成：“我做过一件每周拼表的事，后来改成自动更新。”"
+
+    def check(body: str, title: str = "") -> None:
+        validate_claims({"title": title, "script": body, "claims": []}, asset_kinds={},
+                        online_source_ids=set(), evidence_text="")
+
+    check(example)
+    check("比如你负责对账，你可以说：「我做过自动对账。」")
+    for body in ("“我做过自动对账。”", "假设你要面试。我做过自动对账。", "我当年说：“我做过自动对账。”",
+                 example + "我做过同样的事。", "假设你要面试，我说：“我做过销售。”"):
+        with pytest.raises(GenerationValidationError, match="第一人称经历"):
+            check(body)
+    with pytest.raises(GenerationValidationError, match="第一人称经历"):
+        check("正文。", title=example)
+    with pytest.raises(GenerationValidationError, match="数字无证据"):
+        check(example.replace("自动更新", "每天节约30分钟"))
+
+
 def test_scenes_are_personal_contiguous_and_isolated() -> None:
     from app.services.author_samples import collect_samples
 
@@ -89,6 +108,28 @@ def test_strict_origin_does_not_trust_client_evidence() -> None:
         with pytest.raises(ValidationError):
             GenerateIn.model_validate({"topic": "面试", "origin": {**source, **invalid}})
     assert GenerateIn.model_validate({"topic": "面试", "query_source": "原始材料"}).origin is None
+
+
+def test_direct_demonstration_beats_generic_scene_and_unrelated_examples() -> None:
+    from app.services.author_samples import collect_samples
+
+    with Session(fresh_engine()) as db:
+        owner = Creator(kind="owner", name="测试", is_current=True)
+        db.add(owner)
+        db.flush()
+        for title, body in (
+            ("面试", "面试碰到老乡怎么聊？我跟你说啊，面试这个东西有时候是得靠点运气。"),
+            ("进门以后", "自我介绍刚说完，你就坐那儿等别人提问啊？人家要招人干活，你倒是说说你干了什么呀。"),
+            ("买菜", "买西瓜怎么挑？你问我，怎么天天都有人来问我怎么挑西瓜？拿起来敲一下听听响。"),
+        ):
+            db.add(Video(creator_id=owner.id, filename=title + ".mp4", title=title, status="published",
+                         transcript=Transcript(corrected_text=body, asr_status="done")))
+        db.commit()
+        for query in ("面试怎么自我介绍", "从「面试怎么自我介绍」切入，说明需要先判断的条件。"):
+            selected = collect_samples(db, owner.id, query)["samples"]
+            assert [s["title"] for s in selected] == ["进门以后", "面试"]
+        fallback = collect_samples(db, owner.id, "滑雪怎么学")["samples"]
+        assert len(fallback) == 1 and "仅场景" in fallback[0]["reason"]
 
 
 def test_origin_is_resolved_before_creating_a_draft(monkeypatch: pytest.MonkeyPatch) -> None:

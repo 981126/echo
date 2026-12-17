@@ -276,6 +276,14 @@ def matches_experience(text: str, quotes: list[str]) -> bool:
     ))
 
 
+# 仅限明确假设、让观众试说且引号成对的台词。数字和主动声明的经历仍用全文逐条核实。
+_AUDIENCE_EXAMPLE = re.compile(
+    r"(?:假设|假如|比如|比方说)你[^我“”「」\n]{0,80}"
+    r"(?:你(?:可以|就|不妨)?(?:这么|这样)?(?:说|讲|回答)|(?:那几句|这句话|你)就?换成)"
+    r"[：:，, ]*(?:“[^“”\n]{1,180}”|「[^「」\n]{1,180}」)"
+)
+
+
 def validate_claims(
     draft: dict[str, Any],
     *,
@@ -335,7 +343,8 @@ def validate_claims(
         if external_ids - online_source_ids - {"input:topic"}:
             problems.append("主张引用未知外部来源")
     for name in ("title", "cover_text", "script"):
-        for match in re.finditer(r"我曾经|我之前|我当年|我亲测|我试过|我花了|我赚了|我遇到过|我的经历|我做过", _text(draft.get(name))):
+        narration = _AUDIENCE_EXAMPLE.sub(" ", script) if name == "script" else _text(draft.get(name))
+        for match in re.finditer(r"我曾经|我之前|我当年|我亲测|我试过|我花了|我赚了|我遇到过|我的经历|我做过", narration):
             declared = any(isinstance(item, dict) and item.get("field", "script") == name
                            and item.get("type") == "author_experience" and match[0] in _text(item.get("text"))
                            for item in claims)
