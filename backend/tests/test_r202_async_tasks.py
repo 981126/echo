@@ -77,6 +77,7 @@ def test_list_tasks_multi_status_and_label_target():
 
 
 def test_opportunity_gap_returns_task_and_dedups(monkeypatch):
+    monkeypatch.setattr(opp_api, "current_creator_id", lambda db: 1)
     created: list[tuple[str, dict]] = []
 
     def fake_start(kind, payload, fn):
@@ -94,5 +95,6 @@ def test_opportunity_gap_returns_task_and_dedups(monkeypatch):
         assert r1["task_id"] == r2["task_id"]  # 进行中直接复用
         assert len(created) == 1
         assert created[0][0] == "opportunity_gap"
+        assert created[0][1]["owner_id"] == 1
     finally:
         _delete(r1["task_id"])

@@ -7,7 +7,9 @@ from sqlalchemy.orm import Session
 
 from ..core.pipeline import today_key
 from ..db import get_db
-from ..models.hot_topic import HotTopic, TopicCandidate
+from ..models.hot_topic import TopicCandidate
+from ..core.timeutil import now, today
+from ..services import topic_evidence
 from ..services.topic_mining import fetch_and_store
 from ..tasks import find_running_task, start_task
 
@@ -15,8 +17,9 @@ router = APIRouter()
 
 
 def _hot_refresh_task(db: Session, payload: dict) -> dict:
-    items = fetch_and_store(db)
-    return {"fetched": len(items)}
+    platforms: list[dict] = []
+    items = fetch_and_store(db, report=platforms)
+    return {"fetched": len(items), "platforms": platforms, "generated_at": now().isoformat()}
 
 
 @router.get("/gaps")
@@ -61,20 +64,10 @@ def list_hot(date: str = "", db: Session = Depends(get_db)):
     """当日热榜（R-072：按当前人设本地打分；命中红线词剔除，其余附带 score/matched）。"""
     from ..services.ideas_service import annotate_items, persona_profile
 
-    key = date or today_key()
-    rows = (
-        db.query(HotTopic)
-        .filter(HotTopic.topic_date == key)
-        .order_by(HotTopic.platform, HotTopic.id.desc())
-        .all()
-    )
-    items = annotate_items(
-        db,
-        [{"platform": r.platform, "title": r.title, "heat": r.heat, "url": r.url} for r in rows],
-        persona_profile(db),
-    )
-    # 命中红线词的热榜直接剔除
-    items = [it for it in items if not it["redlined"]]
+    key = date or today().isoformat()
+    profile = persona_profile(db)
+    rows = topic_evidence.hot_rows(db, profile, topic_evidence.counts(), day=key)
+    items = annotate_items(db, rows, profile)
     return {"date": key, "total": len(items), "items": items}
 
 

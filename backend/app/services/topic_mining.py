@@ -6,14 +6,25 @@
 
 from __future__ import annotations
 
+import json
+from typing import Any
+
+from sqlalchemy.orm import Session
+
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, asdict
 
 from ..config import get_settings
 from ..core.http import get_client
 from ..core.log import get_logger
-from ..core.pipeline import today_key
+from ..core.timeutil import today
 from ..models.hot_topic import HotTopic
+from .generation_validators import json_dict
+
+
+def today_key() -> str:
+    return today().isoformat()
+
 
 log = get_logger("topic_mining")
 
@@ -220,10 +231,12 @@ class XiaohongshuTikHubHotSource(TikHubHotSource):
     def fetch(self) -> list[HotItem]:
         out: list[HotItem] = []
         seen: set[str] = set()
+        failures = 0
         for kw in self.seeds:
             try:
                 d = self._get(self.api_path, {"keyword": kw})
             except Exception:  # noqa: BLE001 单关键词失败不影响
+                failures += 1
                 continue
             rows = ((d.get("data") or {}).get("data") or {}).get("sug_items") or []
             for r in rows:
@@ -231,6 +244,8 @@ class XiaohongshuTikHubHotSource(TikHubHotSource):
                 if title and title not in seen:
                     seen.add(title)
                     out.append(HotItem("xiaohongshu", title, ""))
+        if failures == len(self.seeds):
+            raise RuntimeError("所有联想词请求均失败")
         return out
 
 
@@ -249,53 +264,60 @@ def get_sources(settings=None) -> list[BaseHotSource]:
     return [DouyinHotSource(), BilibiliHotSource(), XiaohongshuHotSource()]
 
 
-def _safe_fetch(source: BaseHotSource) -> list[HotItem]:
-    """单平台抓取（失败只跳过该平台，不拖垮其它源）。"""
+def _safe_fetch(source: BaseHotSource) -> tuple[list[HotItem], str]:
     try:
-        return source.fetch()
-    except Exception:  # noqa: BLE001 单个平台失败不影响整体（重试由下次热点刷新负责）
+        return source.fetch(), ""
+    except Exception:  # noqa: BLE001 单个平台异常可继续处理其他平台
         log.warning("热点源抓取失败，已跳过：%s", source.name)
-        return []
+        return [], "平台请求失败，请检查来源配置或稍后重试"
 
 
-def fetch_and_store(db, settings=None) -> list[HotItem]:
-    """抓取并入库（按 平台+标题+日期 去重），返回全部热点。
-
-    R-241 F12：① 各热点源并发抓取（每源独立 try/except，保持源顺序收集结果）；
-    ② 入库前一次查当天已有 `(platform, title)` 集合，内存去重后 `add_all` + 一次 commit
-    （原实现逐条存在性查询，20~60 条热点即 20~60 条 SQL）。结果集与去重口径不变。
-    """
-    settings = settings or get_settings()
+def fetch_and_store(
+    db: Session, settings: Any = None, *, report: list[dict] | None = None
+) -> list[HotItem]:
+    """并发采集、批量去重。同一热点保留原始 ID，只补充有效新值。"""
     key = today_key()
-    sources = get_sources(settings)
+    sources = get_sources(settings or get_settings())
+    if not sources:
+        return []
+    with ThreadPoolExecutor(max_workers=len(sources), thread_name_prefix="echo-hot") as pool:
+        results = list(pool.map(_safe_fetch, sources))
+    rows = {(r.platform, r.title): r for r in db.query(HotTopic).filter(HotTopic.topic_date == key)}
     collected: list[HotItem] = []
-    if sources:
-        with ThreadPoolExecutor(max_workers=len(sources), thread_name_prefix="echo-hot") as pool:
-            for items in pool.map(_safe_fetch, sources):
-                collected.extend(items)
-
-    existing = {
-        (platform, title)
-        for platform, title in db.query(HotTopic.platform, HotTopic.title)
-        .filter(HotTopic.topic_date == key)
-        .all()
-    }
-    new_rows: list[HotTopic] = []
-    for item in collected:
-        dedupe_key = (item.platform, item.title)
-        if dedupe_key in existing:
-            continue
-        existing.add(dedupe_key)
-        new_rows.append(
-            HotTopic(
-                platform=item.platform,
-                title=item.title,
-                heat=item.heat,
-                url=item.url,
-                topic_date=key,
-            )
-        )
-    if new_rows:
-        db.add_all(new_rows)
+    statuses: dict[str, dict] = {}
+    for source, (items, error) in zip(sources, results):
+        kind = "mock" if source.name == "mock" else "suggestion" if isinstance(source, XiaohongshuTikHubHotSource) else "trend"
+        if not items:
+            name = source.platform if isinstance(source, TikHubHotSource) else source.name
+            statuses[name] = {"platform": name, "status": "failed" if error else "empty",
+                              "note": error or "未取到内容", "fetched": 0, "added": 0, "updated": 0, "unchanged": 0}
+        for item in items:
+            collected.append(item)
+            state = statuses.setdefault(item.platform, {"platform": item.platform, "status": "ok", "fetched": 0,
+                                                        "added": 0, "updated": 0, "unchanged": 0, "note": ""})
+            state["fetched"] += 1
+            row = rows.get((item.platform, item.title))
+            if row is None:
+                row = HotTopic(platform=item.platform, title=item.title, heat=item.heat, url=item.url,
+                               topic_date=key, raw=json.dumps({"source_kind": kind}))
+                db.add(row)
+                rows[item.platform, item.title] = row
+                state["added"] += 1
+            else:
+                raw = json_dict(row.raw)
+                if kind == "mock" and raw.get("source_kind") != "mock":
+                    state["unchanged"] += 1
+                    continue
+                if raw.get("source_kind") == "mock" and kind != "mock":
+                    row.heat, row.url = "", ""
+                heat, url = item.heat or row.heat, item.url or row.url
+                if (heat, url, kind) == (row.heat, row.url, raw.get("source_kind")):
+                    state["unchanged"] += 1
+                    continue
+                row.heat, row.url = heat, url
+                row.raw = json.dumps({**raw, "source_kind": kind}, ensure_ascii=False)
+                state["updated"] += 1
     db.commit()
+    if report is not None:
+        report.extend(statuses.values())
     return collected

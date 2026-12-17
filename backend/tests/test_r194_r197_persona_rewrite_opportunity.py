@@ -11,6 +11,8 @@ import pytest
 from conftest import ensure_schema, fresh_engine
 from sqlalchemy.orm import sessionmaker
 
+from app.core.timeutil import today
+from topic_cases import topic_post
 from app.models.draft import Draft
 from app.models.hot_topic import TopicIdea
 from app.models.persona import PersonaTag
@@ -32,7 +34,9 @@ def db(tmp_path):
 
 
 def _idea(db, creator_id, title, likes=0):
-    db.add(TopicIdea(source="comment", platform="douyin", title=title, detail="", snapshot_date="2026-09-28", likes=likes, creator_id=creator_id))
+    post = topic_post(db, db.get(Creator, creator_id), key=f"{creator_id}:{title}")
+    db.add(TopicIdea(source="comment", post_id=post.id, platform="douyin", title=title,
+                     snapshot_date=today().isoformat(), likes=likes, creator_id=creator_id))
     db.commit()
 
 
@@ -54,11 +58,11 @@ def test_comment_clusters_tier_by_source(db):
     _idea(db, owner.id, "试用期被裁了怎么办", 3)
     # 两个对标都在问（赛道共性）
     _idea(db, bm1.id, "怎么谈薪资才不吃亏", 4)
-    _idea(db, bm2.id, "谈薪资怎么谈不吃亏", 6)
+    _idea(db, bm2.id, "怎么谈薪资更不吃亏", 6)
     res = opportunity.comment_clusters(db, limit=10, use_llm=False)
     assert any(c["tier"] == "mine" for c in res["clusters"])
     assert any(c["tier"] == "industry" for c in res["clusters"])
-    assert any("对标" in s for c in res["clusters"] for s in c["sources"])
+    assert any("对标" in s["creator_name"] for c in res["clusters"] for s in c["sources"])
 
 
 def test_persona_profile_uses_stance_and_forbidden(db):

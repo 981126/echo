@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 # 每个主赛道对应的种子关键词（用于扩展“近期已发话题”→ 热榜匹配）
 TOPIC_KEYWORDS: dict[str, list[str]] = {
@@ -31,6 +32,10 @@ TOPIC_KEYWORDS: dict[str, list[str]] = {
     ],
 }
 
+GENERIC_WORDS = frozenset((
+    "怎么", "如何", "为什么", "是不是", "知识", "经验", "教程", "干货", "方法", "其他",
+    "避坑", "涨知识", "解读", "科普", "入门", "学习", "案例", "拆解", "复盘",
+))
 _AVOID_WORD_RE = re.compile(r"[\s，。！？、；：,.!?;:'\"“”‘’（）()【】\[\]《》<>#＃\-—…]+")
 
 
@@ -63,12 +68,12 @@ def topic_expansion(topics) -> list[str]:
             out.extend(TOPIC_KEYWORDS[t])
         else:
             out.append(t)
-    return out
+    return [w for w in out if w not in GENERIC_WORDS and 2 <= len(w) <= 12]
 
 
 def score_title(title: str, *, keywords: list[str], avoid: list[str]) -> int:
     """返回标题相关度分：命中红线词 → -1；否则为命中的不同关键词个数（0..n）。"""
-    t = (title or "").lower()
+    t = unicodedata.normalize("NFKC", title or "").lower()
     if not t:
         return 0
     for av in avoid:
@@ -76,6 +81,6 @@ def score_title(title: str, *, keywords: list[str], avoid: list[str]) -> int:
             return -1
     hits: set[str] = set()
     for kw in keywords:
-        if kw and kw.lower() in t:
+        if kw and kw not in GENERIC_WORDS and kw.lower() in t:
             hits.add(kw.lower())
     return len(hits)

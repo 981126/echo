@@ -1,89 +1,109 @@
-// R-202：把「点一次 → 跑一个后台任务 → 拿结果」封装成可跨切页/刷新恢复的 scope。
-// task_id 存 sessionStorage，回来若任务仍在跑则继续等，跑完自动回填结果。
+// R-202：任务号与对应结果一起恢复。刷新中继续保留上次成功结果。
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { startTask, waitTaskResult } from '@/api/task'
+import { getTask, startTask, waitTaskResult } from '@/api/task'
 import { toast } from '@/components/ui/toaster'
-
-const keyOf = (scope: string) => `echo.task.${scope}`
 
 export interface TaskScope<T> {
   data: T | null
+  taskId: number | null
   running: boolean
+  error: string
   run: (url: string, body?: unknown) => Promise<T | null>
   clear: () => void
 }
 
-export function useTaskScope<T>(scope: string): TaskScope<T> {
-  const [data, setData] = useState<T | null>(null)
+export function useTaskScope<T>(scope: string, ownerId?: number): TaskScope<T> {
+  const key = 'echo.task.' + scope
+  const previous = key + '.done'
+  const [result, setResult] = useState<{ data: T; taskId: number } | null>(null)
   const [running, setRunning] = useState(false)
-  const alive = useRef(true)
-
-  useEffect(() => {
-    alive.current = true
-    return () => {
-      alive.current = false
-    }
+  const [error, setError] = useState('')
+  const revision = useRef(0)
+  const invalidate = useCallback(() => {
+    revision.current += 1
   }, [])
 
-  const wait = useCallback(
-    async (taskId: number) => {
-      setRunning(true)
-      try {
-        const res = await waitTaskResult<T>(taskId)
-        if (alive.current) setData(res)
-        return res
-      } catch (e) {
-        if (alive.current) {
-          toast.error((e as Error).message)
-          sessionStorage.removeItem(keyOf(scope))
+  const read = useCallback(
+    async (taskId: number, version: number) => {
+      const data = await waitTaskResult<T>(taskId)
+      if (ownerId && (data as { owner_id?: number })?.owner_id !== ownerId) {
+        if (revision.current === version) {
+          if (Number(sessionStorage.getItem(key)) === taskId) sessionStorage.removeItem(key)
+          if (Number(sessionStorage.getItem(previous)) === taskId) sessionStorage.removeItem(previous)
         }
-        throw e
-      } finally {
-        if (alive.current) setRunning(false)
+        throw new Error('这批选题来源已失效，请重新生成')
       }
+      if (revision.current === version) {
+        setResult({ data, taskId })
+        if (ownerId) sessionStorage.setItem(previous, String(taskId))
+      }
+      return data
     },
-    [scope]
+    [key, ownerId, previous]
   )
 
-  // 挂载回扫：上次发起的任务若还在跑就继续等；已完成则回填结果
+  const failed = useCallback(
+    (e: unknown, version: number) => {
+      if (revision.current !== version) return
+      const message = e instanceof Error ? e.message : '任务失败，请重试'
+      setError(message)
+      toast.error(message)
+      if (!ownerId) sessionStorage.removeItem(key)
+    },
+    [key, ownerId]
+  )
+
   useEffect(() => {
-    const raw = sessionStorage.getItem(keyOf(scope))
-    const id = Number(raw || 0)
-    if (!id) return
-    let cancelled = false
-    setRunning(true)
-    waitTaskResult<T>(id)
-      .then((res) => {
-        if (!cancelled) setData(res)
-      })
-      .catch(() => {
-        if (!cancelled) sessionStorage.removeItem(keyOf(scope))
-      })
-      .finally(() => {
-        if (!cancelled) setRunning(false)
-      })
-    return () => {
-      cancelled = true
+    const version = ++revision.current
+    const id = Number(sessionStorage.getItem(key))
+    const last = ownerId && Number(sessionStorage.getItem(previous))
+    setResult(null)
+    setRunning(!!id)
+    setError('')
+    async function restore() {
+      if (last && last !== id) await read(last, version).catch(() => undefined)
+      if (id && revision.current === version) await read(id, version)
     }
-  }, [scope])
+    void restore()
+      .catch((e) => failed(e, version))
+      .finally(() => {
+        if (revision.current === version) setRunning(false)
+      })
+    return invalidate
+  }, [key, previous, ownerId, read, failed, invalidate])
 
   const run = useCallback(
-    async (url: string, body?: unknown): Promise<T | null> => {
+    async (url: string, body?: unknown) => {
+      const version = ++revision.current
+      setRunning(true)
+      setError('')
       try {
-        const taskId = await startTask(url, body)
-        sessionStorage.setItem(keyOf(scope), String(taskId))
-        return await wait(taskId)
-      } catch {
-        return null // wait 内已提示
+        let id = Number(sessionStorage.getItem(key))
+        if (ownerId && id && id !== Number(sessionStorage.getItem(previous))) {
+          const old = await getTask(id).catch(() => null)
+          if (old && old.status !== 'failed') return await read(id, version)
+        }
+        id = await startTask(url, body)
+        sessionStorage.setItem(key, String(id))
+        return await read(id, version)
+      } catch (e) {
+        failed(e, version)
+        return null
+      } finally {
+        if (revision.current === version) setRunning(false)
       }
     },
-    [scope, wait]
+    [key, ownerId, previous, read, failed]
   )
 
   const clear = useCallback(() => {
-    sessionStorage.removeItem(keyOf(scope))
-    setData(null)
-  }, [scope])
+    ++revision.current
+    sessionStorage.removeItem(key)
+    sessionStorage.removeItem(previous)
+    setResult(null)
+    setRunning(false)
+    setError('')
+  }, [key, previous])
 
-  return { data, running, run, clear }
+  return { data: result?.data ?? null, taskId: result?.taskId ?? null, running, error, run, clear }
 }

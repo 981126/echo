@@ -416,7 +416,7 @@ def test_topic_mining_fetch_concurrent_and_batch_dedupe(db, monkeypatch):
     sources = [_Source("s1"), _Source("s2"), _Source("s3", fail=True)]
     monkeypatch.setattr(tm, "get_sources", lambda settings=None: sources)
 
-    # 当天已存在「标题A」→ 只应新增「标题B」，且不覆盖旧行
+    # 当天已存在「标题A」→ 只应新增「标题B」，并原地更新有效热度（R-281）
     db.add(tm.HotTopic(platform="douyin", title="标题A", heat="old", url="", topic_date=tm.today_key()))
     db.commit()
 
@@ -429,7 +429,7 @@ def test_topic_mining_fetch_concurrent_and_batch_dedupe(db, monkeypatch):
     assert [item.title for item in collected] == ["标题A", "标题B", "标题A", "标题B"]
     assert counter.count <= 4, f"入库应批量去重（≤4 SQL），实际 {counter.count}"
     rows = db.query(tm.HotTopic).order_by(tm.HotTopic.id).all()
-    assert [(row.title, row.heat) for row in rows] == [("标题A", "old"), ("标题B", "2")]
+    assert [(row.title, row.heat) for row in rows] == [("标题A", "1"), ("标题B", "2")]
 
 
 # ---------- persona.merge_full 分块并行 ----------

@@ -342,7 +342,12 @@ def test_cached_waiter_timeout_degrades_to_own_compute(monkeypatch):
 
 def _seed_comment_ideas(db, count: int = 4) -> None:
     from app.models.hot_topic import TopicIdea
+    from app.models.platform import Creator
+    from app.core.timeutil import today
+    from topic_cases import topic_post
 
+    post = topic_post(db)
+    owner = db.query(Creator).filter_by(is_current=True).one()
     titles = ["试用期被裁怎么办？", "怎么谈薪资", "简历空窗期怎么解释", "面试穿什么合适"]
     for i, title in enumerate(titles[:count]):
         db.add(
@@ -351,7 +356,7 @@ def _seed_comment_ideas(db, count: int = 4) -> None:
                 platform="douyin",
                 title=title,
                 detail="",
-                snapshot_date="2026-10-30",
+                snapshot_date=today().isoformat(), post_id=post.id, creator_id=owner.id,
                 likes=10 - i,
                 used=False,
             )

@@ -7,6 +7,7 @@
 ## 索引
 | 编号 | 日期 | 摘要 | 状态 | 排期 | 关联 |
 |------|------|------|------|------|------|
+| R-281 | 2026-12-17 | 用热榜、本人评论和同类作品选题，说明观众在问什么、本人为什么能讲 | 已完成开发 | M282 | [需求](R-281-topic-evidence.md) · [开发设计](../development-design/R-281-topic-evidence.md) |
 | R-280 | 2026-12-17 | 按题选取本人原话、立场和行为，改善脚本开场、口语与可录性 | 已完成开发 | M281 | [需求](R-280-author-script-quality.md) · [开发设计](../development-design/R-280-author-script-quality.md) |
 | R-279 | 2026-12-17 | 在现有模型设置中预留 OpenAI 独立入口，按写作、评审、选题和复盘切换 | 已完成开发 | M280 | [需求](R-279-openai-switch.md) · [开发设计](../development-design/R-279-openai-switch.md) |
 | R-278 | 2026-11-30 | 脚本工作台「沉浸写作」：新建草稿直接进全屏专注（已有草稿抽屉内「专注写作」/`⌘⇧F` 切换）；正文 60rem/960px 纸面（v2 由 68ch 加宽，1440 下正文 638→912px）、字号 16/18/20/22 与行距 1.6/1.8/2.0/2.2（localStorage）；正文去掉内层滚动条、底部留 40vh；选中文字浮格式气泡（+AI 改写/扩写），空段落行首 `/` 插入标题2/3、引用、列表、分割线、表格、图片；底部字数 + 预计口播时长（剥 Markdown 后非空白字符 ÷4 字/秒）；AI 改写先预览再替换、`⌘Z` 可撤销、失败正文不动；作品信息收进右侧面板（复用抽屉表单）。**不换编辑器**（保留 Tiptap，不引 Vditor/Novel/Milkdown）、不改 `drafts.script` Markdown 契约、不改自动保存口径；新增 1 个同步接口 `POST /api/drafts/rewrite-selection` + 1 条可编辑提示词；无新表/无迁移 | ✅ 已完成（2026-12-01，verify 全绿；Playwright：新建直接专注、纸面无内层滚动、字号刷新保持、气泡/斜杠、AI 失败正文不动→重试→替换→撤销、⌘⇧F 往返、返回键回抽屉、AI 取消不改正文、390 无横向滚动、0 console error；v2 正文列宽 68ch→60rem） | M279 | `frontend_v2/src/pages/drafts/{focus-writer,writer-prefs,ai-selection,slash-menu,draft-meta-form,script-editor,edit-drawer}.tsx`、`frontend_v2/src/components/ui/drawer.tsx`、`frontend_v2/src/index.css`、`backend/app/api/drafts.py`、`backend/app/services/{draft_selection_rewrite,prompt_catalog}.py`、R-150/R-212/R-213/R-214/R-255 |

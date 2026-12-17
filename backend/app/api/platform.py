@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from ..core.pipeline import today_key
+from ..core.timeutil import today
 from ..db import get_db
 from ..models.hot_topic import TopicIdea
 from ..models.platform import (
@@ -582,33 +582,15 @@ def update_budget(payload: dict, db: Session = Depends(get_db)):
 # ---------- 选题池（R-028） ----------
 @router.get("/topic-pool")
 def topic_pool(date: str = "", db: Session = Depends(get_db)):
-    key = date or today_key()
-    q = db.query(TopicIdea).filter(TopicIdea.snapshot_date == key, TopicIdea.used.is_(False))
-    cid = current_creator_id(db)  # R-135：选题池按博主隔离，避免对标博主评论灵感串味
-    if cid:
-        q = q.filter(TopicIdea.creator_id == cid)
-    ideas = q.order_by(TopicIdea.likes.desc(), TopicIdea.id.desc()).all()
-    items = [
-        {
-            "id": r.id,
-            "source": r.source,
-            "platform": r.platform,
-            "title": r.title,
-            "detail": r.detail,
-            "post_title": r.post_title,
-            "likes": r.likes or 0,
-        }
-        for r in ideas
-    ]
-    # R-072：标注人设相关度（评论不剔除，只供排序/展示）
-    from ..services.ideas_service import annotate_items
+    from ..services import ideas_service, topic_evidence
 
-    annotated = annotate_items(db, items)
-    return {
-        "date": key,
-        "total": len(annotated),
-        "items": annotated,
-    }
+    key = date or today().isoformat()
+    cid = current_creator_id(db)
+    if not cid:
+        return {"date": key, "total": 0, "items": []}
+    profile = ideas_service.persona_profile(db, cid)
+    rows = topic_evidence.comments(db, cid, profile, topic_evidence.counts(), day=key)
+    return {"date": key, "total": len(rows), "items": ideas_service.annotate_items(db, rows, profile)}
 
 
 @router.post("/topic-pool/{idea_id}/generate", response_model=dict)
@@ -759,4 +741,3 @@ def _rename_media_after_bind(db: Session, video: Video) -> None:
         db.commit()
     except Exception:  # noqa: BLE001 改名失败不影响绑定
         db.rollback()
-

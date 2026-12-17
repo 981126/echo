@@ -11,7 +11,10 @@ import pytest
 from conftest import ensure_schema, fresh_engine
 from sqlalchemy.orm import sessionmaker
 
+from app.core.timeutil import today
+from topic_cases import topic_post
 from app.models.hot_topic import TopicIdea
+from app.models.platform import PlatformPost
 from app.models.draft import Draft
 from app.models.platform import Creator
 from app.services import opportunity
@@ -28,18 +31,21 @@ def db(tmp_path):
 
 
 def _idea(db, title, likes=0, source="comment", used=False):
-    db.add(TopicIdea(source=source, platform="douyin", title=title, detail="", snapshot_date="2026-09-28", likes=likes, used=used))
+    post = db.query(PlatformPost).first() or topic_post(db, db.query(Creator).first())
+    db.add(TopicIdea(source=source, creator_id=db.query(Creator).first().id, post_id=post.id,
+                     platform="douyin", title=title, detail="", snapshot_date=today().isoformat(), likes=likes, used=used))
     db.commit()
 
 
 def test_comment_clusters_group_similar(db):
     _idea(db, "试用期被裁怎么办？", likes=10)
     _idea(db, "试用期被裁怎么办", likes=3)  # 近义，应并入同簇
+    _idea(db, "试用期被裁了怎么办", likes=4)
     _idea(db, "怎么谈薪资", likes=5)
     res = opportunity.comment_clusters(db)
     top = res["clusters"][0]
-    assert top["count"] >= 2
-    assert res["total_comments"] == 3
+    assert top["count"] == 2  # 完全重复的原话折叠，不同说法保留
+    assert res["total_comments"] == 4
 
 
 def test_weekly_pack_dedupes_covered(db):
