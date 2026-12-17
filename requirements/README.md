@@ -7,6 +7,7 @@
 ## 索引
 | 编号 | 日期 | 摘要 | 状态 | 排期 | 关联 |
 |------|------|------|------|------|------|
+| R-282 | 2026-12-17 | 视频复盘按秒核对留存、台词和同类曲线，可回看片段并按需分析音画 | 已完成开发 | M283 | [需求](R-282-video-review-evidence.md) · [开发设计](../development-design/R-282-video-review-evidence.md) |
 | R-281 | 2026-12-17 | 用热榜、本人评论和同类作品选题，说明观众在问什么、本人为什么能讲 | 已完成开发 | M282 | [需求](R-281-topic-evidence.md) · [开发设计](../development-design/R-281-topic-evidence.md) |
 | R-280 | 2026-12-17 | 按题选取本人原话、立场和行为，改善脚本开场、口语与可录性 | 已完成开发 | M281 | [需求](R-280-author-script-quality.md) · [开发设计](../development-design/R-280-author-script-quality.md) |
 | R-279 | 2026-12-17 | 在现有模型设置中预留 OpenAI 独立入口，按写作、评审、选题和复盘切换 | 已完成开发 | M280 | [需求](R-279-openai-switch.md) · [开发设计](../development-design/R-279-openai-switch.md) |

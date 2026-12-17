@@ -7,6 +7,8 @@ import json
 import threading
 import time
 
+from sqlalchemy.orm import Session
+
 from .db import SessionLocal
 from .core.log import get_logger
 from .core.task_meta import KIND_LABELS, target as task_target
@@ -132,7 +134,7 @@ def _task_slots() -> threading.BoundedSemaphore:
     return _TASK_SLOTS
 
 
-def start_task(kind: str, payload: dict, fn, *, dedupe: bool = True) -> int:
+def start_task(kind: str, payload: dict, fn, *, dedupe: bool = True, session: Session | None = None) -> int:
     """创建后台任务并启动 daemon 线程；`dedupe=True`（默认）时同 kind+payload 运行中任务直接复用。"""
     from .core.log import get_logger
 
@@ -143,15 +145,22 @@ def start_task(kind: str, payload: dict, fn, *, dedupe: bool = True) -> int:
             if existing is not None:
                 log.info("任务去重：复用运行中的 %s task_id=%s payload=%s", kind, existing, payload)
                 return existing
-        db = SessionLocal()
+        db = session or SessionLocal()
         try:
             task = BackgroundTask(kind=kind, payload=json.dumps(payload, ensure_ascii=False))
             db.add(task)
-            db.commit()
-            db.refresh(task)
+            db.flush()
             task_id = task.id
+            if kind == "douyin_review_analyze" and session is not None:
+                from .models.video_review import VideoReview
+
+                db.query(VideoReview).filter_by(id=payload["review_id"]).update({"task_id":task_id})
+                if payload.get("media_task_id"):
+                    task.note = "等待本片转写完成"
+            db.commit()
         finally:
-            db.close()
+            if session is None:
+                db.close()
     threading.Thread(target=_run_worker, args=(task_id, kind, payload, fn), daemon=True).start()
     return task_id
 
@@ -160,6 +169,14 @@ def _run_worker(task_id: int, kind: str, payload: dict, fn) -> None:
     from .core.log import get_logger
 
     log = get_logger("tasks")
+    # R-282：依赖结束前不占任务执行槽，也不持有数据库连接。
+    if kind == "douyin_review_analyze" and payload.get("media_task_id"):
+        while True:
+            with SessionLocal() as waiting:
+                dependency = waiting.get(BackgroundTask, payload["media_task_id"])
+                if dependency is None or dependency.status not in ("pending", "running"):
+                    break
+            time.sleep(1)
     slots = _task_slots()
     wait_started = time.monotonic()
     slots.acquire()  # R-241：全局并发上限；等待期间任务保持 pending（前端进行中可见）
@@ -280,6 +297,13 @@ def mark_interrupted_tasks_on_startup() -> int:
             row.error = "服务重启，任务中断"
             row.note = "任务中断"
             kinds[row.kind] = kinds.get(row.kind, 0) + 1
+        from .models.video_review import VideoReview
+
+        interrupted = [t.id for t in rows if t.kind == "douyin_review_analyze"]
+        if interrupted:
+            db.query(VideoReview).filter(VideoReview.task_id.in_(interrupted), VideoReview.status == "running").update(
+                {"status":"failed", "error":"服务重启，任务中断"}
+            )
         from .models.author_generation import GenerationRun
 
         interrupted_runs = db.query(GenerationRun).filter(GenerationRun.status.in_(["queued", "running"])).all()

@@ -115,13 +115,35 @@ export interface RetentionTriage {
 
 export interface Charts {
   comparison: Metric[]
-  retention: { points: Array<{ time_seconds: number; time_label: string; current?: number; similar_author?: number }>; reliable: boolean; plays?: number; has_timed_transcript: boolean; timeline_precision?: string; drops?: RetentionDrop[]; drops_reason?: string }
+  retention: {
+    historical?: boolean
+    data_at?: string | null
+    points: Array<{ time_seconds: number; time_label: string; current?: number; similar_author?: number }>
+    reliable: boolean
+    plays?: number
+    has_timed_transcript: boolean
+    timeline_precision?: string
+    drops?: RetentionDrop[]
+    drops_reason?: string
+  }
   triage?: RetentionTriage | null
   traffic: Array<{ name: string; value: number; ratio: number }>
   search_terms: Array<{ term?: string; keyword?: string; value: number }>
-  comment_questions: Array<{ group_title: string; commenter_count: number; likes: number; comments?: Array<{ id: number; text: string; likes: number }> }>
+  comment_questions: Array<{
+    group_title: string
+    commenter_count: number
+    likes: number
+    comments?: Array<{ id: number; text: string; likes: number }>
+  }>
   follower_topics: Array<{ topic: string; follower_gain: number; follower_per_1k?: number; sample_count: number }>
-  peer_comparisons: Array<{ post_id: number; title: string; plays: number; baseline: number; play_multiple: number; sample_count: number }>
+  peer_comparisons: Array<{
+    post_id: number
+    title: string
+    plays: number
+    baseline: number
+    play_multiple: number
+    sample_count: number
+  }>
 }
 
 export interface MetricAdvice {
@@ -150,12 +172,26 @@ export interface Review {
   metrics: Metric[]
   findings: Finding[]
   advices: MetricAdvice[]
-  follower_analysis: { strong_topics: Charts['follower_topics']; homepage: { bio?: string; direction_note?: string; pinned_post_ids?: number[]; needs_author_input?: boolean; message?: string } }
+  follower_analysis: {
+    strong_topics: Charts['follower_topics']
+    homepage: {
+      bio?: string
+      direction_note?: string
+      pinned_post_ids?: number[]
+      needs_author_input?: boolean
+      message?: string
+    }
+  }
   recommendations: { primary?: Topic | null; backups: Topic[]; follow_ups: Topic[] }
   new_topics: NewTopic[]
   charts: Charts
   warnings: string[]
   model_name?: string
+  evidence_review?: ReviewEvidence | null
+  segment_tasks?: Array<{ id: number; segment_id: string; progress: number; note: string }>
+  local_video_url?: string | null
+  verification?: Verification[]
+  baseline_note?: string
 }
 
 export interface FailedReview {
@@ -178,7 +214,13 @@ export interface ReferenceItem {
   comments?: number | null
   video_url?: string | null
   verdict: string
-  verdict_evidence: { baseline_plays?: number; play_multiple?: number; sample_count?: number; source?: string; label?: string }
+  verdict_evidence: {
+    baseline_plays?: number
+    play_multiple?: number
+    sample_count?: number
+    source?: string
+    label?: string
+  }
   relevance: number
 }
 
@@ -191,4 +233,68 @@ export interface Credential {
   last_validated_at?: string | null
   last_success_at?: string | null
   last_error?: string
+}
+
+export type Modality = 'image' | 'audio'
+interface EvidenceSource {
+  kind: 'computed' | 'text' | Modality
+  model?: string
+  status: string
+  reason?: string
+  reused?: boolean
+  processed_at?: string
+}
+export interface EvidenceSegment {
+  id: string
+  kind: 'drop' | 'opening'
+  start_ms: number
+  end_ms: number
+  preview_start_ms: number
+  preview_end_ms: number | null
+  precision: 'sentence' | 'chunk' | 'none'
+  current_start: number | null
+  current_end: number | null
+  reference_start: number | null
+  reference_end: number | null
+  drop_pp: number | null
+  reference_drop_pp: number | null
+  delta_pp: number | null
+  sentences: Array<{ id: string; text: string; start_ms: number; end_ms: number; role: 'before' | 'inside' | 'after' }>
+  local_marks: Array<{ kind: 'change' | 'quiet'; start_ms: number; end_ms: number }>
+  media: Array<{
+    kind: Modality
+    frame_ms: number[]
+    start_ms: number | null
+    end_ms: number | null
+    source: EvidenceSource
+    observations: Array<{ start_ms: number; end_ms: number; observation: string }>
+  }>
+  measured?: string
+  frame_ms?: number[]
+  has_audio?: boolean
+  audio_allowed?: boolean
+}
+
+export interface ReviewEvidence {
+  data_at?: string | null
+  text_length: number
+  text_ranges: Array<{ start?: number; end?: number; start_ms?: number; end_ms?: number }>
+  sources: EvidenceSource[]
+  segments: EvidenceSegment[]
+  experiment?: { action: string; target_metric: string; observation: string; segment_id: string; quote?: string } | null
+  retryable?: boolean
+}
+
+export interface Verification {
+  run_id: number
+  draft_id: number
+  post_id: number | null
+  action: string
+  adoption: 'applied' | 'not_applied' | 'unknown'
+  label: string
+  unit: string
+  age_days: number | null
+  before: number | null
+  after: number | null
+  limitations: string[]
 }

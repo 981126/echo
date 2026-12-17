@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -362,6 +363,22 @@ def build_comparison(db: Session, post: PlatformPost) -> dict:
         else (f"同类样本不足，已退回全部同题作品（{len(comparison)} 条）" if current_bucket else "时长未知，未按时长分层")
     )
     triage = build_triage(current_duration, current_private.traffic_sources if current_private else "[]", facts)
+    charts = _charts(current_stat, current_private, metrics, triage)
+    latest = charts["retention"]
+    if not latest["reliable"] or len(latest["points"]) < 5:
+        stats = {s.stat_date: s for s in stat_map.get(post.id, [])}
+        for prior in reversed(private_map.get(post.id, [])[:-1]):
+            if not prior.trend_reliable:
+                continue
+            historical = _retention(stats.get(prior.snapshot_date), prior)
+            if len(historical["points"]) < 5 or (historical["plays"] or 0) < 200:
+                continue
+            historical["historical"] = True
+            historical["warnings"].append(
+                f"最新快照缺少可靠曲线。留存和同类对照取自 {prior.snapshot_date}，其他指标仍用最新快照。"
+            )
+            charts["retention"] = historical
+            break
     return {
         "metrics": metrics,
         "facts": facts,
@@ -384,7 +401,7 @@ def build_comparison(db: Session, post: PlatformPost) -> dict:
             "sample": len(baseline_posts),
             "note": baseline_note,
         },
-        "charts": _charts(current_stat, current_private, metrics, triage),
+        "charts": charts,
     }
 
 
@@ -393,6 +410,61 @@ def _post_duration(post: PlatformPost) -> int | None:
     if post.duration_seconds:
         return int(post.duration_seconds)
     return parse_duration_seconds(post.raw)
+
+
+def curve_points(current: list, similar: list) -> tuple[list[dict], list[str]]:
+    """平台曲线必须按时刻对齐。缺参考的点保持 null。"""
+    warnings: list[str] = []
+
+    def index(rows: list) -> dict[int, float]:
+        values: dict[int, float] = {}
+        conflicts: set[int] = set()
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            label = str(row.get("key") or row.get("time") or "")
+            value = row.get("value")
+            match = re.fullmatch(r"(\d+):([0-5]?\d)(?:\.(\d{1,3}))?", label)
+            if (not match or not isinstance(value, (int, float)) or isinstance(value, bool)
+                    or not math.isfinite(value) or not 0 <= value <= 1):
+                if "已略过无效留存点" not in warnings:
+                    warnings.append("已略过无效留存点")
+                continue
+            ms = (int(match[1]) * 60 + int(match[2])) * 1000 + int((match[3] or "").ljust(3, "0"))
+            if ms in values and values[ms] != value:
+                conflicts.add(ms)
+            values[ms] = value
+        if conflicts:
+            warnings.append("同一时刻存在冲突的留存值，已略过该点")
+        return {k: v for k, v in values.items() if k not in conflicts}
+
+    own, ref = index(current), index(similar)
+    return [
+        {
+            "time_seconds": ms / 1000,
+            "time_label": f"{ms//60000:02d}:{ms//1000%60:02d}" + (f".{ms%1000:03d}" if ms % 1000 else ""),
+            "current": own[ms],
+            "similar_author": ref.get(ms),
+        }
+        for ms in sorted(own)
+    ], warnings
+
+
+def _retention(stat: PlatformPostStat | None, private: DouyinPostMetric | None) -> dict:
+    """本片与同类曲线始终来自同一份快照，不按下标或跨天补点。"""
+    similar = loads(private.similar_author_trend, {}) if private else {}
+    ref = similar.get("retention") if isinstance(similar, dict) else None
+    points, warnings = curve_points(
+        loads(private.retention_trend, []) if private else [], ref if isinstance(ref, list) else []
+    )
+    plays = _raw_int(private, "view_count")
+    if plays is None and stat and private and stat.stat_date == private.snapshot_date:
+        plays = stat.plays
+    return {
+        "points": points, "warnings": warnings, "historical": False, "plays": plays,
+        "data_at": private.snapshot_date if private else None,
+        "reliable": bool(private and private.trend_reliable), "has_timed_transcript": False,
+    }
 
 
 def _charts(stat: PlatformPostStat | None, private: DouyinPostMetric | None, metrics: list[dict], triage: dict | None = None) -> dict:
@@ -406,34 +478,9 @@ def _charts(stat: PlatformPostStat | None, private: DouyinPostMetric | None, met
                 traffic_items.append({"name": name, "value": value, "ratio": ratio})
     else:
         traffic_items = traffic if isinstance(traffic, list) else []
-    points = []
-    similar = loads(private.similar_author_trend, {}) if private else {}
-    for point in loads(private.retention_trend, []) if private else []:
-        if not isinstance(point, dict):
-            continue
-        label = str(point.get("key") or point.get("time") or "00:00")
-        parts = label.split(":")
-        try:
-            seconds = int(parts[0]) * 60 + int(parts[1])
-        except (ValueError, IndexError):
-            seconds = 0
-        points.append({
-            "time_seconds": seconds,
-            "time_label": label,
-            "current": point.get("value"),
-            "similar_author": None,
-        })
-    for index, point in enumerate(similar.get("retention") or []):
-        if index < len(points) and isinstance(point, dict):
-            points[index]["similar_author"] = point.get("value")
     return {
         "comparison": metrics,
-        "retention": {
-            "points": points,
-            "reliable": bool(private.trend_reliable) if private else False,
-            "plays": stat.plays if stat else None,
-            "has_timed_transcript": False,
-        },
+        "retention": _retention(stat, private),
         "traffic": traffic_items,
         "triage": triage or {},
         "search_terms": loads(private.search_terms, []) if private else [],

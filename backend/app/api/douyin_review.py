@@ -11,10 +11,13 @@ from ..models.platform import PlatformPost
 from ..models.video_review import VideoReview
 from ..schemas.douyin_review import (
     AnalyzeIn,
+    SegmentIn,
+    VerificationIn,
     HomepageIn,
     ReferenceRefreshIn,
 )
 from ..services import video_review_service as service
+from ..services import video_review_media as media, video_review_verification as verification
 from ..services.douyin_account_policy import resolve_data_policy
 from ..services.douyin_creator_sync import CredentialError
 from ..tasks import find_running_task, start_task
@@ -55,32 +58,26 @@ def analyze(payload: AnalyzeIn, db: Session = Depends(get_db)):
             policy = resolve_data_policy(db, account)
             if policy.is_blocked:
                 raise CredentialError(policy.reason)
-        existing_task = find_running_task("douyin_review_analyze", {"post_id": post.id})
-        if existing_task:
-            existing = db.query(VideoReview).filter_by(post_id=post.id, status="running").order_by(VideoReview.id.desc()).first()
-            return JSONResponse(status_code=202, content={"task_id": existing_task, "review_id": existing.id if existing else None, "reused": True})
-        fingerprint = service.fingerprint_for(db, post)
-        if not payload.force and not payload.refresh:
-            # 已完成（含数据不足的 partial）且输入指纹一致 → 直接复用，避免重复扣 AI 额度
-            existing = (
-                db.query(VideoReview)
-                .filter(VideoReview.post_id == post.id, VideoReview.input_fingerprint == fingerprint, VideoReview.status.in_(("done", "partial")))
-                .order_by(VideoReview.id.desc())
-                .first()
-            )
-            if existing:
-                return {"task_id": existing.task_id, "review_id": existing.id, "reused": True, "review": service.review_out(db, existing)}
-        review = service.create_review(db, owner, post)
-        task_id = start_task(
-            "douyin_review_analyze",
-            {"review_id": review.id, "post_id": post.id, "account_id": post.account_id, "refresh": payload.refresh},
-            service.run_analysis,
-        )
-        review.task_id = task_id
-        db.commit()
-        return JSONResponse(status_code=202, content={"task_id": task_id, "review_id": review.id, "reused": False})
-
+        result = service.start_review(db, post, payload.refresh, payload.media_task_id, payload.retry_review_id)
+        return result if "review" in result else JSONResponse(status_code=202, content=result)
     return _call(run)
+
+
+@router.post("/reviews/{review_id}/segments/{segment_id}/analyze", response_model=dict)
+def analyze_segment(review_id: int, segment_id: str, payload: SegmentIn, db: Session = Depends(get_db)):
+    def run():
+        if not payload.preview_only and not payload.modalities:
+            raise HTTPException(status_code=422, detail="请选择画面或原声")
+        result = media.request_segment(db, service.require_review(db, review_id), segment_id,
+                                       sorted(payload.modalities), payload.preview_only, payload.confirmation)
+        return JSONResponse(status_code=202, content=result) if "task_id" in result else result
+    return _call(run)
+
+
+@router.put("/reviews/{review_id}/verification", response_model=dict)
+def verify_adoption(review_id: int, payload: VerificationIn, db: Session = Depends(get_db)) -> dict:
+    return _call(lambda: verification.confirm(db, service.require_review(db, review_id),
+                                               payload.run_id, payload.post_id, payload.adoption))
 
 
 @router.get("/reviews/{review_id}", response_model=dict)
@@ -103,7 +100,7 @@ def latest_review(post_id: int, db: Session = Depends(get_db)):
         running = find_running_task("douyin_review_analyze", {"post_id": post_id})
         failed = latest if latest is not None and latest.status == "failed" else None
         review = latest
-        if failed is not None:
+        if latest is not None and latest.status in ("failed", "running"):
             # 失败不覆盖上一次成功分析：返回上一次成功结果 + 本次失败原因
             review = (
                 db.query(VideoReview)

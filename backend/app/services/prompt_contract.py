@@ -56,12 +56,11 @@ CONTRACTS: dict[str, str] = {
         "输出契约（系统固定）：\n"
         "用简体中文回答，简洁、口语化、直接；涉及生成/修改/删除的写操作必须先取得作者明确同意才可调用工具执行。"
     ),
-    # 视频复盘两条契约原本内嵌在调用方的 user 消息里（R-255 顺带抽到只读镜像，文本逐字不变）。
-    "video_review": (
-        '输出：{"findings":[{"dimension":"completion","title":"...","conclusion":"...",'
-        '"suggestion":"...","judgement_type":"fact|hypothesis","metric_keys":["finish_rate"],'
-        '"content_quotes":["...原句..."]}]}'
-    ),
+    "video_review": """严格输出 JSON：
+{"findings":[{"segment_id":"片段id","evidence_id":"本段inside原句id；无逐句时间才选text:开头位置",
+"content_quotes":["对应证据内的连续原话"],"metric_keys":["可用指标key"],"title":"现象",
+"conclusion":"可能的解释","alternative":"另一种可能","suggestion":"一个具体改法和替换句"}]}
+证据不足时返回 {"findings":[]}。""",
     "video_review_advice": (
         '输出：{"advices":[{"dimension":"...","reasons":["..."],"actions":["..."],"copy_refs":["...原句..."]}]}'
     ),

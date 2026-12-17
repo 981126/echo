@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import hashlib
+from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
@@ -9,6 +9,7 @@ from ..models.platform import Creator, CreatorAccount, PlatformPost, PlatformPos
 from ..models.video import Video
 from ..models.video_review import (
     VideoReview,
+    DouyinPostMetric,
     VideoReviewFinding,
     VideoTopicRecommendation,
 )
@@ -16,14 +17,18 @@ from .creator_service import get_current_creator
 from .douyin_creator_sync import CredentialError, sync_post_creator_data
 from .douyin_references import refresh_references
 from .video_review_comparison import build_comparison, dumps, loads, low_fan_references, peer_references
-from .video_review_attribution import build_attribution
-from .video_review_advices import build_metric_advices
-from .video_review_rules import apply_triage, build_findings, comment_questions, homepage_analysis, summary_for
-from .video_review_timeline import align_drops
+from . import video_review_media as media
+from .video_review_evidence import diagnose
+from .prompt_service import get_prompt_version
+from .llm_router import primary_llm
+from ..models.persona import PersonaTag
+from ..models.task import BackgroundTask
+from .video_review_rules import comment_questions, homepage_analysis, summary_for
+from .video_review_timeline import align_drops, review_segments
 from .video_review_topics import recommend_topics
-from .transcript_timeline import ensure_sentences
+from .video_review_verification import verification_rows, resolve_origin
 
-RULE_VERSION = "2"  # R-265：掉点对齐 + 分诊；旧复盘按版本提示重跑
+RULE_VERSION = "3"  # R-282：逐段证据、时间对照和可见的音画覆盖。
 
 
 def current_owner(db: Session) -> Creator:
@@ -45,27 +50,19 @@ def own_post(db: Session, owner: Creator, post_id: int) -> tuple[CreatorAccount,
     post = db.get(PlatformPost, post_id)
     if post is None or post.platform != "douyin":
         raise LookupError("视频不存在")
-    account = own_account(db, owner, post.account_id)
+    account = db.get(CreatorAccount, post.account_id)
+    if not account or not account.enabled or account.creator_id != owner.id or account.platform != "douyin":
+        raise LookupError("视频不属于当前主博主")
     if post.account_id != account.id:
         raise LookupError("视频不属于当前主博主")
     return account, post
 
 
-def _transcript(db: Session, post: PlatformPost) -> str:
-    if not post.local_video_id:
-        return ""
-    video = db.get(Video, post.local_video_id)
-    if not video or not video.transcript:
-        return ""
-    return (video.transcript.corrected_text or video.transcript.transcript_text or "").strip()
-
-
-def _transcript_row(db: Session, post: PlatformPost):
-    """返回该作品本地视频的转写行（含 sentences/timeline_precision）。"""
-    if not post.local_video_id:
-        return None
-    video = db.get(Video, post.local_video_id)
-    return video.transcript if video is not None else None
+def _transcript_row(db: Session, post: PlatformPost, creator_id: int) -> Any:
+    video = db.get(Video, post.local_video_id) if post.local_video_id else None
+    if video and video.creator_id == creator_id and video.transcript and video.transcript.asr_status == "done":
+        return video.transcript
+    return None
 
 
 def _apply_timeline(comparison: dict, transcript) -> None:
@@ -88,31 +85,89 @@ def _apply_timeline(comparison: dict, transcript) -> None:
         retention["drops_reason"] = reason
 
 
-def fingerprint_for(db: Session, post: PlatformPost) -> str:
-    from ..models.persona import PersonaTag
-    from ..models.video_review import DouyinPostMetric
-
-    metric = db.query(DouyinPostMetric).filter_by(post_id=post.id).order_by(DouyinPostMetric.captured_at.desc()).first()
-    comments = db.query(PlatformPostComment).filter_by(post_id=post.id).count()
+def fingerprint_for(db: Session, post: PlatformPost, comparison: dict | None = None) -> str:
     account = db.get(CreatorAccount, post.account_id)
-    persona_version = max([p.version for p in db.query(PersonaTag).filter_by(creator_id=account.creator_id if account else 0).all()] or [0])
-    raw = f"{post.updated_at}|{metric.captured_at if metric else ''}|{comments}|{persona_version}|{RULE_VERSION}"
-    return hashlib.sha256(raw.encode()).hexdigest()
+    if not account:
+        raise LookupError("作品账号已失效")
+    row = _transcript_row(db, post, account.creator_id)
+    comments = db.query(PlatformPostComment).filter_by(post_id=post.id).order_by(PlatformPostComment.id).all()
+    persona = db.query(PersonaTag).filter_by(creator_id=account.creator_id, status="confirmed").order_by(PersonaTag.id).all()
+    route = primary_llm(db, "video_review")
+    slot = route.route.slot(route.primary_slot_name)
+    return media.digest([
+        account.id, post.id, post.title, post.publish_time, media.source(db, post)[1],
+        comparison or build_comparison(db, post),
+        [row.corrected_text, row.transcript_text, row.timeline_precision, row.sentences] if row else None,
+        [(c.id, c.text, c.likes) for c in comments],
+        [(t.id, t.version, t.layer, t.label, t.description) for t in persona],
+        get_prompt_version("video_review", db), RULE_VERSION, route.used_vendor, route.used_model,
+        bool(slot.get("api_key")),
+    ])
 
 
-def create_review(db: Session, owner: Creator, post: PlatformPost, task_id: int | None = None) -> VideoReview:
-    account = own_account(db, owner, post.account_id)
-    review = VideoReview(
-        account_id=account.id,
-        post_id=post.id,
-        task_id=task_id,
-        input_fingerprint=fingerprint_for(db, post),
-        rule_version=RULE_VERSION,
+def matched_review(db: Session, post: PlatformPost, fingerprint: str) -> VideoReview | None:
+    return (
+        db.query(VideoReview)
+        .filter(VideoReview.post_id == post.id, VideoReview.account_id == post.account_id,
+                VideoReview.input_fingerprint == fingerprint, VideoReview.status.in_(("done", "partial")))
+        .order_by(VideoReview.id.desc()).first()
     )
+
+
+def resolve_review_origin(
+    db: Session, *, creator_id: int, source_id: str, angle: str, experiment: str = "",
+) -> dict[str, Any]:
+    return resolve_origin(db, creator_id, source_id, angle, experiment)
+
+
+def require_review(db: Session, review_id: int) -> VideoReview:
+    review = db.get(VideoReview, review_id)
+    if review:
+        account, _ = own_post(db, current_owner(db), review.post_id)
+        if account.id == review.account_id:
+            return review
+    raise LookupError("复盘不存在")
+
+
+def running_tasks(db: Session, kind: str, post_id: int) -> list[BackgroundTask]:
+    return [
+        task for task in db.query(BackgroundTask).filter(
+            BackgroundTask.kind == kind, BackgroundTask.status.in_(("running", "pending")),
+        ).all() if task.payload_dict().get("post_id") == post_id
+    ]
+
+
+def start_review(db: Session, post: PlatformPost, refresh: bool, dependency: int | None, retry_id: int | None) -> dict:
+    from ..tasks import start_task
+
+    if dependency is not None:
+        task = db.get(BackgroundTask, dependency)
+        if not task or not post.local_video_id or task.kind != "import_video" or task.payload_dict().get("video_id") != post.local_video_id:
+            raise LookupError("找不到该作品的转写任务")
+    if retry_id is not None:
+        old = require_review(db, retry_id)
+        if old.post_id != post.id or old.status not in ("failed", "partial"):
+            raise RuntimeError("没有可重试的失败项")
+    fingerprint = fingerprint_for(db, post) if not refresh and not dependency else ""
+    db.query(PlatformPost).filter_by(id=post.id).with_for_update().one()
+    scope = {"post_id":post.id, "account_id":post.account_id, "refresh":refresh,
+             "media_task_id":dependency, "retry_review_id":retry_id}
+    for task in running_tasks(db, "douyin_review_analyze", post.id):
+        params = task.payload_dict()
+        if any(params.get(k) != v for k, v in scope.items()):
+            raise RuntimeError("该作品正在执行另一项分析")
+        return {"task_id":task.id, "review_id":params["review_id"], "reused":True}
+    if fingerprint and not retry_id:
+        found = matched_review(db, post, fingerprint)
+        if found:
+            db.commit()
+            return {"review_id":found.id, "review":review_out(db, found), "reused":True}
+    review = VideoReview(account_id=post.account_id, post_id=post.id, rule_version=RULE_VERSION, input_fingerprint=fingerprint)
     db.add(review)
-    db.commit()
-    db.refresh(review)
-    return review
+    db.flush()
+    payload = {**scope, "review_id":review.id}
+    task_id = start_task("douyin_review_analyze", payload, run_analysis, session=db, dedupe=False)
+    return {"task_id":task_id, "review_id":payload["review_id"], "reused":False}
 
 
 def _post_out(post: PlatformPost) -> dict:
@@ -238,7 +293,7 @@ def refresh_post_by_policy(db: Session, account: CreatorAccount, post: PlatformP
     return "public"
 
 
-def run_analysis(db: Session, payload: dict, update) -> dict:
+def run_analysis(db: Session, payload: dict, update: Callable) -> dict:
     review_id = int(payload["review_id"])
     review = db.get(VideoReview, review_id)
     if review is None:
@@ -251,55 +306,74 @@ def run_analysis(db: Session, payload: dict, update) -> dict:
     if owner is None:
         raise LookupError("主博主不存在")
     try:
-        update(10, "检查账号和视频")
-        refresh_source = "creator"
-        media_info: dict | None = None
+        if not account.enabled or account.id != post.account_id or owner.id != current_owner(db).id:
+            raise LookupError("作品与当前主博主不一致")
+        update(10, "检查账号和已有转写")
+        refresh_source = "local"
+        media_info: dict = {"status":"skip"}
+        extra_warnings: list[str] = []
+        if payload.get("media_task_id"):
+            dependency = db.get(BackgroundTask, payload["media_task_id"])
+            if not dependency or dependency.status != "done":
+                extra_warnings.append("补转写未完成，已使用原有数据")
         if payload.get("refresh"):
             update(20, "更新抖音数据")
-            refresh_source = refresh_post_by_policy(db, account, post)
-            # v35：与数据看板手动更新/素材库同步一致——刷新时补视频下载 + ASR 转写
-            # （有本地素材按 video_id 提交，素材库本地卡可认领动画；否则按 post_id 下载为新素材）
-            update(30, "提交视频下载与转写")
             try:
-                from .media_ensure import submit_media_task
-
-                if post.local_video_id:
-                    media_info = submit_media_task(db, video_id=post.local_video_id)
-                else:
-                    media_info = submit_media_task(db, post_id=post.id)
-            except Exception as exc:  # noqa: BLE001 媒体补齐失败不影响复盘
-                media_info = {"status": "failed", "reason": str(exc)[:200]}
-        update(40, "补齐句子时间轴")
-        timeline_warning = ""
-        if post.local_video_id:
-            video = db.get(Video, post.local_video_id)
-            if video is not None:
-                ok, reason = ensure_sentences(db, video)
-                if not ok:
-                    timeline_warning = f"本条没有句子时间轴，只能指出时间点（{reason}）"
-        update(50, "比较相近视频")
+                refresh_source = refresh_post_by_policy(db, account, post)
+            except Exception:
+                db.rollback()
+                extra_warnings.append("本次平台刷新失败，以下使用最近一次已保存的数据")
+        update(40, "核对同一时段的留存和原句")
         comparison = build_comparison(db, post)
-        _apply_timeline(comparison, _transcript_row(db, post))
-        comments = db.query(PlatformPostComment).filter_by(post_id=post.id).order_by(PlatformPostComment.likes.desc()).all()
-        transcript = _transcript(db, post)
-        findings = build_findings(comparison, transcript, comments, comparison["charts"]["retention"]["points"])
-        update(60, "整理同行和低粉爆款")
-        peer_items, peer_charts = peer_references(db, owner)
-        low_items = low_fan_references(db, owner)
-        comparison["charts"]["peer_comparisons"] = peer_charts
-        questions = comment_questions(comments)
-        comparison["charts"]["comment_questions"] = questions
-        update(65, "生成按指标优化建议")
-        advices, advice_model, advice_warning = build_metric_advices(
-            db, comparison, transcript, questions, post.title or ""
-        )
-        comparison["advices"] = advices
-        update(75, "生成原因和主题建议")
-        findings, model_name, llm_warning = build_attribution(
-            db, comparison, transcript, comments, questions, findings, post_title=post.title or ""
-        )
-        findings = apply_triage(findings, comparison.get("charts", {}).get("triage"))
-        recommendations = recommend_topics(db, owner, post, comparison, comments, peer_items, low_items)
+        fingerprint = fingerprint_for(db, post, comparison)
+        previous = matched_review(db, post, fingerprint)
+        review.input_fingerprint = fingerprint
+        review.rule_version = RULE_VERSION
+        review.prompt_version = get_prompt_version("video_review", db)
+        row = _transcript_row(db, post, owner.id)
+        _apply_timeline(comparison, row)
+        transcript = (row.corrected_text or row.transcript_text or "").strip() if row else ""
+        comments = db.query(PlatformPostComment).filter_by(post_id=post.id).order_by(
+            PlatformPostComment.likes.desc(), PlatformPostComment.id
+        ).all()
+        retention = comparison["charts"]["retention"]
+        extra_warnings.extend(retention.get("warnings", []))
+        if retention.get("drops_reason"):
+            extra_warnings.append("有效留存数据不足，仅供回看开场，不能判断异常。")
+        if not retention.get("has_timed_transcript"):
+            extra_warnings.append("没有逐句时间轴，不能归因到具体台词。")
+        metric = db.query(DouyinPostMetric).filter_by(post_id=post.id).order_by(DouyinPostMetric.snapshot_date.desc()).first()
+        stat = db.query(PlatformPostStat).filter_by(post_id=post.id).order_by(PlatformPostStat.stat_date.desc()).first()
+        data_at = metric.captured_at if metric else (stat.updated_at if stat else None)
+        evidence: dict[str, Any] = {
+            "data_at": data_at.isoformat() if data_at else None,
+            "source_version": media.source(db, post)[1], "text_ranges": [], "text_length":len(transcript),
+            "sources": [{"kind":"computed", "status":"done", "processed_at":_app_now().isoformat(), "reused":False}],
+            "segments": review_segments(retention["drops"], loads(row.sentences, []) if row else [],
+                                        retention["timeline_precision"], comparison["duration_seconds"]),
+            "experiment": None,
+        }
+        media.reuse_segments(db, post, evidence)
+        comparison["charts"]["comment_questions"] = comment_questions(comments)
+        update(60, "按本片追问核对可讲的选题")
+        recommendations = recommend_topics(db, owner, post, comparison, comments, [], [])
+        update(75, "核对文字依据和下一条可验证的改动")
+        prior = loads(previous.metrics_snapshot, {}).get("evidence_review") if previous else None
+        if previous and prior and not (payload.get("retry_review_id") and prior.get("retryable")):
+            for key in ("text_ranges", "experiment", "sources", "text_warning", "retryable"):
+                evidence[key] = prior.get(key)
+            for source in evidence["sources"]:
+                source["reused"] = True
+            model_name, llm_warning = previous.model_name, prior.get("text_warning", "")
+            findings = [_finding_out(f) for f in db.query(VideoReviewFinding).filter_by(review_id=previous.id).order_by(VideoReviewFinding.sort_order).all()]
+        else:
+            context = [item["fit_reason"] for item in [recommendations["primary"], *recommendations["backups"]] if item]
+            findings, model_name, llm_warning = diagnose(db, post.title or "", transcript, comments, comparison, evidence, context)
+            evidence["text_warning"] = llm_warning
+            evidence["retryable"] = bool(llm_warning and transcript and any(f["value"] is not None for f in comparison["metrics"]))
+        comparison["evidence_review"] = evidence
+        comparison["advices"] = []
+        update(90, "保存报告与可核对的证据")
         for index, finding in enumerate(findings):
             finding["comparison_post_ids"] = comparison["comparison"]["post_ids"]
             # metric_evidence/content_evidence/comparison_post_ids 是 JSON 结构，模型列是 Text，必须显式序列化
@@ -340,14 +414,10 @@ def run_analysis(db: Session, payload: dict, update) -> dict:
         review.comparison_post_ids = dumps(comparison["comparison"]["post_ids"])
         review.summary = summary_for(comparison, findings)
         review.overall_result = comparison["overall"]
-        review.metrics_snapshot = dumps(comparison)
         review.homepage_analysis = dumps(homepage_analysis(account, recent))
         review.new_topics = dumps(recommendations["new_topics"])
         warnings = comparison["warnings"] + ([llm_warning] if llm_warning else [])
-        if advice_warning:
-            warnings.append(advice_warning)
-        if timeline_warning:
-            warnings.append(timeline_warning)
+        warnings.extend(extra_warnings)
         notes = (comparison.get("charts", {}).get("triage") or {}).get("notes") or []
         for note in notes:
             if note not in warnings:
@@ -360,7 +430,9 @@ def run_analysis(db: Session, payload: dict, update) -> dict:
             warnings.append("目前没有足够依据给出可靠首选，可补充评论、转写或同行数据")
         elif recommendations.get("primary_note"):
             warnings.append(str(recommendations["primary_note"]))
-        review.warnings = dumps(warnings)
+        evidence["limitations"] = list(dict.fromkeys(warnings))
+        review.metrics_snapshot = dumps(comparison)
+        review.warnings = dumps(evidence["limitations"])
         review.model_name = model_name
         review.status = "partial" if warnings else "done"
         review.completed_at = _app_now()
@@ -374,15 +446,15 @@ def run_analysis(db: Session, payload: dict, update) -> dict:
             "media": media_info,
             "media_task_id": (media_info or {}).get("task_id"),
         }
-    except Exception as exc:
+    except Exception:
         db.rollback()
         failed = db.get(VideoReview, review_id)
         if failed:
             failed.status = "failed"
-            failed.error = str(exc)[:1000]
+            failed.error = "复盘未完成，请检查数据和转写状态后重试。"
             failed.completed_at = _app_now()
             db.commit()
-        raise
+        raise RuntimeError("复盘未完成，请检查数据和转写状态后重试。") from None
 
 
 def _topic_fields(item: dict) -> dict:
@@ -487,6 +559,11 @@ def review_out(db: Session, review: VideoReview) -> dict:
     charts["retention"] = {**_EMPTY_CHARTS["retention"], **(charts.get("retention") or {})}
     # R-247：改进计划已删除，历史快照里可能残留 plan 键，读取侧统一去掉（不清理历史 JSON）
     charts.pop("plan", None)
+    evidence = snapshot.get("evidence_review")
+    segment_tasks = [
+        {"id":t.id, "segment_id":t.payload_dict().get("segment_id"), "progress":t.progress, "note":t.note}
+        for t in running_tasks(db, media.MEDIA_TASK, review.post_id) if t.payload_dict().get("review_id")==review.id
+    ] if evidence else []
     return {
         "id": review.id,
         "status": review.status,
@@ -495,6 +572,10 @@ def review_out(db: Session, review: VideoReview) -> dict:
         "rule_version_stale": (review.rule_version or "") != RULE_VERSION,
         "post": _post_out(post) if post else None,
         "data_time": review.created_at,
+        "evidence_review": evidence, "segment_tasks": segment_tasks,
+        "local_video_url": media.local_url(db, post, evidence) if post else None,
+        "verification": verification_rows(db, review) if evidence else [],
+        "baseline_note": snapshot.get("baseline", {}).get("note", ""),
         "summary": review.summary,
         "overall_result": review.overall_result,
         "comparison": {

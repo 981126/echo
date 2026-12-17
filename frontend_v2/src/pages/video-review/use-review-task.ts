@@ -9,19 +9,18 @@ export interface TaskState {
   result?: string
 }
 
-export async function waitForReviewTask(taskId: number, signal?: AbortSignal): Promise<TaskState> {
-  for (let attempt = 0; attempt < 180; attempt += 1) {
-    if (signal?.aborted) throw new Error('已停止等待任务结果')
-    const task = await apiJson<TaskState>(`/api/tasks/${taskId}`)
+export async function waitForReviewTask(
+  taskId: number,
+  signal?: AbortSignal,
+  onProgress?: (task: TaskState) => void
+): Promise<TaskState> {
+  for (;;) {
+    signal?.throwIfAborted()
+    const task = await apiJson<TaskState>(`/api/tasks/${taskId}`, { signal })
+    signal?.throwIfAborted()
     if (task.status === 'done') return task
-    if (task.status === 'failed') throw new Error(task.error || '分析失败，请稍后重试')
-    await new Promise<void>((resolve, reject) => {
-      const timer = window.setTimeout(resolve, 1000)
-      signal?.addEventListener('abort', () => {
-        window.clearTimeout(timer)
-        reject(new Error('已停止等待任务结果'))
-      }, { once: true })
-    })
+    if (['failed', 'cancelled', 'canceled'].includes(task.status)) throw new Error(task.error || '分析失败，请稍后重试')
+    onProgress?.(task)
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 1000))
   }
-  throw new Error('任务仍在进行，请稍后从页面恢复进度')
 }

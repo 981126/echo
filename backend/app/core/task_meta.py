@@ -37,10 +37,11 @@ KIND_LABELS = {
     "hot_refresh": "抓取热点",
     "publish_backfill": "回填历史发布",
     "llm_fallback": "模型降级",
-    "model_selfcheck": "双模型兼容性自检",
+    "model_selfcheck": "模型连接测试",
     "schema_check": "库结构自检",
     "task_interrupted": "任务中断",
     "douyin_review_analyze": "视频复盘分析",
+    "douyin_review_segment": "核对复盘片段",
     "douyin_review_references": "低粉爆款更新",
     "douyin_creator_backfill": "抖音历史作品数据补齐",
     "peer_plays_backfill": "同行播放量补齐",  # R-240：从日更主链路移出的独立补采任务
@@ -94,7 +95,7 @@ def target(kind: str, payload: dict | None = None, result=None) -> str:
         return f"/drafts?id={payload.get('draft_id', '')}"
     if kind == "model_selfcheck":
         return "/prompts"
-    if kind == "douyin_review_analyze":
+    if kind in ("douyin_review_analyze", "douyin_review_segment"):
         return f"/video-review?post={payload.get('post_id', '')}"
     if kind in ("douyin_dashboard_overview", "douyin_dashboard_post", "retention_backfill"):
         return "/dashboard"

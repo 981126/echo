@@ -110,7 +110,7 @@ export function BaselineBars({ metrics, title = '这条视频和平时相比，�
   )
 }
 
-export function WatchTrendChart({ data }: { data: Charts['retention'] }) {
+export function WatchTrendChart({ data, onLocate }: { data: Charts['retention']; onLocate?: (index: number) => void }) {
   const points = data.points.filter((p) => typeof p.current === 'number')
   if (!points.length) return <ChartFrame title="观众在哪些时间点继续看或离开？" headers={['时间', '留存']} rows={[]}><div className="py-12 text-center text-sm text-muted-foreground">暂无观看趋势数据</div></ChartFrame>
   const width = 720, height = 220, left = 42, right = 18, top = 18, bottom = 36
@@ -119,7 +119,7 @@ export function WatchTrendChart({ data }: { data: Charts['retention'] }) {
     const value = p[key]
     return [left + (p.time_seconds / maxTime) * (width - left - right), top + (1 - (typeof value === 'number' ? value : 0)) * (height - top - bottom)] as const
   }
-  const path = (key: 'current' | 'similar_author') => points.filter((p) => typeof p[key] === 'number').map((p, i) => `${i ? 'L' : 'M'}${xy(p, key).join(',')}`).join(' ')
+  const path = (key: 'current' | 'similar_author') => points.map((p, i) => typeof p[key] !== 'number' ? '' : `${i && typeof points[i-1][key] === 'number' ? 'L' : 'M'}${xy(p, key).join(',')}`).join(' ')
   // R-265：优先标出后端对齐好的流失点（最多 3 个）；历史复盘没有 drops 时退回「最大掉点」
   const markers = (() => {
     const aligned = (data.drops ?? []).filter((drop) => drop.drop >= 0.05)
@@ -135,6 +135,7 @@ export function WatchTrendChart({ data }: { data: Charts['retention'] }) {
         }
       })
     }
+    if (data.drops || !data.reliable) return []
     const deltas = points.slice(1).map((p, i) => ({ index: i + 1, value: (points[i].current ?? 0) - (p.current ?? 0) }))
     const biggest = deltas.reduce((a, b) => (b.value > a.value ? b : a), { index: 0, value: 0 })
     if (biggest.value < 0.05) return []
@@ -142,8 +143,8 @@ export function WatchTrendChart({ data }: { data: Charts['retention'] }) {
     return [{ key: 'top', x: xy(point, 'current')[0], y: xy(point, 'current')[1], text: `↓${(biggest.value * 100).toFixed(1)}`, tip: `${point.time_label} 下降 ${(biggest.value * 100).toFixed(1)} 个百分点` }]
   })()
   const conclusion = data.reliable
-    ? `实线是当前视频，虚线是平台同类作者参考。${markers.length ? '已标出这 3 处最明显的流失点。' : '异常下降点会直接标出。'}`
-    : '播放量较少，趋势仅供参考。'
+    ? `${data.historical ? '历史曲线与当时平台对照。' : ''}实线为本片。${points.some((p) => p.similar_author != null) ? '虚线为平台同类参考。' : '暂无同一时段的参考。'}${markers.length && onLocate ? '点下降标记定位原片。' : ''}`
+    : '有效数据不足，趋势仅供参考。'
   return (
     <ChartFrame title="观众在哪些时间点继续看或离开？" conclusion={conclusion} headers={['时间', '当前视频', '同类参考']} rows={points.map((p) => [p.time_label, formatMetric(p.current, 'ratio'), formatMetric(p.similar_author, 'ratio')])}>
       <div className="overflow-x-auto">
@@ -153,7 +154,12 @@ export function WatchTrendChart({ data }: { data: Charts['retention'] }) {
           <motion.path initial={{ opacity: 0.7 }} animate={{ opacity: 1 }} d={path('current')} fill="none" stroke="var(--accent)" strokeWidth="3" strokeLinejoin="round" />
           <path d={path('similar_author')} fill="none" stroke="var(--muted-foreground)" strokeWidth="2" strokeDasharray="6 5" />
           {points.map((p, i) => <circle key={i} cx={xy(p, 'current')[0]} cy={xy(p, 'current')[1]} r={2.5} fill="var(--accent)"><title>{`${p.time_label}：当前${formatMetric(p.current, 'ratio')}，同类${formatMetric(p.similar_author, 'ratio')}`}</title></circle>)}
-          {markers.map((marker) => <g key={marker.key}>
+          {markers.map((marker, index) => <g key={marker.key} {...(onLocate ? {
+            role: 'button', tabIndex: 0, className: 'cursor-pointer', 'aria-label': '查看 ' + marker.key,
+            onClick: () => onLocate(index),
+            onKeyDown: (e: React.KeyboardEvent) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onLocate(index) } }
+          } : {})}>
+            <circle cx={marker.x} cy={marker.y} r={12} fill="transparent" />
             <line x1={marker.x} x2={marker.x} y1={top} y2={height - bottom} stroke="var(--warning)" strokeWidth="1" strokeDasharray="4 4" opacity={0.5} />
             <circle cx={marker.x} cy={marker.y} r={5} fill="var(--warning)"><title>{marker.tip}</title></circle>
             <text x={Math.min(width - 130, marker.x + 8)} y={Math.max(14, marker.y - 10)} fill="var(--warning)" fontSize="11">{marker.text}</text>

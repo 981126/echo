@@ -13,8 +13,9 @@ import { waitTaskResult } from '@/api/task'
 import { PostAnalysis } from '@/pages/dashboard/post-analysis'
 import type { PostDetail } from '@/pages/dashboard/types'
 import { BaselineBars, SimpleBars, WatchTrendChart, formatMetric } from './charts'
+import { EvidencePanel } from './evidence'
 import { waitForReviewTask } from './use-review-task'
-import type { FailedReview, FindingContentEvidence, FindingMetricEvidence, ReferenceItem, RetentionTriage, Review, VideoItem } from './types'
+import type { FailedReview, FindingContentEvidence, FindingMetricEvidence, ReferenceItem, RetentionTriage, Review, Topic, VideoItem } from './types'
 
 const judgementLabels = { fact: '数据直接显示', hypothesis: '结合内容推测', unknown: '目前无法判断' }
 
@@ -126,6 +127,18 @@ function ReferenceCover({ url }: { url?: string | null }) {
   )
 }
 
+function TopicSources({ review, topic }: { review: Review; topic: Topic }) {
+  const metric = review.metrics.find((item) => item.key === topic.target_metric)
+  const comments = (topic.evidence ?? []).flatMap((item) => Array.isArray(item.comments) ? item.comments : [])
+  return <div className="mt-2 space-y-2 text-xs leading-5 text-muted-foreground">
+    {metric && <p>下一条观察 · {metric.label}</p>}
+    {comments.length > 0 && <details>
+      <summary className="cursor-pointer hover:text-foreground">查看本条原评论（{comments.length} 条）</summary>
+      {comments.map((item) => <blockquote className="mt-2 border-l-2 border-indigo-300 pl-2" key={item.id}>{item.text} · {item.likes} 赞</blockquote>)}
+    </details>}
+  </div>
+}
+
 export default function VideoReviewPage() {
   const [videos, setVideos] = useState<VideoItem[]>([])
   const [account, setAccount] = useState<{ id: number; nickname: string; avatar?: string } | null>(null)
@@ -153,7 +166,7 @@ export default function VideoReviewPage() {
   // R-247：采用主题 → 生成草稿；adopting 为被点按钮 key（空=空闲，非空时禁用本页全部采用按钮）
   const [adopting, setAdopting] = useState('')
   const navigate = useNavigate()
-  const controller = useRef<AbortController | null>(null)
+  const [submitting, setSubmitting] = useState(false)
   const activePost = useRef(0)
 
   const loadReview = useCallback(async (id: number) => {
@@ -182,19 +195,19 @@ export default function VideoReviewPage() {
         setOverviewError(error instanceof Error ? error.message : '作品数据加载失败')
       }
     } finally {
-      setOverviewLoading(false)
+      if (activePost.current === id) setOverviewLoading(false)
     }
   }, [])
 
   /** v32：文案脚本为空时的 ASR 转写（复用素材库转写任务） */
   async function transcribeOverview() {
-    if (!postId) return
+    if (!postId || transcribing) return
+    if (submitting || task) { toast.info('当前分析还在进行，请完成后再转写'); return }
+    if (!window.confirm('转写将使用已配置的语音转写服务处理本条音频，完成后会用转写和已有数据重新分析。确认继续？')) return
     setTranscribing(true)
     try {
       const response = await apiJson<{ task_id?: number }>(`/api/douyin-dashboard/works/${postId}/transcribe`, { method: 'POST' })
-      if (response.task_id) await waitTaskResult(response.task_id)
-      await loadOverview(postId)
-      toast.success('转写完成')
+      await analyze(false, undefined, response.task_id)
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '转写失败')
     } finally {
@@ -218,22 +231,22 @@ export default function VideoReviewPage() {
     }
   }
 
-  const followTask = useCallback(async (taskId: number) => {
-    controller.current?.abort()
-    const current = new AbortController()
-    controller.current = current
-    setTask({ id: taskId, progress: 5, note: '正在准备分析' })
-    try {
-      const result = await waitForReviewTask(taskId, current.signal)
+  const taskId = task?.id
+  useEffect(() => {
+    if (!taskId || !postId) return
+    const controller = new AbortController()
+    const { signal } = controller
+    void waitForReviewTask(taskId, signal, (next) => {
+      if (!signal.aborted) setTask({ id: taskId, progress: next.progress ?? 0, note: next.note || '正在分析' })
+    }).catch((error) => {
+      if (!signal.aborted) toast.error(error instanceof Error ? error.message : '分析任务失败')
+    }).finally(() => {
+      if (signal.aborted || activePost.current !== postId) return
       setTask(null)
-      if (activePost.current) await loadReview(activePost.current)
-      return result
-    } catch (error) {
-      setTask(null)
-      if (!current.signal.aborted) toast.error(error instanceof Error ? error.message : '任务失败')
-      throw error
-    }
-  }, [loadReview])
+      void Promise.all([loadReview(postId), loadOverview(postId)]).catch(() => toast.error('加载最新结果失败，请刷新页面'))
+    })
+    return () => controller.abort()
+  }, [taskId, postId, loadReview, loadOverview])
 
   const loadReferences = useCallback(async (selectedKind: 'peer' | 'low_fan') => {
     setReferenceLoading(true)
@@ -255,7 +268,7 @@ export default function VideoReviewPage() {
         const data = await apiJson<{ account: { id: number; nickname: string; avatar?: string }; items: VideoItem[]; credential_status: string; credential?: Credential | null }>('/api/douyin-review/videos?limit=50')
         setAccount(data.account)
         setVideos(data.items)
-        const selected = wanted && data.items.some((x) => x.post_id === wanted) ? wanted : data.items[0]?.post_id ?? 0
+        const selected = Number.isSafeInteger(wanted) && wanted > 0 ? wanted : data.items[0]?.post_id ?? 0
         activePost.current = selected
         setPostId(selected)
         // R-243：review 与 references 无数据依赖 → 首屏并行请求（loadReferences 内部自行兜住错误，
@@ -271,50 +284,37 @@ export default function VideoReviewPage() {
         setLoading(false)
       }
     })()
-    return () => controller.current?.abort()
   }, [loadOverview, loadReferences, loadReview])
 
   async function selectVideo(id: number) {
     activePost.current = id
+    navigate('/video-review?post=' + id, { replace: true })
     setPostId(id)
     setReview(null)
     setFailedReview(null)
     setTask(null)
-    await Promise.all([loadReview(id), loadOverview(id)])
+    await Promise.all([loadReview(id), loadOverview(id)]).catch(() => toast.error('加载复盘失败，请稍后重试'))
   }
 
-  async function analyze(refresh: boolean) {
-    if (!postId) return
+  async function analyze(refresh: boolean, retryId?: number, mediaTaskId?: number) {
+    if (!postId || task || submitting) return
+    setSubmitting(true)
     try {
-      const data = await apiJson<{ task_id: number; review?: Review }>(`/api/douyin-review/analyze`, {
+      const data = await apiJson<{ task_id?: number; review?: Review; reused?: boolean }>('/api/douyin-review/analyze', {
         method: 'POST',
-        body: JSON.stringify({ post_id: postId, refresh, force: true })
+        body: JSON.stringify({ post_id: postId, refresh, retry_review_id: retryId, media_task_id: mediaTaskId })
       })
-      if (data.review) setReview(data.review)
-      const analysisResult = data.task_id ? await followTask(data.task_id) : null
-      let mediaTaskId = 0
-      try {
-        mediaTaskId = Number(JSON.parse(analysisResult?.result || '{}').media_task_id || 0)
-      } catch {
-        mediaTaskId = 0
+      if (activePost.current !== postId) return
+      if (data.review) {
+        setReview(data.review)
+        setFailedReview(null)
+        if (data.reused) toast.info('素材和数据没有变化，已复用已有分析')
       }
-      await loadOverview(postId)
-      // v35：刷新时后端已提交「视频下载 + ASR 转写」任务；等它完成后再用文案重新分析一次
-      if (mediaTaskId) {
-        setTask({ id: mediaTaskId, progress: 5, note: '正在下载视频并转写文案…' })
-        try {
-          await waitTaskResult(mediaTaskId)
-          setTask(null)
-          await loadOverview(postId)
-          toast.info('视频与文案已补齐，正在用文案重新分析…')
-          await analyze(false)
-        } catch (mediaError) {
-          setTask(null)
-          toast.error(mediaError instanceof Error ? `视频/转写任务失败：${mediaError.message}` : '视频/转写任务失败')
-        }
-      }
+      if (data.task_id) setTask({ id: data.task_id, progress: 5, note: mediaTaskId ? '等待转写完成' : '正在准备分析' })
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '分析失败')
+    } finally {
+      setSubmitting(false)
     }
   }
 
@@ -334,14 +334,17 @@ export default function VideoReviewPage() {
   }
 
   /** R-247：「采用」= 在脚本工作台生成一篇 AI 草稿（占位稿立即创建，后台双模型讨论），成功后跳过去打开它。 */
-  async function adoptTopic(topic: AdoptTopic, key: string) {
+  async function adoptTopic(topic: AdoptTopic, key: string, experiment?: string) {
     const title = (topic.topic || '').trim()
     if (!title || adopting) return
     setAdopting(key)
     try {
       const data = await apiJson<{ task_id: number; draft_id: number }>('/api/drafts/generate-async', {
         method: 'POST',
-        body: JSON.stringify({ topic: title, query_source: adoptQuerySource(topic) })
+        body: JSON.stringify({
+          topic: title, query_source: adoptQuerySource(topic),
+          origin: review?.evidence_review ? { kind: 'review', source_id: String(review.id), angle: experiment || title, experiment } : undefined
+        })
       })
       toast.success(`已开始生成《${title}》，去脚本工作台查看`)
       navigate(`/drafts?id=${data.draft_id}`)
@@ -351,6 +354,8 @@ export default function VideoReviewPage() {
     }
   }
 
+  const busy = !!task || submitting || transcribing
+  const retryId = failedReview?.id ?? (review?.evidence_review?.retryable ? review.id : null)
   const charts = review?.charts
   const primary = review?.recommendations.primary
   const backups = review?.recommendations.backups ?? []
@@ -365,18 +370,22 @@ export default function VideoReviewPage() {
     <motion.div initial={{ opacity: 0.7, y: 6 }} animate={{ opacity: 1, y: 0 }} className="space-y-5 pb-10">
       <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
         <div>
-          <p className="text-sm text-muted-foreground">先看懂为什么，再决定下一条拍什么</p>
+          <p className="text-sm text-muted-foreground">对照留存和原话，找出下一条值得验证的改动</p>
           <div className="mt-2 flex items-center gap-2 text-xs text-muted-foreground"><span className="h-2 w-2 rounded-full bg-indigo-500" />{account?.nickname || '当前抖音账号'} · 只分析抖音</div>
         </div>
         <div className="flex flex-wrap gap-2">
-          {review?.rule_version_stale && <Button variant="outline" disabled={!postId || !!task} onClick={() => void analyze(true)}><History className="mr-2 h-4 w-4" />用新口径重跑</Button>}
-          <Button disabled={!postId || !!task} onClick={() => void analyze(true)}><RefreshCw className="mr-2 h-4 w-4" />更新数据并分析</Button>
+          {retryId && <Button variant="outline" disabled={!postId || busy} onClick={() => void analyze(false, retryId)}>重试失败项</Button>}
+          <Button variant="outline" disabled={!postId || busy} onClick={() => void analyze(false)}>
+            {submitting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <History className="mr-2 h-4 w-4" />}
+            {review?.rule_version_stale ? '用新口径重跑' : '使用已有数据分析'}
+          </Button>
+          <Button disabled={!postId || busy} onClick={() => void analyze(true)}><RefreshCw className="mr-2 h-4 w-4" />更新数据并分析</Button>
         </div>
       </div>
 
-      {task && <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-4 dark:border-indigo-900 dark:bg-indigo-950/30"><div className="mb-2 flex items-center gap-2 text-sm"><Loader2 className="h-4 w-4 animate-spin" />{task.note}</div><Progress value={task.progress} /></div>}
+      {task && <div role="status" className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-4 dark:border-indigo-900 dark:bg-indigo-950/30"><div className="mb-2 flex items-center gap-2 text-sm"><Loader2 className="h-4 w-4 animate-spin" />{task.note}</div><Progress value={task.progress} /></div>}
       {failedReview && <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-300">
-        最近一次刷新分析失败：{failedReview.error || '未知错误'}。当前展示的是上一次成功的复盘，旧数据没有被清空。
+        最近一次刷新分析失败：{failedReview.error || '未知错误'}。{review && '当前展示上一次成功的复盘。'}
       </div>}
       {/* v30：第一块直接用数据看板的「视频总览」（趋势 + 指标）替代旧对比卡片 */}
       {postId ? (
@@ -403,7 +412,7 @@ export default function VideoReviewPage() {
             }))}
             onSelectVideo={(id) => void selectVideo(id)}
             onTranscribe={() => void transcribeOverview()}
-            transcribing={transcribing}
+            transcribing={transcribing || !!task?.note.includes('转写')}
           />
         ) : overviewLoading ? (
           <div className="flex h-40 items-center justify-center"><Loader2 className="h-5 w-5 animate-spin text-muted-foreground" /></div>
@@ -414,10 +423,12 @@ export default function VideoReviewPage() {
 
       {review ? (
         <>
+          <EvidencePanel key={review.id} review={review} reload={loadReview} adopting={!!adopting}
+            adopt={(action) => void adoptTopic({ topic: review.post.title || action, reason: action }, 'experiment', action)} />
           {review.charts?.triage && <TriageBar triage={review.charts.triage} />}
           {review.findings.length > 0 && <section className="space-y-3">
             <div>
-              <h2 className="text-base font-semibold">这条视频为什么好或差？</h2>
+              <h2 className="text-base font-semibold">能核实的现象与可能解释</h2>
               <p className="mt-1 text-xs text-muted-foreground">每条结论都能展开看依据；方向由真实指标判定，事实和推测分开写。</p>
               {dataThin && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">部分指标可比较样本仅 {minMetricSample} 条（较少），以下原因仅供参考，不能当成整体好坏结论。</p>}
             </div>
@@ -435,7 +446,7 @@ export default function VideoReviewPage() {
                 </summary>
                 <div className="mt-3 space-y-3 border-t border-border pt-3 text-sm leading-6">
                   <p className="whitespace-pre-wrap">{finding.conclusion}</p>
-                  <p className="rounded-lg bg-indigo-50 p-3 text-indigo-900 dark:bg-indigo-950/40 dark:text-indigo-100"><span className="font-medium">下一条怎么改：</span>{finding.suggestion}</p>
+                  {finding.suggestion && <p className="rounded-lg bg-indigo-50 p-3 text-indigo-900 dark:bg-indigo-950/40 dark:text-indigo-100"><span className="font-medium">下一条怎么改：</span>{finding.suggestion}</p>}
                   {finding.metric_evidence.length > 0 && <div className="text-xs text-muted-foreground">
                     <span className="font-medium">数据依据：</span>
                     <ul className="mt-1 list-disc space-y-1 pl-5">{finding.metric_evidence.map((evidence, index) => <li key={evidence.evidence_id || index}>{metricEvidenceText(evidence)}</li>)}</ul>
@@ -449,7 +460,7 @@ export default function VideoReviewPage() {
             ))}</div>
           </section>}
 
-          <RetentionDrops retention={review.charts.retention} />
+          {!review.evidence_review && <RetentionDrops retention={review.charts.retention} />}
 
           {review.advices.length > 0 && <section className="space-y-3">
             <div><h2 className="text-base font-semibold">按指标优化建议</h2><p className="mt-1 text-xs text-muted-foreground">结合这条视频的指标差距和文案原句，按每个指标给出具体改法。</p></div>
@@ -487,6 +498,7 @@ export default function VideoReviewPage() {
                 <h2 className="mt-3 text-xl font-semibold">{primary.topic}</h2>
                 <p className="mt-2 text-sm leading-6 text-muted-foreground">{primary.reason}</p>
                 <div className="mt-3 rounded-lg bg-muted/70 p-3 text-sm leading-6"><span className="font-medium">为什么适合你：</span>{primary.fit_reason}</div>
+                {review.evidence_review && <TopicSources review={review} topic={primary} />}
                 {primary.opening_line && <div className="mt-3 text-sm"><span className="font-medium">开头第一句：</span>{primary.opening_line}</div>}
                 <div className="mt-auto pt-4">
                   <Button disabled={!!adopting} onClick={() => void adoptTopic(primary, 'primary')}>
@@ -496,12 +508,12 @@ export default function VideoReviewPage() {
                 </div>
               </section>
             ) : (
-              <section className="rounded-2xl border border-dashed border-border bg-card p-5"><div className="flex items-center gap-2 text-sm font-medium"><Lightbulb className="h-4 w-4 text-muted-foreground" />暂时没有足够依据给出可靠首选</div><p className="mt-2 text-xs leading-5 text-muted-foreground">不会为了凑主题而乱推荐。可以更新低粉爆款、补充视频转写和评论，或先同步更多同行数据。</p></section>
+              <section className="rounded-2xl border border-dashed border-border bg-card p-5"><div className="flex items-center gap-2 text-sm font-medium"><Lightbulb className="h-4 w-4 text-muted-foreground" />暂未找到可核实的新题</div><p className="mt-2 text-xs leading-5 text-muted-foreground">需要本条视频里的具体追问，以及与本人话题或原话的联系。可补充本条评论、校对转写或确认擅长的话题。</p></section>
             )}
 
             {backups.length > 0 && (
               <section className="flex h-full flex-col rounded-xl border border-border bg-card p-4 shadow-card">
-                <div className="flex h-6 items-center gap-2 text-xs font-medium text-indigo-500"><Layers className="h-4 w-4" />两个备选主题</div>
+                <div className="flex h-6 items-center gap-2 text-xs font-medium text-indigo-500"><Layers className="h-4 w-4" />备选主题</div>
                 <div className="mt-3 flex flex-1 flex-col gap-3">
                   {backups.map((topic, index) => {
                     const key = `backup-${topic.id ?? index}`
@@ -509,6 +521,10 @@ export default function VideoReviewPage() {
                       <div key={key} className="flex flex-1 flex-col rounded-lg border border-border p-3">
                         <h3 className="text-sm font-medium">{topic.topic}</h3>
                         <p className="mt-2 text-xs leading-5 text-muted-foreground">{topic.reason}</p>
+                        {review.evidence_review && <>
+                          <p className="mt-2 text-xs leading-5 text-muted-foreground">{topic.fit_reason}</p>
+                          <TopicSources review={review} topic={topic} />
+                        </>}
                         <div className="mt-auto pt-3">
                           <Button variant="outline" size="sm" disabled={!!adopting} onClick={() => void adoptTopic(topic, key)}>
                             {adopting === key && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}
@@ -523,9 +539,9 @@ export default function VideoReviewPage() {
             )}
           </div>
 
-          {charts && <div className="grid gap-4 xl:grid-cols-2">
+          {charts && <div className={cn('grid gap-4', !review.evidence_review && 'xl:grid-cols-2')}>
             <BaselineBars metrics={(charts.comparison ?? []).filter((x) => ['plays', 'like_rate', 'finish_rate', 'follower_per_1k'].includes(x.key))} />
-            <WatchTrendChart data={charts.retention} />
+            {!review.evidence_review && <WatchTrendChart data={charts.retention} />}
           </div>}
 
           {(charts?.traffic?.length ?? 0) > 0 && <div className="grid gap-4 xl:grid-cols-2">
@@ -533,18 +549,18 @@ export default function VideoReviewPage() {
             <SimpleBars title="哪些搜索词带来观看？" unit="%" items={(charts?.search_terms ?? []).map((x) => ({ label: x.term || x.keyword || '未知搜索词', value: x.value, detail: '占比' }))} />
           </div>}
 
-          {(charts?.comment_questions?.length ?? 0) > 0 && <SimpleBars title="观众反复在问什么？" conclusion="点击数据表可查看问题人数；原评论保存在分析依据中。" items={(charts?.comment_questions ?? []).map((x) => ({ label: x.group_title, value: x.commenter_count, detail: `人 · ${x.likes}赞` }))} unit="" />}
+          {(charts?.comment_questions?.length ?? 0) > 0 && <SimpleBars title="评论里有哪些问题？" conclusion="点击数据表可查看评论条数。" items={(charts?.comment_questions ?? []).map((x) => ({ label: x.group_title, value: x.commenter_count, detail: `条 · ${x.likes}赞` }))} unit="" />}
 
           {(charts?.follower_topics?.length ?? 0) > 0 && <SimpleBars title="哪类内容更容易带来关注？" conclusion="同时看粉丝增量和样本数，不只看播放量。" unit="人" items={(charts?.follower_topics ?? []).map((x) => ({ label: x.topic, value: Number((x.follower_per_1k ?? 0).toFixed(1)), detail: `/千次播放 · 实际涨粉${x.follower_gain}人` }))} />}
 
-          {review.recommendations.follow_ups.length > 0 && <section className="rounded-xl border border-border bg-card p-4"><h2 className="text-sm font-semibold">首选之后，可以连续讲这3条</h2><div className="mt-3 space-y-3">{review.recommendations.follow_ups.map((topic, index) => <div key={topic.id ?? index} className="flex gap-3 rounded-lg bg-muted/60 p-3"><span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-indigo-100 text-xs font-semibold text-indigo-600 dark:bg-indigo-900">{index + 1}</span><div><h3 className="text-sm font-medium">{topic.topic}</h3><p className="mt-1 text-xs text-muted-foreground">{topic.follow_up_role} · {topic.reason}</p></div></div>)}</div></section>}
+          {review.recommendations.follow_ups.length > 0 && <section className="rounded-xl border border-border bg-card p-4"><h2 className="text-sm font-semibold">可以继续讲的主题</h2><div className="mt-3 space-y-3">{review.recommendations.follow_ups.map((topic, index) => <div key={topic.id ?? index} className="flex gap-3 rounded-lg bg-muted/60 p-3"><span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-indigo-100 text-xs font-semibold text-indigo-600 dark:bg-indigo-900">{index + 1}</span><div><h3 className="text-sm font-medium">{topic.topic}</h3><p className="mt-1 text-xs text-muted-foreground">{topic.follow_up_role} · {topic.reason}</p></div></div>)}</div></section>}
 
           {review.new_topics.length > 0 && <section className="rounded-xl border border-border bg-card p-4"><h2 className="text-sm font-semibold">账号可以尝试的新话题</h2><div className="mt-3 grid gap-3 md:grid-cols-3">{review.new_topics.map((topic, index) => {
             const key = `new-${index}`
             return <div key={key} className="rounded-lg border border-border p-3"><h3 className="text-sm font-medium">{topic.topic}</h3><p className="mt-2 text-xs leading-5 text-muted-foreground">{topic.fit_reason}</p><p className="mt-2 text-xs">{topic.first_step}</p><Button variant="outline" size="sm" className="mt-3" disabled={!!adopting} onClick={() => void adoptTopic(topic, key)}>{adopting === key && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}{adopting === key ? '生成中…' : '采用'}</Button></div>
           })}</div></section>}
         </>
-      ) : !task && <div className="rounded-2xl border border-dashed border-border py-16 text-center"><Play className="mx-auto h-8 w-8 text-muted-foreground" /><h2 className="mt-4 font-medium">还没有这条视频的复盘分析</h2><p className="mt-2 text-sm text-muted-foreground">点右上角「更新数据并分析」，会先保存数据，再给出有依据的原因和下一条主题。</p></div>}
+      ) : !task && <div className="rounded-2xl border border-dashed border-border py-16 text-center"><Play className="mx-auto h-8 w-8 text-muted-foreground" /><h2 className="mt-4 font-medium">还没有这条视频的复盘分析</h2><p className="mt-2 text-sm text-muted-foreground">使使用已有数据分析，或先更新作品数据。核对画面和原声需要另行确认。</p></div>}
 
       <section className="space-y-3 border-t border-border pt-5">
         <div className="flex flex-wrap items-center justify-between gap-3">

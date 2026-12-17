@@ -10,7 +10,7 @@
 | 表 | 说明 |
 |---|---|
 | `ai_prompts` | AI 提示词版本库（R-021）：key 标识用途，version 递增，status=enabled 为当前生效版；R-129 起候选正文=可优化段+程序固定的输出契约段，支持候选拒绝(rejected)与历史回滚。 |
-| `ai_prompt_defs` | AI 提示词注册表（R-255/R-263）：一行一条提示词（35 条系统提示词 + 2 条自检探针 + 10 条程序固定输出契约），含**中文模块名 `module_label`** 与**中文用途说明 `purpose`**、是否可编辑/可 AI 优化、触发入口、代码位置、代码默认正文；运行时 `get_prompt` 先读 `ai_prompts` enabled 版本，缺失时回退本表 `default_content`。 |
+| `ai_prompt_defs` | AI 提示词注册表（R-255/R-263）：一行一条提示词（含系统提示词、自检探针和程序固定输出契约，清单见 prompt_catalog），含**中文模块名 `module_label`** 与**中文用途说明 `purpose`**、是否可编辑/可 AI 优化、触发入口、代码位置、代码默认正文；运行时 `get_prompt` 先读 `ai_prompts` enabled 版本，缺失时回退本表 `default_content`。 |
 | `author_assets` | 作者内容资产（R-263）：主博主 ASR、确认改稿、反馈与真实发布整理为事实/观点/经历/结构/表达，保存逐字证据、去重哈希、质量分、状态与使用统计。 |
 | `generation_runs` | 普通生成运行（R-263）：每次角度/蓝图/写作/评审的证据、模型、阶段、修订次数、正文哈希与程序质量门禁结果；legacy 仅作旧版未验证留痕。 |
 | `agent_actions` | AI 对话的写操作提案与审计（R-147 P2）：模型只**提议**（`status=pending`，含 `preview` 影响范围说明），作者在对话里点「确认执行」后才真正落库（`confirmed→done`），取消则 `cancelled`。`task_id` 记录入队的后台任务。 |
@@ -88,6 +88,8 @@
 ---
 
 ## `generation_runs`
+
+R-279 至 R-282 复用 JSON 字段。`model_trace_json` 记录实际模型。`evidence_json` 保存本人原话的作品编号、原文区间和用途。`draft_json/reviews_json/attempts_json` 记录引用、核对与重试情况。`input_context.origin` 保留选题或复盘的服务端证据快照，`review_verification` 记录后续作品及是否采用。
 
 普通生成运行记录（R-263）：保存角度、蓝图、证据、正文、评审、模型和真实阶段；`quality_passed` 只能由服务端门禁计算，legacy 一律为 false。
 
@@ -177,6 +179,8 @@ AI 提示词注册表（R-255）：一行一条提示词，不存版本正文（
 
 ## `app_kv`
 
+R-279 沿用键值对。新键 `openai_switch` 保存 JSON 字段 `enabled/model/uses`，缺省关闭。旧槽位用 `model1_legacy_vendor/model2_legacy_vendor` 记下历史凭据归属。新凭据只从服务端环境读取。
+
 轻量键值表：预算计数(tikhub_budget_used:日期)、R-022 优化节流计数等。
 
 | 字段 | 类型 | 主键 | 可空 | 默认 |
@@ -187,6 +191,8 @@ AI 提示词注册表（R-255）：一行一条提示词，不存版本正文（
 ---
 
 ## `background_tasks`
+
+R-279 的 `model_selfcheck` 只记录目标、厂商、型号和测试结果。R-281 的推荐任务以 `payload.owner_id` 区分作者，`result` 中的卡片保存问题原话、来源、本人依据、排序和降级说明。R-282 的 `douyin_review_segment` 记录报告、片段、授权模态及任务状态，不存原始音画。
 
 后台任务表：start_task 创建的异步任务（素材转写/每日流水线/平台同步/AI 生成等），记录 kind/payload/status/progress/note（阶段说明：下载中/转写中等，R-081）/error，结束自动写通知。
 
@@ -368,6 +374,8 @@ R-178 起每条**实际出结果**的模型也落库（`used_slot/vendor/model_i
 
 ## `drafts`
 
+R-280 在 `performance.adoption` 保存生成记录、定稿版本、绑定作品、分句采用情况和时间精度。原稿或成片证据不足时保留未知状态。
+
 脚本草稿：每日选题/手动生成的 AI 稿 + 作者改写稿（source 留底供改稿差异分析）；状态 `draft`=草稿 / `used`=待制作 / `done`=完成 / `archived`=不采用(废稿) / `deleted`=逻辑删除（R-159）；素材双向关联 video_id；prompt_version / persona_version 记录生成时启用的提示词版本与人设档案版本（R-129/R-130，0=历史/未知）；quality 存生成后自检结果 JSON（attempts/issues/passed/style_coverage，R-131）；publish_url/publish_platform/published_at 记录发布回填（R-184）；performance 存发布表现回填 JSON（R-189）；work_id 关联作品（历史发布回填，R-197）；post_id 显式绑定云端作品，发布效果按它回填（R-267）。
 
 | 字段 | 类型 | 主键 | 可空 | 默认 |
@@ -430,6 +438,8 @@ R-178 起每条**实际出结果**的模型也落库（`used_slot/vendor/model_i
 ---
 
 ## `hot_topics`
+
+R-281 在 `raw.source_kind` 区分真实榜单、联想等来源，旧记录无来源标记时按未知处理。
 
 热点记录：平台+标题+日期去重；供选题匹配（R-025 扩充来源，R-065 后走 TikHub 热搜）。
 
@@ -997,6 +1007,8 @@ R-237：本人或已授权抖音账号的创作者 Cookie。数据库只存 Fern
 | `first_seen_at` / `last_seen_at` | DATETIME | 首次/最近出现时间 |
 
 ## `video_reviews`
+
+R-282 在 `metrics_snapshot.evidence_review` 保存证据来源、分析区间、原句、可核验的片段观察、限制和下一条验证计划。未授权的模态不发送。旧报告可继续读取。
 
 每次分析新建记录，不覆盖历史复盘。
 

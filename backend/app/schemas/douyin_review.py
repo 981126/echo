@@ -1,12 +1,29 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from typing import Literal
+
+from pydantic import BaseModel, Field, ConfigDict
 
 
 class AnalyzeIn(BaseModel):
     post_id: int
     refresh: bool = False
     force: bool = False
+    media_task_id: int | None = Field(default=None, gt=0)
+    retry_review_id: int | None = Field(default=None, gt=0)
+
+
+class SegmentIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    modalities: set[Literal["image", "audio"]] = Field(default_factory=set)
+    preview_only: bool = True
+    confirmation: str = Field(default="", max_length=64)
+
+
+class VerificationIn(BaseModel):
+    run_id: int = Field(gt=0)
+    post_id: int = Field(gt=0)
+    adoption: Literal["applied", "not_applied", "unknown"]
 
 
 class ReferenceRefreshIn(BaseModel):

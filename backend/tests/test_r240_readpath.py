@@ -534,6 +534,12 @@ def test_recommend_topics_reuses_persona_context(db, monkeypatch):
         {"id": "low_fan:1", "title": "面试官最讨厌的一句话", "relevance": 50},
         {"id": "low_fan:2", "title": "不相关", "relevance": 10},
     ]
+    # R-282：仅有一个大类标签和无关口播时不能推荐。补充可引用原话后再测批量读取。
+    assert video_review_topics.recommend_topics(
+        db, owner, post, comparison, comments, peer_items, low_items
+    )["primary"] is None
+    video.transcript.transcript_text = "面试自我介绍，你先告诉他自己干过哪件事。"
+    db.commit()
     calls = {"keywords": 0, "material": 0}
     orig_keywords = video_review_topics._keywords
     orig_material = video_review_topics._has_material
