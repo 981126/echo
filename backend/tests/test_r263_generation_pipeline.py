@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
+from typing import Any
 
 import pytest
 from conftest import fresh_engine
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.models.author_generation import AuthorAsset, GenerationRun
 from app.models.draft import Draft
@@ -14,7 +16,6 @@ from app.models.platform import Creator
 from app.models.video import Transcript, Video
 from app.services import generation_pipeline as pipeline
 from app.services import llm_router
-from app.services.creator_script import CREATOR_REVIEW_SYSTEM, CREATOR_SCRIPT_SYSTEM, WRITING_CONTRACT
 from app.services.author_assets import (
     content_hash,
     extract_assets_from_videos,
@@ -60,6 +61,7 @@ def _video(db, owner: Creator, text: str, title: str = "原文") -> Video:
 
 def _asset(db, owner: Creator, video: Video, content: str, quote: str, kind: str = "viewpoint") -> AuthorAsset:
     transcript = video.transcript
+    assert transcript is not None
     text = transcript.corrected_text or transcript.transcript_text
     start = text.index(quote)
     asset = AuthorAsset(
@@ -134,197 +136,291 @@ def test_asset_extraction_stores_only_verified_quotes(db):
     assert "三次" in row.evidence_refs
 
 
-def test_generation_runs_all_real_stages_and_passes(db, monkeypatch):
-    owner = _owner(db)
-    calls: list[str] = []
+_TOPIC = "投简历总是被拒，怎么改"
+_SCRIPT = "投简历一直被拒。你把同一个岗位的要求拿出来，和原稿对一遍。先确定目标，再检查必要条件。"
+_PITCH = "别忙着重新排版，先看用人方要什么，再对照简历。"
+_QUESTIONS = ["这篇内容最希望读者采取什么行动？"]
+
+
+class _Responses:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.prompts: dict[str, str] = {}
+        self.pitch: dict[str, Any] = {"pitch": _PITCH}
+        self.body = _SCRIPT
+        self.fail_review = False
+        self.review: dict[str, Any] = {
+            "logic_passed": True, "hard_issues": [], "attraction_score": 4, "author_score": 4, "issues": [],
+            "title": "先确认目标", "cover_text": "别急着选", "shells": {},
+            "claims": [{"text": "先确定目标", "type": "opinion", "evidence_ids": []}],
+            "edits": [
+                {"quote": "投简历一直被拒。", "replacement": "投了四十多份简历。", "reason": "补数字"},
+                {"quote": "投简历一直被拒。", "replacement": "简历又被拒了？", "reason": "换个开场"},
+            ],
+            "watch": {
+                k: {"quote": v, "score": 4, "reason": "用岗位要求对照原稿，具体回答投递问题"}
+                for k, v in {"first5": "投简历一直被拒。", "hold": "先确定目标，再检查必要条件。",
+                             "follow": "和原稿对一遍", "response": "投简历一直被拒。"}.items()
+            },
+            "promise_quote": "投简历一直被拒。", "payoff_quote": "先确定目标，再检查必要条件。",
+        }
+
+
+@pytest.fixture()
+def responses(monkeypatch: pytest.MonkeyPatch) -> _Responses:
+    answers = _Responses()
 
     class _Client:
-        def __init__(self, _feature, _route, *, primary, fallback, purpose, retry):
-            assert retry is False and fallback is None and purpose in ("writer", "reviewer")
-            self.primary = primary
-            self.used_slot = primary
+        def __init__(self, _feature: str, _route: Any, *, primary: str, fallback: str | None,
+                     purpose: str, retry: bool) -> None:
+            assert retry is False and fallback is None
+            self.purpose = purpose
+            self.primary = self.used_slot = primary
             self.used_vendor = "fake"
             self.used_model = "model-x"
             self.degraded = False
 
-        def routing(self):
+        def routing(self) -> dict[str, Any]:
             return {"used": self.used_model, "degraded": False}
 
-        def chat_json(self, messages, **_kwargs):
-            system = messages[0]["content"]
-            if system == CREATOR_SCRIPT_SYSTEM + "\n" + WRITING_CONTRACT:
-                calls.append("writing")
-                return {"openers": ["投简历一直被拒。", "他怎么又没理你？", "换份简历有用吗？"], "angles": [{
-                    "angle_id": "a1", "title": "先确认目标", "audience": "做选择的人",
-                    "promise": "根据真实目标做可执行选择", "hook": "为什么常见建议会失效",
-                    "reasoning": ["先确定目标", "再检查必要条件"], "required_asset_ids": [],
-                    "external_source_ids": [], "claim_type": "inference", "author_fit": 20,
-                    "evidence_fit": 20, "audience_value": 20, "distinctiveness": 20, "risk": "",
-                }], "questions": [], "selected_angle_id": "a1", "blueprint": {
-                    "goal": "做出符合目标的选择", "audience": "需要做选择的人",
-                    "core_promise": "根据真实目标做可执行选择",
-                    "hook": {"text": "为什么常见建议会失效", "payoff": "第一步"},
-                    "reasoning_steps": [{
-                        "claim": "先确定目标", "claim_type": "opinion", "evidence_ids": [],
-                        "inference": "目标决定必要条件", "limitations": "目标变化时结论变化",
-                    }],
-                    "actions": [{"precondition": "明确目标", "action": "检查必要条件", "expected_result": "排除不可行建议"}],
-                    "ending": "回扣目标",
-                },
-                    "title": "先确认目标", "cover_text": "别急着选",
-                    "script": "投简历一直被拒。你把同一个岗位的要求拿出来，和原稿对一遍。先确定目标，再检查必要条件。",
-                    "shells": {}, "claims": [{"text": "先确定目标", "type": "opinion", "evidence_ids": []}],
-                }
-            if system == CREATOR_REVIEW_SYSTEM:
-                assert "根据真实目标做可执行选择" in messages[1]["content"]
-                assert "目标变化时结论变化" in messages[1]["content"]
-                calls.append("review")
-                return {"logic_passed": True, "hard_issues": [], "attraction_score": 4, "author_score": 4, "issues": [],
-                        "edits": [
-                            {"quote": "投简历一直被拒。", "replacement": "投了四十多份简历。", "reason": "补数字"},
-                            {"quote": "投简历一直被拒。", "replacement": "简历又被拒了？", "reason": "换个开场"},
-                        ],
-                        "watch": {
-                            k: {"quote": v, "score": 4, "reason": "用岗位要求对照原稿，具体回答投递问题"}
-                            for k, v in {"first5": "投简历一直被拒。", "hold": "先确定目标，再检查必要条件。",
-                                         "follow": "和原稿对一遍", "response": "投简历一直被拒。"}.items()
-                        },
-                        "promise_quote": "投简历一直被拒。", "payoff_quote": "先确定目标，再检查必要条件。"}
-            raise AssertionError(system)
+        def chat_json(self, messages: list[dict[str, str]], **_kwargs: Any) -> dict[str, Any]:
+            key = "review" if self.purpose == "reviewer" else "pitch"
+            answers.calls.append(key)
+            answers.prompts[key] = messages[1]["content"]
+            if key == "review" and answers.fail_review:
+                raise LLMError("评审超时")
+            return deepcopy(answers.review if key == "review" else answers.pitch)
+
+        def chat(self, messages: list[dict[str, str]], **_kwargs: Any) -> str:
+            assert self.purpose == "writer"
+            answers.calls.append("writing")
+            answers.prompts["writing"] = messages[1]["content"]
+            return answers.body
 
     monkeypatch.setattr(llm_router, "RoutedLLM", _Client)
-    draft = Draft(creator_id=owner.id, title="怎样做准备", script=pipeline.GENERATION_PLACEHOLDER, source="ai")
-    db.add(draft)
+    return answers
+
+
+@pytest.fixture()
+def draft(db: Session) -> Draft:
+    item = Draft(creator_id=_owner(db).id, title=_TOPIC, script=pipeline.GENERATION_PLACEHOLDER, source="ai")
+    db.add(item)
     db.commit()
-    run = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic=draft.title)
-    result = pipeline.run_generation_pipeline(db, run, draft)
-    assert result["status"] == "succeeded"
-    assert calls == ["writing", "review"]
-    assert run.quality_passed is True
+    return item
+
+
+def _run(db: Session, draft: Draft, topic: str = _TOPIC, **context: Any) -> GenerationRun:
+    assert draft.creator_id is not None
+    return pipeline.create_generation_run(
+        db, creator_id=draft.creator_id, draft_id=draft.id, topic=topic, context=context,
+    )
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_pitch_spoken_review_protocol(db: Session, draft: Draft, responses: _Responses, wrapped: bool) -> None:
+    if wrapped:
+        responses.body = json.dumps({"script": _SCRIPT, "title": "写稿者不决定标题", "claims": []})
+    run = _run(db, draft)
+    assert pipeline.run_generation_pipeline(db, run, draft)["status"] == "succeeded"
+    assert responses.calls == ["pitch", "writing", "review"]
+    assert _PITCH in responses.prompts["writing"] and _SCRIPT in responses.prompts["review"]
+    assert draft.script == _SCRIPT and draft.title == responses.review["title"]
+    assert run.quality_passed is True and compute_quality_passed(run)
     assert [edit["replacement"] for edit in json.loads(run.reviews_json)[-1]["edits"]] == ["简历又被拒了？"]
-    assert json.loads(run.blueprint_json)["hook"]["alternatives"] == ["他怎么又没理你？", "换份简历有用吗？"]
-    assert json.loads(run.model_trace_json)["writing"]["prompt_key"] == "creator_script"
-    assert json.loads(run.model_trace_json)["review"]["prompt_key"] == "creator_review"
-    assert json.loads(run.attempts_json)["stages"]["opening_check"]["preview"]["text"].startswith("投简历")
+    assert not json.loads(run.blueprint_json) and not json.loads(run.angles_json)
+    trace = json.loads(run.model_trace_json)
+    assert {k: v["prompt_key"] for k, v in trace.items()} == {
+        "pitch": "creator_pitch", "writing": "creator_spoken", "review": "creator_check",
+    }
+    attempts = json.loads(run.attempts_json)
+    assert attempts["composition_version"] == "R-283"
+    assert not {"angles", "blueprint"}.intersection(attempts["stages"])
+    assert attempts["stages"]["opening_check"]["preview"]["text"].startswith("投简历")
+    pitch = json.loads(run.evidence_json)["pitch"]
+    assert pitch["text"] == _PITCH and pitch["source"]
     assert json.loads(draft.quality)["passed"] is True
     assert "rounds" not in json.loads(draft.quality)
-    assert compute_quality_passed(run) is True
 
-    # 用户只改标题，原稿的通过标记失效。主动复核只调用一次审稿。
+
+def test_pitch_questions_stop_before_writing(db: Session, draft: Draft, responses: _Responses) -> None:
+    responses.pitch = {"questions": _QUESTIONS}
+    run = _run(db, draft)
+    result = pipeline.run_generation_pipeline(db, run, draft)
+    assert result["status"] == "needs_input" and result["questions"] == _QUESTIONS
+    assert responses.calls == ["pitch"] and not run.quality_passed
+    assert json.loads(run.reviews_json) == [] and draft.script == ""
+
+
+@pytest.mark.parametrize("body", ["", '{"script":"不完整', '{"title":"只有标题"}'])
+def test_invalid_or_incomplete_spoken_response_never_becomes_a_draft(
+    db: Session, draft: Draft, responses: _Responses, body: str,
+) -> None:
+    from app.services import draft_flow
+
+    responses.body = body
+    run = _run(db, draft)
+    try:
+        draft_flow.generation_task(db, {"draft_id": draft.id, "run_id": run.id})
+    except (GenerationValidationError, LLMError):
+        pass
+    assert run.status in {"failed", "needs_review"} and not run.quality_passed
+    assert responses.calls == ["pitch", "writing"] and draft.script == ""
+    assert not json.loads(run.draft_json).get("script")
+
+
+def test_review_only_requires_verified_writer_and_keeps_author_title(
+    db: Session, draft: Draft, responses: _Responses,
+) -> None:
+    run = _run(db, draft)
+    assert pipeline.run_generation_pipeline(db, run, draft)["status"] == "succeeded"
     draft.title = "给求职者的建议"
     db.commit()
     assert not pipeline.generation_run_payload(run, draft)["quality_passed"]
-    next_run = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic=run.topic,
-        context={"parent_run_id": run.id, "review_only": True})
-    result = pipeline.run_generation_pipeline(db, next_run, draft)
-    assert result["status"] == "succeeded"
-    assert calls == ["writing", "review", "review"]
+    next_run = _run(db, draft, parent_run_id=run.id, review_only=True)
+    assert pipeline.run_generation_pipeline(db, next_run, draft)["status"] == "succeeded"
+    assert draft.title == "给求职者的建议"
+    assert responses.calls == ["pitch", "writing", "review", "review"]
     assert json.loads(next_run.attempts_json)["write_count"] == 0
     assert not compute_quality_passed(next_run)
     assert compute_quality_passed(next_run, verified_parent_id=run.id)
     assert not compute_quality_passed(next_run, verified_parent_id=run.id + 1)
 
-    # 单独的评审网络失败，重试保留已核实的写稿结果，不能再付一次写稿成本。
+
+def test_review_only_rejects_forged_writer_chain(db: Session, draft: Draft) -> None:
+    fake = _run(db, draft)
+    fake.status = "succeeded"
+    fake.quality_passed = True
+    fake.draft_json = json.dumps({"script": _SCRIPT})
+    fake.attempts_json = json.dumps({"composition_version": "R-283", "write_count": 1, "stages": {}})
+    draft.script = _SCRIPT
+    db.commit()
+    assert not pipeline.generation_run_payload(fake, draft)["can_review"]
+    assert not compute_quality_passed(fake)
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_review_retry_reuses_saved_body_without_pitch_or_write(
+    db: Session, draft: Draft, responses: _Responses, fresh: bool,
+) -> None:
     from app.services import draft_flow
 
-    original = _Client.chat_json
-    def fail_review(self, messages, **kwargs):
-        if messages[0]["content"] == CREATOR_REVIEW_SYSTEM:
-            calls.append("review_failed")
-            raise LLMError("评审超时")
-        return original(self, messages, **kwargs)
-    monkeypatch.setattr(_Client, "chat_json", fail_review)
-    failed = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic=run.topic)
-    with pytest.raises(LLMError):
+    if not fresh:
+        draft.title, draft.script = "作者标题", "作者修改过的正文。"
+        db.commit()
+    responses.fail_review = True
+    failed = _run(db, draft)
+    with pytest.raises(LLMError, match="评审超时"):
         draft_flow.generation_task(db, {"draft_id": draft.id, "run_id": failed.id})
     assert failed.stage == "review" and failed.status == "failed"
-    assert draft.title == "给求职者的建议"
-    # 首次写稿已通过本地校验。审稿服务不可用时也应能直接阅读，不能标成通过。
-    fresh = Draft(creator_id=owner.id, title=run.topic, script=pipeline.GENERATION_PLACEHOLDER, source="ai")
-    db.add(fresh)
-    db.commit()
-    pending = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=fresh.id, topic=run.topic)
-    with pytest.raises(LLMError):
-        draft_flow.generation_task(db, {"draft_id": fresh.id, "run_id": pending.id})
-    assert fresh.script == json.loads(pending.draft_json)["script"]
-    assert not json.loads(fresh.quality)["passed"] and not json.loads(fresh.quality)["review_executed"]
-    assert pending.status == "failed" and pending.stage == "review"
-    monkeypatch.setattr(_Client, "chat_json", original)
-    retry = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic=run.topic,
-        context={"parent_run_id": failed.id, "retry": True})
+    assert json.loads(failed.draft_json)["script"] == _SCRIPT
+    if fresh:
+        assert draft.script == _SCRIPT
+        assert not json.loads(draft.quality)["passed"] and not json.loads(draft.quality)["review_executed"]
+    else:
+        assert draft.title == "作者标题" and draft.script == "作者修改过的正文。"
+    responses.fail_review = False
+    retry = _run(db, draft, parent_run_id=failed.id, retry=True)
     assert pipeline.run_generation_pipeline(db, retry, draft)["status"] == "succeeded"
-    assert calls[-3:] == ["writing", "review_failed", "review"]
+    assert responses.calls == ["pitch", "writing", "review", "review"]
+    assert draft.script == _SCRIPT
 
-    # 作者要求的讲法和复盘实验必须在成稿中有可定位的依据。
+
+def test_origin_skips_pitch_and_requires_real_angle_and_experiment_quotes(
+    db: Session, draft: Draft, responses: _Responses,
+) -> None:
     origin = {"kind": "review", "source_id": "5", "angle": "先确认目标", "experiment": "用投简历的场景开头"}
-    request = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic=run.topic,
-                                              context={"origin": origin})
+    request = _run(db, draft, origin=origin)
     assert pipeline.run_generation_pipeline(db, request, draft)["status"] == "needs_review"
     assert "讲法" in request.error
 
-    experiment_quote = "正文里没有这句"
-    def check_experiment(self, messages, **kwargs):
-        assert "作者指定讲法" in messages[1]["content"] and "用投简历的场景开头" in messages[1]["content"]
-        result = original(self, messages, **kwargs)
-        if messages[0]["content"] == CREATOR_REVIEW_SYSTEM:
-            result.update(angle_quote="先确定目标", experiment_quote=experiment_quote)
-        return result
-    monkeypatch.setattr(_Client, "chat_json", check_experiment)
-    bad_experiment = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic=run.topic,
-                                                    context={"origin": origin})
+    responses.review.update(angle_quote="先确定目标", experiment_quote="正文里没有这句")
+    bad_experiment = _run(db, draft, origin=origin)
     assert pipeline.run_generation_pipeline(db, bad_experiment, draft)["status"] == "needs_review"
     assert "待验证改动" in bad_experiment.error
-    experiment_quote = "投简历一直被拒。"
-    aligned = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic=run.topic,
-                                              context={"origin": origin})
-    assert pipeline.run_generation_pipeline(db, aligned, draft)["status"] == "succeeded"
 
-    # 事实校验失败也保留真实写作记录，作者去掉无依据的断言后可只复核。
-    def missing_number(self, messages, **kwargs):
-        result = original(self, messages, **kwargs)
-        if "script" in result:
-            result["script"] += "成本是999元。"
-        return result
-    monkeypatch.setattr(_Client, "chat_json", missing_number)
-    incomplete = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic=run.topic)
+    responses.review["experiment_quote"] = "投简历一直被拒。"
+    aligned = _run(db, draft, origin=origin)
+    assert pipeline.run_generation_pipeline(db, aligned, draft)["status"] == "succeeded"
+    assert responses.calls == ["writing", "review"] * 3
+    for prompt in responses.prompts.values():
+        assert origin["angle"] in prompt and origin["experiment"] in prompt
+    assert json.loads(aligned.evidence_json)["pitch"]["text"] == origin["angle"]
+    assert "pitch" not in json.loads(aligned.model_trace_json)
+
+
+@pytest.mark.parametrize("missing_claims", [True, False])
+def test_missing_claims_and_fabricated_achievement_never_pass(
+    db: Session, draft: Draft, responses: _Responses, missing_claims: bool,
+) -> None:
+    if missing_claims:
+        del responses.review["claims"]
+    else:
+        responses.body += "我之前在深圳找工作的时候被拒过。"
+        responses.review["claims"] = []
+    run = _run(db, draft)
+    assert pipeline.run_generation_pipeline(db, run, draft)["status"] == "needs_review"
+    assert not compute_quality_passed(run)
+    assert json.loads(run.attempts_json)["stages"].get("facts", {}).get("status") != "completed"
+    assert responses.calls == ["pitch", "writing", "review"]
+
+
+def test_fix_unverified_number_then_review_without_rewriting(
+    db: Session, draft: Draft, responses: _Responses,
+) -> None:
+    responses.body += "成本是999元。"
+    incomplete = _run(db, draft)
     assert pipeline.run_generation_pipeline(db, incomplete, draft)["status"] == "needs_review"
     assert pipeline.generation_run_payload(incomplete, draft)["can_review"]
-    assert "facts" not in json.loads(incomplete.attempts_json)["stages"]
-    monkeypatch.setattr(_Client, "chat_json", original)
-    repaired = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic=run.topic,
-        context={"parent_run_id": incomplete.id, "review_only": True})
+    assert json.loads(incomplete.attempts_json)["stages"].get("facts", {}).get("status") != "completed"
+    draft.script = _SCRIPT
+    db.commit()
+    repaired = _run(db, draft, parent_run_id=incomplete.id, review_only=True)
     assert pipeline.run_generation_pipeline(db, repaired, draft)["status"] == "succeeded"
-    assert calls[-2:] == ["writing", "review"]
+    assert responses.calls == ["pitch", "writing", "review", "review"]
     assert json.loads(repaired.attempts_json)["stages"]["facts"]["status"] == "completed"
 
-    # 并发改稿保留作者版本，后到结果只作为候选。
-    race = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic=run.topic)
+
+def test_low_author_score_keeps_candidate_and_does_not_overwrite(
+    db: Session, draft: Draft, responses: _Responses,
+) -> None:
+    draft.script = "作者自己的稿子。"
+    db.commit()
+    responses.review["author_score"] = 3
+    weak = _run(db, draft)
+    assert pipeline.run_generation_pipeline(db, weak, draft)["status"] == "needs_review"
+    assert not compute_quality_passed(weak)
+    assert draft.script == "作者自己的稿子。"
+    assert pipeline.generation_run_payload(weak, draft)["candidate"]["script"] == responses.body
+
+
+def test_concurrent_edit_keeps_the_candidate_separate(db: Session, draft: Draft, responses: _Responses) -> None:
+    race = _run(db, draft)
     draft.script = "作者已经修改正文。"
     db.commit()
     assert pipeline.run_generation_pipeline(db, race, draft)["status"] == "needs_review"
     assert draft.script == "作者已经修改正文。"
-    assert pipeline.generation_run_payload(race, draft)["candidate"]["script"].startswith("投简历")
+    assert pipeline.generation_run_payload(race, draft)["candidate"]["script"] == responses.body
 
-    # 本人原话与审稿共用，旧稿的措辞与旧问题只送给写作方。
-    video = _video(db, owner, "自我介绍刚讲完你就坐那儿等着被问？你都知道对方要招人，你干过什么活儿你得说呀。")
+
+def test_rework_sends_old_wording_only_to_writer_and_shares_original_voice(
+    db: Session, draft: Draft, responses: _Responses,
+) -> None:
+    original = "自我介绍刚讲完你就坐那儿等着被问？你都知道对方要招人，你干过什么活儿你得说呀。"
+    video = _video(db, db.query(Creator).one(), original)
     video.status = "published"
-    rework = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic="面试怎么自我介绍",
-        context={"rework": {"excerpts": [{"kind": "current", "quote": "旧稿待改。"}]}})
-    prompts: list[str] = []
-
-    def capture(self, messages: list[dict], **kwargs) -> dict:
-        prompts.append(messages[1]["content"])
-        return original(self, messages, **kwargs)
-
-    monkeypatch.setattr(_Client, "chat_json", capture)
+    db.commit()
+    rework = _run(db, draft, "面试怎么自我介绍", rework={"excerpts": [{"kind": "current", "quote": "旧稿待改。"}]})
     assert pipeline.run_generation_pipeline(db, rework, draft)["status"] == "succeeded"
-    writing, review = prompts
+    writing, review = responses.prompts["writing"], responses.prompts["review"]
     assert "旧稿待改。" in writing and "旧稿待改。" not in review
-    assert "连续8字" in WRITING_CONTRACT and "五秒" in writing and "本题口播提醒" not in writing
-    assert "自我介绍刚讲完你就坐" in writing and "你都知道对方要招人" not in writing
-    assert "你都知道对方要招人" in review
+    assert "本题口播提醒" not in writing
+    assert original in writing and original in review
 
-    # 作者经历必须能逐句回源。只豁免已核实的一句，重复照搬仍失败。
+
+def test_verified_experience_can_be_quoted_only_once(
+    db: Session, draft: Draft, responses: _Responses, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner = db.query(Creator).one()
     experience = "我之前在深圳找工作的时候被拒过。"
     source = _video(db, owner, experience, "找工作")
     source.status = "published"
@@ -332,91 +428,88 @@ def test_generation_runs_all_real_stages_and_passes(db, monkeypatch):
     monkeypatch.setattr(pipeline, "retrieve_author_assets", lambda *a, **kw: [
         {"id": asset.id, "kind": "experience", "context": "", "evidence_refs": [{"quote": experience}]}
     ])
-    monkeypatch.setattr(pipeline, "script_references", lambda *a: [
-        {"focus": "finish_rate", "quote": experience}
+    monkeypatch.setattr(pipeline, "script_references", lambda *a, **kw: [
+        {"focus": "finish_rate", "quote": experience, "video_id": source.id, "title": source.title}
     ])
-    copies = 1
-
-    def with_experience(self, messages: list[dict], **kwargs) -> dict:
-        result = original(self, messages, **kwargs)
-        if "script" in result:
-            result["script"] += experience * copies
-            result["claims"].append({"type": "author_experience", "text": experience, "evidence_ids": [asset.id]})
-        return result
-
-    monkeypatch.setattr(_Client, "chat_json", with_experience)
+    responses.review["claims"].append({"type": "author_experience", "text": experience, "evidence_ids": [asset.id]})
     for copies, status in [(1, "succeeded"), (2, "needs_review")]:
-        checked = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic="找工作")
+        responses.body = _SCRIPT + experience * copies
+        checked = _run(db, draft, "找工作")
         assert pipeline.run_generation_pipeline(db, checked, draft)["status"] == status
-
-    # 写完了但角度依据不足时，不覆盖作者当前稿，也不遗失候选。
-    def low_score(self, messages: list[dict], **kwargs) -> dict:
-        result = original(self, messages, **kwargs)
-        result["angles"][0]["author_fit"] = 4
-        return result
-
-    monkeypatch.setattr(_Client, "chat_json", low_score)
-    weak = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic="找工作")
-    assert pipeline.run_generation_pipeline(db, weak, draft)["status"] == "needs_review"
-    assert "低于 65" in weak.error
-    assert experience in draft.script
-    assert pipeline.generation_run_payload(weak, draft)["candidate"]["script"].startswith("投简历")
+    assert draft.script == _SCRIPT + experience
 
 
-def test_no_qualified_angle_does_not_write_or_pass(db, monkeypatch):
-    owner = _owner(db)
+def _legacy_angle_run(db: Session, draft: Draft, monkeypatch: pytest.MonkeyPatch, **patch: Any) -> GenerationRun:
+    from app.services import draft_flow
 
-    class _Client:
-        def __init__(self, *_args, **_kwargs):
-            self.used_slot = self.used_vendor = self.used_model = ""
-
-        def routing(self):
-            return {}
-
-        def chat_json(self, *_args, **_kwargs):
-            return {"angles": [], "questions": ["这篇内容最希望读者采取什么行动？"]}
-
-    monkeypatch.setattr(llm_router, "RoutedLLM", _Client)
-    draft = Draft(creator_id=owner.id, title="空泛主题", source="ai")
-    db.add(draft)
+    draft.script = "作者已有的稿子。"
+    angle = _angle("a1", "对照岗位的硬要求再修改简历", title="先确认目标", audience="投简历的人",
+                   hook="为什么常见建议会失效", reasoning=["先确定目标", "再检查必要条件"], **patch)
+    angle["total_score"] = sum(angle[k] for k in ("author_fit", "evidence_fit", "audience_value", "distinctiveness"))
+    old = GenerationRun(
+        creator_id=draft.creator_id, draft_id=draft.id, topic=_TOPIC, status="succeeded",
+        angles_json=json.dumps([angle]), draft_json=json.dumps({"script": draft.script}),
+        blueprint_json=json.dumps({
+            "goal": "做出符合目标的选择", "audience": angle["audience"], "core_promise": angle["promise"],
+            "hook": {"text": angle["hook"], "payoff": "第一步", "alternatives": ["他怎么又没理你？", "换份简历有用吗？"]},
+            "reasoning_steps": [{"claim": "先确定目标", "claim_type": "opinion", "evidence_ids": [],
+                                 "inference": "目标决定必要条件", "limitations": "目标变化时结论变化"}],
+            "actions": [{"precondition": "明确目标", "action": "检查必要条件", "expected_result": "排除不可行建议"}],
+            "ending": "回扣目标",
+        }),
+        model_trace_json=json.dumps({"writing": {"prompt_key": "creator_script", "used": "legacy-model"}}),
+        attempts_json=json.dumps({
+            "write_count": 1,
+            "stages": {s: {"status": "completed"} for s in ("assets", "angles", "blueprint", "writing")},
+        }),
+    )
+    db.add(old)
     db.commit()
-    run = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic=draft.title)
-    result = pipeline.run_generation_pipeline(db, run, draft)
-    assert result["status"] == "needs_input"
-    assert result["questions"]
-    assert run.quality_passed is False
-    assert json.loads(run.reviews_json) == []
-
-    # 选择旧备选时，新一轮的追问仍然有效，旧角度不能冒充新成稿。
-    followup = pipeline.create_generation_run(db, creator_id=owner.id, draft_id=draft.id, topic=draft.title)
-    followup.angles_json = json.dumps([{
-        "angle_id": "a1", "title": "先确认目标", "audience": "准备面试的人", "promise": "知道怎么回答",
-        "hook": "现场开口", "reasoning": ["还原现场"], "required_asset_ids": [], "author_fit": 20,
-        "evidence_fit": 20, "audience_value": 20, "distinctiveness": 20,
-    }])
-    result = pipeline.run_generation_pipeline(db, followup, draft, selected_angle_id="a1")
-    assert result["status"] == "needs_input"
-    assert result["questions"] == ["这篇内容最希望读者采取什么行动？"]
+    monkeypatch.setattr(draft_flow, "start_task", lambda *_args: 42)
+    _, run_id = draft_flow.start_rework(db, draft.id, angle_id="a1")
+    return db.query(GenerationRun).filter_by(id=run_id).one()
 
 
-def test_review_failure_never_passes(db, monkeypatch):
+@pytest.mark.parametrize("questions", [False, True])
+def test_legacy_angle_skips_pitch_and_respects_writer_questions(
+    db: Session, draft: Draft, responses: _Responses, monkeypatch: pytest.MonkeyPatch, questions: bool,
+) -> None:
+    run = _legacy_angle_run(db, draft, monkeypatch)
+    if questions:
+        responses.body = json.dumps({"questions": _QUESTIONS})
+    responses.review["angle_quote"] = "先确定目标"
+    result = pipeline.run_generation_pipeline(db, run, draft, selected_angle_id="a1")
+    assert "对照岗位的硬要求再修改简历" in responses.prompts["writing"]
+    if questions:
+        assert result["status"] == "needs_input" and result["questions"] == _QUESTIONS
+        assert responses.calls == ["writing"] and draft.script == "作者已有的稿子。"
+    else:
+        assert result["status"] == "succeeded" and responses.calls == ["writing", "review"]
+        assert "对照岗位的硬要求再修改简历" in responses.prompts["review"]
+        assert draft.script == _SCRIPT
+
+
+def test_legacy_angle_skips_pitch_and_still_requires_its_original_evidence(
+    db: Session, draft: Draft, responses: _Responses, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _legacy_angle_run(db, draft, monkeypatch, required_asset_ids=[9999], claim_type="author_experience")
+    result = pipeline.run_generation_pipeline(db, run, draft, selected_angle_id="a1")
+    assert result["status"] in {"needs_input", "needs_review"} and not run.quality_passed
+    assert not responses.calls and draft.script == "作者已有的稿子。"
+
+
+def test_review_failure_never_passes(db: Session) -> None:
     owner = _owner(db)
     run = GenerationRun(creator_id=owner.id, topic="主题", status="succeeded", quality_passed=True)
     assert compute_quality_passed(run) is False
 
     class _Client:
-        def __init__(self, *_args, **_kwargs):
-            pass
-
-        def chat_json(self, *_args, **_kwargs):
+        def chat_json(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
             raise LLMError("评审未执行")
 
-    monkeypatch.setattr(llm_router, "RoutedLLM", _Client)
-    with pytest.raises(LLMError):
-        pipeline._call_json(
-            db, run, client=_Client(), stage="review", prompt_key="author_review",
-            user="x", budget_key="debate_critique", require=("logic_passed",),
-        )
+    with pytest.raises(LLMError, match="评审未执行"):
+        pipeline._call_model(db, run, client=_Client(), stage="review", prompt_key="creator_check", user="x")
+    assert not compute_quality_passed(run)
 
 
 def test_fabricated_experience_and_number_are_rejected():
@@ -645,3 +738,19 @@ def test_programmatic_style_assets_have_real_multi_document_evidence(db):
     assert all(row.status == "active" for row in rows)
     assert all(validate_asset_evidence(db, row) for row in rows)
     assert all(len(json.loads(row.evidence_refs)) >= 2 for row in rows)
+
+
+@pytest.mark.parametrize("has_answer", [True, False])
+def test_pitch_question_must_be_answered_in_the_script(
+    db: Session, draft: Draft, responses: _Responses, has_answer: bool,
+) -> None:
+    responses.pitch.update(question="究竟先看什么？", answer="确认目标和必要条件。")
+    responses.review["answer_quote"] = "先确定目标，再检查必要条件。" if has_answer else "究竟先看什么？"
+    run = _run(db, draft)
+    result = pipeline.run_generation_pipeline(db, run, draft)
+    assert responses.pitch["answer"] in responses.prompts["writing"]
+    assert responses.pitch["question"] in responses.prompts["review"]
+    assert responses.pitch["answer"] not in responses.prompts["review"]
+    assert result["status"] == ("succeeded" if has_answer else "needs_review")
+    if not has_answer:
+        assert "追问" in result["message"]

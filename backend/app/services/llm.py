@@ -259,6 +259,8 @@ class OpenAIClient:
         tools: list[dict] | None = None,
     ) -> dict:
         payload = {"model": self.model, "messages": messages, "max_tokens": max_tokens}
+        if self.disable_thinking:
+            payload["thinking"] = {"type": "disabled"}
         if self.supports_temperature:
             payload["temperature"] = temperature
         if tools:

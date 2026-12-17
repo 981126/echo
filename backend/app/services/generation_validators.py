@@ -203,6 +203,11 @@ _ARABIC_NUMBER = re.compile(r"(?<![A-Za-z0-9])\d+(?:,\d{3})*(?:\.\d+)?\s*(?:%|�
 _CHINESE_NUMBER = re.compile(
     r"[零一二三四五六七八九十百千万亿两]{2,}\s*(?:%|％|元|块|米|公里|岁|年|月|日|天|次|个|条|篇|倍|小时|分钟|秒|人|台|步|分)?"
 )
+_MEASURED_CHANGE = re.compile(
+    r"([一二三四五六七八九两](?:趟|次|天|小时|分钟|秒|件|单|人|元|倍))"
+    r"[，, ]*(?:降|减|缩短|提升|增|涨|变|压缩|提高)(?:低|少|加)?[到成至]"
+    r"([一二三四五六七八九两](?:趟|次|天|小时|分钟|秒|件|单|人|元|倍))"
+)
 
 
 _VAGUE_QUANTITIES = {"一个", "两个", "几个", "一两个", "两三个"}
@@ -215,6 +220,7 @@ _SPOKEN_IDIOMS = re.compile(
 def extract_numbers(text: str) -> list[str]:
     text = _SPOKEN_IDIOMS.sub(" ", text or "")
     values = _ARABIC_NUMBER.findall(text) + _CHINESE_NUMBER.findall(text)
+    values.extend(value for pair in _MEASURED_CHANGE.findall(text) for value in pair)
     normalized = [re.sub(r"\s+", "", value) for value in values]
     return list(dict.fromkeys(value for value in normalized if value not in _VAGUE_QUANTITIES))
 
@@ -278,7 +284,7 @@ def matches_experience(text: str, quotes: list[str]) -> bool:
 
 # 仅限明确假设或请观众录音试说且引号成对的台词。数字和主动声明的经历仍用全文逐条核实。
 _AUDIENCE_EXAMPLE = re.compile(
-    r"(?:(?:假设|假如|比如|比方说)你[^我“”「」\n]{0,80}"
+    r"(?:(?:假设|假如|比如|比方说)(?:你[^我“”「」\n]{0,80}|[^我“”「」\n。]{1,20}“[^我“”\n。]{1,20}”[，, ]*)"
     r"(?:你(?:可以|就|不妨)?(?:这么|这样)?(?:说|讲|回答)|(?:那几句|这句话|你)就?换成)"
     r"|(?:你(?:现在|先)?|请|(?:^|[。！？，\n])先)打开(?:手机)?录音[，, ]*(?:只|试着)?说一句)"
     r"[：:，, ]*(?:“[^“”\n]{1,180}”|「[^「」\n]{1,180}」)"
@@ -345,7 +351,7 @@ def validate_claims(
             problems.append("主张引用未知外部来源")
     for name in ("title", "cover_text", "script"):
         narration = _AUDIENCE_EXAMPLE.sub(" ", script) if name == "script" else _text(draft.get(name))
-        for match in re.finditer(r"我曾经|我之前|我当年|我亲测|我试过|我花了|我赚了|我遇到过|我的经历|我做过", narration):
+        for match in re.finditer(r"我以前在|(?:昨天|上周|上个月|去年)我(?:在|去|面试|入职)|我曾经|我之前|我当年|我亲测|我试过|我花了|我赚了|我遇到过|我的经历|我做过", narration):
             # 单独引用经历动词讨论措辞，不代表声称做过某件事。
             if name == "script" and (narration[match.start()-1:match.start()], narration[match.end():match.end()+1]) in {("“", "”"), ("「", "」")}:
                 continue
@@ -413,7 +419,10 @@ def compute_quality_passed(run: Any, *, verified_parent_id: int | None = None) -
     attempts = json_dict(getattr(run, "attempts_json", "{}"))
     stages = attempts.get("stages") if isinstance(attempts, dict) else {}
     required_stages = {"assets", "angles", "blueprint", "writing", "review"}
-    if attempts.get("pipeline_version") == "R-280":
+    spoken = attempts.get("composition_version") == "R-283"
+    if spoken:
+        required_stages = {"assets", "writing", "facts", "opening_check", "review"}
+    elif attempts.get("pipeline_version") == "R-280":
         required_stages.add("facts")
     completed = isinstance(stages, dict) and all(
         isinstance(stages.get(name), dict) and stages[name].get("status") == "completed"
@@ -426,6 +435,11 @@ def compute_quality_passed(run: Any, *, verified_parent_id: int | None = None) -
     written = int(attempts.get("write_count") or 0) >= 1
     if attempts.get("pipeline_version") == "R-280":
         data = json_dict(run.draft_json)
+        if spoken:
+            if not isinstance(data.get("claims"), list) or not data.get("script") or script_hash(data["script"]) != final_hash:
+                return False
+            if written and not json_dict(run.model_trace_json).get("writing"):
+                return False
         if final_review.get("content_hash") != content_hash(data.get("title"), data.get("cover_text"), data.get("script")):
             return False
         if attempts.get("watch_version") and watch_problem(

@@ -198,7 +198,7 @@ def start_rework(db: Session, draft_id: int, angle_id: str = "", *, supplement: 
     if review_only and not draft.script.strip():
         raise ValueError("请先写好需要复核的正文")
     if review_only and (not latest or not _verified_writer(db, latest)):
-        raise HTTPException(409, "原稿或提纲不可用，请重新生成")
+        raise HTTPException(409, "缺少可追溯的原稿，请重新生成")
     if supplement is not None and not supplement.strip():
         raise ValueError("补充内容不能为空")
     old = json_dict(latest.input_context) if latest else {}

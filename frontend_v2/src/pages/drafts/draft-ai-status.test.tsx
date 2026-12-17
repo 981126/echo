@@ -24,6 +24,15 @@ const failed: DebateState = {
 }
 
 describe('DraftAiStatus（R-173）', () => {
+  it('审稿中断提示单独重试，待补充时不指向可能不存在的创作思路', () => {
+    const review = { ...failed, kind: 'generate', phase: 'review', note: '审稿超时' }
+    const { rerender } = render(<DraftAiStatus debate={review} />)
+    expect(screen.getByTestId('draft-ai-status')).toHaveTextContent('重试审稿')
+    expect(screen.getByTestId('draft-ai-status')).not.toHaveTextContent('重新生成')
+    rerender(<DraftAiStatus debate={{ ...review, phase: 'pitch', note: '待补信息：当时你怎么回答的？' }} />)
+    expect(screen.getByTestId('draft-ai-status')).not.toHaveTextContent('创作思路')
+  })
+
   it('没有任务时不渲染', () => {
     const { container } = render(<DraftAiStatus debate={null} />)
     expect(container).toBeEmptyDOMElement()

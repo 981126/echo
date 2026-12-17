@@ -11,7 +11,7 @@ function run(patch: Partial<GenerationRun> = {}): GenerationRun {
     selected_angle: { angle_id: 'a1', title: '最佳角度', promise: '一个核心承诺', total_score: 88 },
     angles: [
       { angle_id: 'a1', title: '最佳角度', promise: '一个核心承诺' },
-      { angle_id: 'a2', title: '备选角度', promise: '另一个核心承诺' }
+      { angle_id: 'a2', title: '备选角度', promise: '另一个核心承诺', total_score: 65 }
     ],
     evidence: { author_assets: [], online_sources: [], questions: [] },
     review: { executed: true, logic_passed: true, attraction_score: 4, author_score: 4, issues: [] },
@@ -21,6 +21,43 @@ function run(patch: Partial<GenerationRun> = {}): GenerationRun {
 }
 
 describe('GenerationRunPanels', () => {
+  it('shows only real creative material and scores for a spoken draft', () => {
+    const item = run({
+      attempts: { composition_version: 'R-283' },
+      selected_angle: undefined,
+      angles: [{ angle_id: 'bad', title: '未入选', total_score: 64 }],
+      evidence: { pitch: {} },
+      review: { executed: true, logic_passed: true }
+    })
+    const onRequest = vi.fn()
+    const props = { run: item, script: '正文', onAngle: vi.fn(), onRequest, reworking: false }
+    const { rerender } = render(<GenerationRunPanels {...props} />)
+    expect(screen.queryByText(/创作思路|角度尚未确定|重新生成前|用此角度|复核当前稿|吸引力|作者感/)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByText('重新生成'))
+    expect(onRequest).toHaveBeenCalledWith()
+    rerender(<GenerationRunPanels {...props} run={{ ...item, models: { pitch: { model: '构思模型' } }, evidence: { pitch: { source: 'model', text: '从报销单上的签字讲起', question: '签完字还要核对什么？' } } }} />)
+    expect(screen.getByText(/构思 · 构思模型/)).toBeInTheDocument()
+    expect(screen.getByText(/创作思路/)).toBeInTheDocument()
+    expect(screen.getByText('从报销单上的签字讲起')).toBeInTheDocument()
+    expect(screen.getByText('签完字还要核对什么？')).toBeInTheDocument()
+    expect(screen.queryByText(/角度尚未确定|推荐角度|未选开场/)).not.toBeInTheDocument()
+  })
+
+  it('keeps an interrupted review separate from rewriting and applies only supplied fields', () => {
+    const onRequest = vi.fn()
+    const onApply = vi.fn()
+    render(<GenerationRunPanels run={run({
+      status: 'failed', stage: 'review', review: { executed: false }, can_review: true,
+      candidate: { title: ' ', cover_text: '', script: '候选正文' }
+    })} script="手改正文" onAngle={vi.fn()} onRequest={onRequest} onApply={onApply} reworking={false} />)
+    expect(screen.queryByText('质量通过')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByText('重试审稿'))
+    expect(onRequest).toHaveBeenCalledWith({ retry: true })
+    expect(onApply).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText('将候选稿放入编辑器'))
+    expect(onApply).toHaveBeenCalledWith({ script: '候选正文' })
+  })
+
   it('shows real quality result and switches angle', () => {
     const onAngle = vi.fn()
     render(<GenerationRunPanels run={run()} onAngle={onAngle} reworking={false} />)

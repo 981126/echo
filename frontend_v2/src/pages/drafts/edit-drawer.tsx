@@ -132,6 +132,10 @@ function toDebateState(row: DebateStatusRow): DebateState | null {
   }
 }
 
+function generating(run?: GenerationRun | null): boolean {
+  return run?.status === 'running' || run?.status === 'queued'
+}
+
 export function DraftEditDrawer({
   draft,
   state,
@@ -171,6 +175,10 @@ export function DraftEditDrawer({
   const reviewedText = useRef('')
   const editorRef = useRef<Editor | null>(null)
   const [generationRun, setGenerationRun] = useState<GenerationRun | null>(null)
+  const [undo, setUndo] = useState<{ before: DraftEditState; after: DraftEditState } | null>(null)
+  const working = generationRun?.draft_id === state.id && generating(generationRun)
+  const discussing = debate?.state === 'running' || working
+  const progress = (working && generationRun?.stage_label) || debate?.note || 'AI 处理中…'
   const [versions, setVersions] = useState<DraftVersion[]>([])
   const [cmpLeft, setCmpLeft] = useState('')
   const [cmpRight, setCmpRight] = useState('')
@@ -250,7 +258,7 @@ export function DraftEditDrawer({
   useEffect(() => {
     if (!open) return
     // R-227：AI（讨论/生成/洗稿）正在写这篇草稿时，服务端内容为准——本地副本一律不提示，避免误报
-    if (debate?.state === 'running') {
+    if (discussing) {
       clearLocalCopy()
       setLocalCopy(null)
       return
@@ -264,7 +272,7 @@ export function DraftEditDrawer({
     if (same || superseded) clearLocalCopy()
     setLocalCopy(mine && !same && !superseded ? copy : null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, draft, state.id, debate?.state])
+  }, [open, draft, state.id, discussing])
   // R-213：浏览器恢复联网 → 立刻重试还没落库的内容（不用干等退避）
   useEffect(() => {
     const onOnline = () => autoSaver.retryNow()
@@ -277,14 +285,14 @@ export function DraftEditDrawer({
     if (!open) return
     // R-227：AI（讨论/生成/洗稿）正在写这篇草稿时不自动保存——否则会把后端正在生成的内容 PATCH 回去，
     // 保存失败还会在该草稿上留下误报的「本地未同步内容」。等讨论完成后由轮询回填 + markSaved 落库。
-    if (debate?.state === 'running') return
+    if (discussing) return
     // 本轮打开若存在未同步副本，跳过这次「打开触发」的保存，别把它覆盖掉（下一次真实改动再保存）
     if (skipOpenScheduleRef.current) {
       skipOpenScheduleRef.current = false
       return
     }
     autoSaver.schedule()
-  }, [open, state, autoSaver, debate?.state])
+  }, [open, state, autoSaver, discussing])
 
   /** R-212：关抽屉（遮罩 / X / Esc /【关闭】）时立刻补一次保存——防抖窗口里最后几个字也不丢 */
   function handleClose() {
@@ -331,7 +339,6 @@ export function DraftEditDrawer({
   }, [open])
 
   const id = state.id
-  const discussing = debate?.state === 'running'
 
   /** R-206：滚到最新。`auto` 用于切进 tab（不能慢悠悠地滚，否则新留痕的入场动画又跑掉了） */
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
@@ -347,20 +354,26 @@ export function DraftEditDrawer({
     if (!targetId) return
     try {
       const row = await apiJson<DebateStatusRow>(`/api/drafts/${targetId}/debate-status`)
+      if (latestRef.current.id !== targetId) return
       if (row.state === 'running') sawRunningRef.current = true
+      else if (startedAtRef.current || sawRunningRef.current) return
       setDebate(toDebateState(row))
     } catch {
       /* 抖动忽略 */
     }
   }
 
-  async function refreshGenerationRun(targetId = id) {
+  async function refreshGenerationRun(targetId = id, polling = false) {
     if (!targetId) return
     try {
       const run = await apiJson<GenerationRun>(`/api/drafts/${targetId}/generation-runs/latest`)
       const current = latestRef.current
       if (current.id !== targetId || run.draft_id !== targetId) return
-      setGenerationRun(previous => previous && previous.run_id > run.run_id ? previous : run)
+      if (generating(run)) sawRunningRef.current = true
+      if (!polling || generating(run)) {
+        setGenerationRun(previous => previous && previous.run_id > run.run_id ? previous : run)
+      }
+      return run
     } catch {
       // 网络波动时保留当前信息，换稿时由上层清除。
     }
@@ -394,6 +407,7 @@ export function DraftEditDrawer({
     setPendingNew(0)
     setLiveQuality(null)
     setGenerationRun(null)
+    setUndo(null)
     if (!open || !id) {
       setDiscussions([])
       setVersions([])
@@ -403,7 +417,11 @@ export function DraftEditDrawer({
     }
     // R-278：新建稿（draft=null，自动保存刚建出 id）还没有生成记录，避免打一个必然 404 的预取
     if (draft) {
-      reviewedText.current = JSON.stringify([draft.title, draft.cover_text, draft.script])
+      reviewedText.current = JSON.stringify([state.title, state.cover_text, state.script])
+      if (draft.debate?.state === 'running') {
+        sawRunningRef.current = true
+        setDebate(draft.debate)
+      }
       void refreshGenerationRun(id)
     }
     apiJson<Discussion[]>(`/api/drafts/${id}/discussions`).then(setDiscussions).catch(() => setDiscussions([]))
@@ -425,13 +443,18 @@ export function DraftEditDrawer({
     if (!discussing || !id) return
     const timer = setInterval(async () => {
       try {
-        const row = await apiJson<DebateStatusRow>(`/api/drafts/${id}/debate-status`)
-        const rows = await apiJson<Discussion[]>(`/api/drafts/${id}/discussions`)
-        setDiscussions(rows)
-        void refreshGenerationRun(id)
-        if (row.state === 'running') {
+        const [row, run] = await Promise.all([
+          apiJson<DebateStatusRow>(`/api/drafts/${id}/debate-status`),
+          refreshGenerationRun(id, true)
+        ])
+        if (latestRef.current.id !== id || (!run && working)) return
+        if (!run || run.status === 'legacy') {
+          setDiscussions(await apiJson<Discussion[]>(`/api/drafts/${id}/discussions`))
+        }
+        if (row.state === 'running' || generating(run)) {
           sawRunningRef.current = true
           setDebate(toDebateState(row))
+          if (generating(run)) return
           // R-227：讨论进行中就把「豆包搜索词 / 论点 / 引用来源」拉出来展示
           try {
             const dq = await apiJson<Draft>(`/api/drafts/${id}`)
@@ -444,12 +467,15 @@ export function DraftEditDrawer({
         // 状态已消失/失败：还没确认「跑起来过」时容忍刚入队的空窗，避免误判完成
         const graceOver = startedAtRef.current > 0 && Date.now() - startedAtRef.current > 6000
         if (!sawRunningRef.current && !graceOver) return
-        const next = toDebateState(row)
-        setDebate(next)
-        if (next && next.state === 'failed') toast.warning(next.note || '讨论中断')
-        else toast.success('讨论完成，正文已更新')
-        onSaved()
         const d = await apiJson<Draft>(`/api/drafts/${id}`)
+        if (latestRef.current.id !== id) return
+        const next = toDebateState(row)
+        if (run) setGenerationRun(run)
+        setDebate(next)
+        if (next?.state === 'failed' || run?.status === 'failed') toast.warning(run?.error || next?.note || '生成中断')
+        else if (!run || run.status === 'legacy') toast.success('讨论完成，正文已更新')
+        else if (run.status === 'succeeded') toast.success('本次审稿已完成')
+        onSaved()
         setLiveQuality(d.quality ?? null)
         const synced: DraftEditState = {
           id: d.id,
@@ -462,7 +488,13 @@ export function DraftEditDrawer({
           publish_url: d.publish_url || '',
           published_at: d.published_at || ''
         }
-        if (latestRef.current.id !== id) return
+        const local = latestRef.current
+        if (run && reviewedText.current !== JSON.stringify([local.title, local.cover_text, local.script])) {
+          if (synced.script && synced.script !== local.script) {
+            setGenerationRun({ ...run, current: false, candidate: run.candidate ?? synced })
+          }
+          return
+        }
         reviewedText.current = JSON.stringify([synced.title, synced.cover_text, synced.script])
         setState(synced)
         // R-212：这是服务端刚写回来的内容，标记已落库，别让自动保存再重复 PATCH 一遍
@@ -473,7 +505,7 @@ export function DraftEditDrawer({
     }, 3000)
     return () => clearInterval(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [discussing, id, onSaved, setState, autoSaver])
+  }, [discussing, working, id, onSaved, setState, autoSaver])
 
   // R-178：最近一次讨论的运行头（配置的生成方/评审方）——必须在 early return 之前，遵守 hooks 规则
   const currentRun = useMemo(() => latestRun(discussions), [discussions])
@@ -721,10 +753,13 @@ export function DraftEditDrawer({
       await ensureSaved()
       autoSaver.markSaved(state)
       await apiJson(`/api/drafts/${id}/rework`, { method: 'POST', body: JSON.stringify(options ?? (angleId ? { angle_id: angleId } : {})) })
-      toast.success(options && 'review_only' in options ? '已提交当前稿复核' : '已提交重新生成')
+      const reviewing = options && ('review_only' in options || ('retry' in options && generationRun?.stage === 'review'))
+      toast.success(reviewing ? '已提交审稿' : '已提交重新生成')
+      reviewedText.current = JSON.stringify([state.title, state.cover_text, state.script])
+      setUndo(null)
       sawRunningRef.current = false
       startedAtRef.current = Date.now()
-      setDebate({ state: 'running', kind: 'rework', note: '正在重新生成…', actor: '', phase: 'queued', round: null, rounds: null })
+      setDebate({ state: 'running', kind: 'rework', note: reviewing ? '正在核实成稿…' : '正在重新生成…', actor: '', phase: 'queued', round: null, rounds: null })
       void refreshDebate(id)
       void refreshGenerationRun(id)
       setCheckInfo(null)
@@ -795,7 +830,7 @@ export function DraftEditDrawer({
           onRestoreLocalCopy={restoreLocalCopy}
           onDropLocalCopy={dropLocalCopy}
           discussing={discussing}
-          debateNote={debate?.note || ''}
+          debateNote={progress}
           videos={videos}
           titleOptions={titleOptions}
           coverTextOptions={coverTextOptions}
@@ -954,10 +989,10 @@ export function DraftEditDrawer({
                         <ThinkingDots />
                       </div>
                       <div className="text-sm font-medium text-accent">
-                        {aiKindLabel(debate?.kind)}进行中
+                        {aiKindLabel(working ? 'generate' : debate?.kind)}进行中
                       </div>
                       <div className="mt-1 max-w-[16rem] text-xs leading-relaxed text-muted-foreground">
-                        {debate?.note || 'AI 处理中…'}
+                        {progress}
                       </div>
                       {!!(debate?.round && debate?.rounds) && (
                         <div className="tnum mt-1 text-xs md:text-[11px] text-muted-foreground/80">
@@ -970,7 +1005,7 @@ export function DraftEditDrawer({
               </AnimatePresence>
             </div>
 
-            {!!id && checkInfo && (
+            {!!id && checkInfo && !discussing && generationRun?.attempts?.composition_version !== 'R-283' && (
               <motion.div
                 initial={{ opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -1009,12 +1044,22 @@ export function DraftEditDrawer({
                 onRequest={(options) => void rework('', options)}
                 onLocate={locateIssue}
                 onApply={(change) => {
-                  setState({ ...state, ...change })
+                  const after = { ...state, ...change }
+                  setUndo({ before: state, after })
+                  setState(after)
                   setCheckInfo(null)
                   toast.success('已放入编辑器，请核对后复核当前稿')
                 }}
                 reworking={reworking || discussing}
               />
+            )}
+            {undo && state === undo.after && !discussing && (
+              <motion.div initial={{ opacity: 0.85 }} animate={{ opacity: 1 }} transition={softIn} className="flex items-center gap-2 text-xs">
+                已放入编辑器
+                <Button variant="outline" size="sm" onClick={() => { setState(undo.before); setUndo(null) }}>
+                  <RotateCcw className="h-3.5 w-3.5" /> 撤销
+                </Button>
+              </motion.div>
             )}
 
             {!!info && (

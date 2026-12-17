@@ -48,9 +48,9 @@ def test_empty_database_upgrade_and_repeat(migration_url):
     assert allowed_views() <= set(inspector.get_view_names())
     assert "verdict" in {column["name"] for column in inspector.get_columns("video_review_findings")}
     with engine.connect() as connection:
-        # R-280：含新版普通写稿与审稿提示，46 条版本记录，52 条注册项（契约不版本化）
-        assert connection.exec_driver_sql("SELECT count(*) FROM ai_prompts").scalar() == 46
-        assert connection.exec_driver_sql("SELECT count(*) FROM ai_prompt_defs").scalar() == 52
+        # R-283 新增构思、口播与审稿，49 条版本记录和 55 条注册项（契约不版本化）
+        assert connection.exec_driver_sql("SELECT count(*) FROM ai_prompts").scalar() == 49
+        assert connection.exec_driver_sql("SELECT count(*) FROM ai_prompt_defs").scalar() == 55
         assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "r267draftpost"
     engine.dispose()
 

@@ -1,13 +1,14 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AnimatePresence, motion, type Variants } from 'framer-motion'
-import { Plus, Trash2, PenLine, LoaderCircle, CheckSquare } from 'lucide-react'
+import { Plus, Trash2, PenLine, LoaderCircle, CheckSquare, Sparkles } from 'lucide-react'
 import { apiJson } from '@/api/client'
 import { useMediaQuery } from '@/hooks/use-media-query'
 import { fmtDate, fmtNum } from '@/lib/format'
-import { listVariants, itemVariants, EASE_OUT_EXPO } from '@/lib/motion'
+import { listVariants, itemVariants, EASE_OUT_EXPO, softIn } from '@/lib/motion'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
@@ -318,6 +319,8 @@ export default function DraftsPage() {
   // 挂载后常驻（open=false 时仍保留），关闭动画与原来一致。
   const [drawerMounted, setDrawerMounted] = useState(false)
   const [editDraft, setEditDraft] = useState<Draft | null>(null)
+  const [topic, setTopic] = useState<string | null>(null)
+  const [generating, setGenerating] = useState(false)
   const [deleteDraft, setDeleteDraft] = useState<Draft | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [fbMap, setFbMap] = useState<Record<number, FeedbackUI>>({})
@@ -346,6 +349,7 @@ export default function DraftsPage() {
   const draftsQ = useQuery({
     queryKey: ['drafts'],
     queryFn: () => apiJson<Draft[]>('/api/drafts?limit=500'),
+    refetchOnMount: params.has('id') ? 'always' : true,
     // R-173：只在「确实有草稿在跑 AI 任务」时轮询（讨论/洗稿/回炉/生成），否则不打扰后端
     refetchInterval: (query) => {
       const rows = query.state.data as Draft[] | undefined
@@ -354,6 +358,7 @@ export default function DraftsPage() {
   })
 
   const drafts = useMemo(() => draftsQ.data ?? [], [draftsQ.data])
+  const refreshDrafts = useCallback(() => void qc.invalidateQueries({ queryKey: ['drafts'] }), [qc])
   const listOf = (s: Status) => drafts.filter((d) => d.status === s)
   // R-258：瀑布流列数 + 按「tab + 草稿 id」稳定的分列结果
   const columnCount = useColumnCount()
@@ -414,15 +419,32 @@ export default function DraftsPage() {
     }
   }
 
-  // 深链 ?id=
+  // 新稿可能尚未进入列表缓存。保留深链，刷新时重新打开同一篇。
   useEffect(() => {
-    const idParam = params.get('id')
-    if (!idParam || draftsQ.isLoading) return
-    const d = drafts.find((x) => x.id === Number(idParam))
-    setParams({}, { replace: true })
+    const id = Number(params.get('id'))
+    if (!id || editState !== null || draftsQ.isFetching) return
+    const d = drafts.find((row) => row.id === id)
     if (d) open(d)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [params, draftsQ.isLoading])
+  }, [params, editState, drafts, draftsQ.isFetching])
+
+  async function generate() {
+    if (!topic?.trim() || generating) return
+    setGenerating(true)
+    try {
+      const result = await apiJson<{ draft_id: number }>('/api/drafts/generate-async', {
+        method: 'POST', body: JSON.stringify({ topic: topic.trim() })
+      })
+      setTopic(null)
+      setTab('draft')
+      setParams({ id: String(result.draft_id) }, { replace: true })
+      await qc.cancelQueries({ queryKey: ['drafts'], exact: true })
+      refreshDrafts()
+    } catch (e) {
+      toast.error((e as Error).message)
+    } finally {
+      setGenerating(false)
+    }
+  }
 
   function open(d: Draft) {
     setDrawerMounted(true)
@@ -431,7 +453,7 @@ export default function DraftsPage() {
       id: d.id,
       title: d.title,
       cover_text: d.cover_text,
-      script: d.script,
+      script: d.script === '（正在整理创作思路…）' ? '' : d.script,
       video_id: d.video_id ?? null,
       tagsText: (d.tags || []).join(', '),
       publish_platform: d.publish_platform || '',
@@ -533,6 +555,9 @@ export default function DraftsPage() {
         <Button size="sm" onClick={createDraft}>
           <Plus className="h-3.5 w-3.5" /> 新建草稿
         </Button>
+        <Button size="sm" variant="outline" aria-expanded={topic !== null} disabled={generating} onClick={() => setTopic(topic === null ? '' : null)}>
+          <Sparkles className="h-3.5 w-3.5" /> 按题写稿
+        </Button>
         <Button
           size="sm"
           variant={selectMode ? 'secondary' : 'outline'}
@@ -545,6 +570,21 @@ export default function DraftsPage() {
         </Button>
         <span className="text-xs text-muted-foreground">完成 = 好 / 不采用 = 差，会触发 AI 复盘学习；记反馈可写下你的评价</span>
       </motion.div>
+
+      {topic !== null && (
+        <motion.form
+          initial={{ opacity: 0.85, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={softIn}
+          className="flex items-center gap-2"
+          onSubmit={(e) => { e.preventDefault(); void generate() }}
+        >
+          <Input autoFocus aria-label="题目" placeholder="这条视频想讲什么？" value={topic} disabled={generating} onChange={(e) => setTopic(e.target.value)} />
+          <Button size="sm" type="submit" disabled={generating || !topic.trim()}>
+            {generating && <LoaderCircle className="h-3.5 w-3.5 animate-spin" />}生成
+          </Button>
+        </motion.form>
+      )}
 
       {selectMode && (
         <motion.div
@@ -662,15 +702,16 @@ export default function DraftsPage() {
           <DraftEditDrawer
             draft={editDraft}
             state={editState ?? EMPTY_DRAFT}
-            setState={(s) => setEditState(s)}
+            setState={setEditState}
             sourceRef={editDraft?.source_ref}
             open={editState !== null}
             onClose={() => {
+              if (params.has('id')) setParams({}, { replace: true })
               setEditState(null)
               setEditDraft(null)
               qc.invalidateQueries({ queryKey: ['drafts'] })
             }}
-            onSaved={() => qc.invalidateQueries({ queryKey: ['drafts'] })}
+            onSaved={refreshDrafts}
             onCreated={(id) => {
               qc.invalidateQueries({ queryKey: ['drafts'] })
               setEditState((prev) => (prev ? { ...prev, id } : prev))

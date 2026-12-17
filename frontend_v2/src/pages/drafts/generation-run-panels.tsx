@@ -53,6 +53,7 @@ const REFERENCE_LABELS = {
 }
 
 const WATCH_LABELS = { first5: '五秒留人', hold: '中段推进', follow: '关注理由', response: '讨论或共鸣' }
+const PITCH_LABELS = { model: '本次构思', selected: '已选角度', origin: '指定讲法' }
 
 export interface GenerationReview {
   executed?: boolean
@@ -73,13 +74,13 @@ export interface GenerationRun {
   status: 'queued' | 'running' | 'needs_input' | 'needs_review' | 'succeeded' | 'failed' | 'legacy' | string
   stage: string
   stage_label?: string
-  models?: { writing?: { model?: string }; review?: { model?: string } }
+  models?: Partial<Record<'pitch' | 'writing' | 'review', { model?: string }>>
   topic: string
   origin?: Origin
   current?: boolean
   can_review?: boolean
   candidate?: ScriptCandidate
-  attempts?: { stages?: { opening_check?: {
+  attempts?: { composition_version?: string; stages?: { opening_check?: {
     warnings?: { detail: string }[]
     preview?: { text: string; characters: number; sample_count: number }
   } } }
@@ -95,6 +96,7 @@ export interface GenerationRun {
     ending?: string
   }
   evidence?: {
+    pitch?: { text: string; question?: string; source: keyof typeof PITCH_LABELS } | Record<string, never>
     references?: {
       video_id: number; post_id: number; title: string; quote: string; focus: keyof typeof REFERENCE_LABELS
       value: number; percentile: number; comparison_count: number; snapshot_date: string
@@ -151,20 +153,26 @@ export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onAppl
   run: GenerationRun
   onAngle: (angleId: string) => void
   reworking: boolean
-  onRequest?: (options: ReworkOptions) => void
+  onRequest?: (options?: ReworkOptions) => void
   onApply?: (candidate: Partial<ScriptCandidate>) => void
   onLocate?: (quote: string) => void
   script?: string
   changed?: boolean
 }) {
   const [supplement, setSupplement] = useState('')
+  const [adding, setAdding] = useState(false)
   const origin = run.origin
   const current = !changed && run.current !== false
-  const busy = reworking || run.status === 'running' || run.status === 'queued'
+  const running = run.status === 'running' || run.status === 'queued'
+  const busy = reworking || running
+  const reviewFailed = run.status === 'failed' && run.stage === 'review'
+  const pitch = run.evidence?.pitch
   const { warnings = [], preview } = run.attempts?.stages?.opening_check ?? {}
   const openings = run.blueprint?.hook?.alternatives
   const selected = run.selected_angle?.angle_id
-  const alternatives = (run.angles || []).filter((angle) => angle.angle_id !== selected && !angle.reject_reasons?.length)
+  const alternatives = (run.angles || []).filter((angle) =>
+    angle.angle_id && angle.angle_id !== selected && !angle.reject_reasons?.length && (angle.total_score ?? 0) >= 65
+  )
   const review = run.review || { executed: false }
   const watch = review.watch
   return (
@@ -183,31 +191,41 @@ export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onAppl
           <b>待作者修改：</b>{run.error || '仍有未解决的质量问题'}，这篇不会标为质量通过。
         </div>
       )}
-      {run.status === 'failed' && <div className="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">生成失败{run.stage_label ? `（${run.stage_label}）` : ''}：{run.error || '模型或阶段执行失败'}</div>}
+      {run.status === 'failed' && <div className="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
+        {reviewFailed ? '审稿中断，重试只会补审。' : `${run.stage_label || '生成'}失败。`}{run.error || '模型或阶段执行失败'}
+      </div>}
       {onRequest && (
         <div className="flex flex-wrap gap-2">
-          {run.status === 'failed' && <Button size="sm" variant="outline" disabled={busy} onClick={() => onRequest({ retry: true })}>重试</Button>}
+          {run.status === 'failed' && <Button size="sm" variant="outline" disabled={busy} onClick={() => onRequest({ retry: true })}>{reviewFailed ? '重试审稿' : '重试'}</Button>}
+          {run.topic && !running && <Button size="sm" variant="outline" disabled={busy} onClick={() => onRequest()}>重新生成</Button>}
           {run.can_review && <Button size="sm" variant="outline" disabled={busy || !script?.trim()} onClick={() => onRequest({ review_only: true })}>复核当前稿</Button>}
-          {(run.status === 'needs_input' || run.status === 'needs_review') && <>
+          {run.status === 'succeeded' && <Button size="sm" variant="outline" disabled={busy} aria-expanded={adding} onClick={() => setAdding(!adding)}>{adding ? '收起补充' : '补充'}</Button>}
+          {(adding || run.status === 'needs_input' || run.status === 'needs_review') && <motion.div className="w-full space-y-2" initial={{ opacity: 0.85 }} animate={{ opacity: 1 }} transition={softIn}>
             <Textarea aria-label="补充信息" rows={2} maxLength={4000} placeholder="补充你亲历的细节、限制或希望回答的问题" value={supplement} onChange={e => setSupplement(e.target.value)} />
             <Button size="sm" disabled={busy || !supplement.trim()} onClick={() => onRequest({ supplement: supplement.trim() })}>补充并重试</Button>
-          </>}
+          </motion.div>}
         </div>
       )}
-      {run.candidate && <Section title="预览候选稿" icon={<FileText className="h-3.5 w-3.5" />}>
-        <b>{run.candidate.title}</b>
-        <p>{run.candidate.cover_text}</p>
+      {run.candidate?.script?.trim() && <Section title="预览候选稿" icon={<FileText className="h-3.5 w-3.5" />}>
+        {run.candidate.title?.trim() && <b>{run.candidate.title}</b>}
+        {run.candidate.cover_text?.trim() && <p>{run.candidate.cover_text}</p>}
         <p className="whitespace-pre-wrap">{run.candidate.script}</p>
         <Button size="sm" variant="outline" disabled={busy} onClick={() => {
           const candidate = run.candidate
-          if (candidate) onApply?.({ title: candidate.title, cover_text: candidate.cover_text, script: candidate.script })
+          if (candidate) onApply?.({
+            ...(candidate.title?.trim() && { title: candidate.title }),
+            ...(candidate.cover_text?.trim() && { cover_text: candidate.cover_text }),
+            script: candidate.script
+          })
         }}>将候选稿放入编辑器</Button>
       </Section>}
-      <Section title="创作思路" icon={<Lightbulb className="h-3.5 w-3.5 text-accent" />}>
-        {run.selected_angle?.promise ? (
+      {(pitch?.text?.trim() || run.selected_angle?.promise || !!openings?.length || !!alternatives.length) && <Section title="创作思路" icon={<Lightbulb className="h-3.5 w-3.5 text-accent" />}>
+        {pitch?.text?.trim() && <div><b>{PITCH_LABELS[pitch.source]}</b><p className="whitespace-pre-line">{pitch.text}</p></div>}
+        {pitch?.question && <div><b>观众可能会问</b><p>{pitch.question}</p></div>}
+        {run.selected_angle?.promise && (
           <>
             <div><span className="text-muted-foreground">核心承诺：</span>{formatValue(run.selected_angle.promise)}</div>
-            <div><span className="text-muted-foreground">推荐角度：</span>{formatValue(run.selected_angle.title)}（{run.selected_angle.total_score ?? '-'} 分）</div>
+            {run.selected_angle.title && <div><span className="text-muted-foreground">推荐角度：</span>{run.selected_angle.title}{run.selected_angle.total_score != null && `（${run.selected_angle.total_score} 分）`}</div>}
             {run.blueprint?.goal && <div><span className="text-muted-foreground">真实目标：</span>{formatValue(run.blueprint.goal)}</div>}
             {run.blueprint?.audience && <div><span className="text-muted-foreground">适用对象：</span>{formatValue(run.blueprint.audience)}</div>}
             {!!run.blueprint?.reasoning_steps?.length && (
@@ -219,7 +237,7 @@ export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onAppl
               <ul className="space-y-1">{run.blueprint.actions.map((action, index) => <li key={index}>当 {formatValue(action.precondition)} 时，{formatValue(action.action)}；预期：{formatValue(action.expected_result)}</li>)}</ul>
             )}
           </>
-        ) : <p className="text-muted-foreground">角度尚未确定，或本次没有合格角度。</p>}
+        )}
         {!!openings?.length && <div className="space-y-1">
           <span className="text-muted-foreground">未选开场 · 仅供参考</span>
           {openings.map((line, i) => <p key={i}>{line}</p>)}
@@ -235,7 +253,7 @@ export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onAppl
             ))}
           </div>
         )}
-      </Section>
+      </Section>}
       <Section title="素材依据" icon={<FileText className="h-3.5 w-3.5 text-accent" />}>
         {origin && <div className="space-y-2 border-b border-border/60 pb-2">
           <b>{origin.kind === 'topic' ? '来自选题' : '来自复盘'} · {origin.evidence.title}</b>
@@ -306,12 +324,15 @@ export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onAppl
       </Section>
       <Section title="质量检查" icon={<ShieldCheck className="h-3.5 w-3.5 text-accent" />}>
         <div className="flex flex-wrap items-center gap-2">
-          {!current && review.executed ? <Badge variant="warning">稿件已变更，以下为上次审稿结果</Badge> : run.quality_passed ? <Badge variant="success">质量通过</Badge> : <Badge variant="secondary">未通过</Badge>}
-          {current && review.executed ? <Badge variant={review.logic_passed ? 'success' : 'destructive'}>逻辑与事实{review.logic_passed ? '通过' : '未通过'}</Badge> : !review.executed && <Badge variant="secondary">评审未执行</Badge>}
-          {review.executed && <span>吸引力 {review.attraction_score ?? '-'}/5 · 作者感 {review.author_score ?? '-'}/5</span>}
+          {!current && review.executed ? <Badge variant="warning">稿件已变更，以下为上次审稿结果</Badge> : running ? <Badge variant="secondary">进行中</Badge> : run.status === 'succeeded' && review.executed && run.quality_passed ? <Badge variant="success">质量通过</Badge> : <Badge variant="secondary">未通过</Badge>}
+          {current && review.executed && review.logic_passed != null && <Badge variant={review.logic_passed ? 'success' : 'destructive'}>逻辑与事实{review.logic_passed ? '通过' : '未通过'}</Badge>}
+          {!running && !review.executed && <Badge variant="secondary">评审未执行</Badge>}
+          {review.executed && review.attraction_score != null && <span>吸引力 {review.attraction_score}/5</span>}
+          {review.executed && review.author_score != null && <span>作者感 {review.author_score}/5</span>}
         </div>
-        {(run.models?.writing?.model || run.models?.review?.model) && (
+        {(run.models?.pitch?.model || run.models?.writing?.model || run.models?.review?.model) && (
           <p className="text-muted-foreground">
+            {run.models.pitch?.model && <span>构思 · {run.models.pitch.model} </span>}
             {run.models.writing?.model && <span>写稿 · {run.models.writing.model} </span>}
             {run.models.review?.model && <span>审稿 · {run.models.review.model}</span>}
           </p>
@@ -348,7 +369,7 @@ export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onAppl
         {!!review.issues?.length && (
           <ul className="space-y-1">{review.issues.map((issue, index) => <li key={index}><b>{formatValue(issue.dimension || '问题')}：</b>{formatValue(issue.problem)}{issue.fix ? `；建议：${formatValue(issue.fix)}` : ''}{issue.quote && <button type="button" disabled={busy} className="ml-1 underline" onClick={() => onLocate?.(issue.quote!)}>定位原句 · {formatValue(issue.quote)}</button>}</li>)}</ul>
         )}
-        {!review.executed && <p className="flex items-center gap-1 text-muted-foreground"><CircleAlert className="h-3 w-3" />未执行评审不能显示质量通过。</p>}
+        {!running && !review.executed && <p className="flex items-center gap-1 text-muted-foreground"><CircleAlert className="h-3 w-3" />未执行评审不能显示质量通过。</p>}
       </Section>
     </div>
   )
