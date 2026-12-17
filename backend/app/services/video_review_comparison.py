@@ -277,7 +277,7 @@ def _topic_score(
     return score
 
 
-def build_comparison(db: Session, post: PlatformPost) -> dict:
+def build_comparison(db: Session, post: PlatformPost, *, publish_rates: bool = False) -> dict:
     """R-240 S6：指标对比一次批量预取（统计/私有指标各 1 条 IN，内存内按 cutoff 取最后一条）。"""
     age = max(0, (_app_now().date() - post.publish_time.date()).days) if post.publish_time else 0
     candidates = (
@@ -311,15 +311,31 @@ def build_comparison(db: Session, post: PlatformPost) -> dict:
     private_map = _metrics_by_post(db, stat_post_ids)
     current_stat = _latest_stat(stat_map.get(post.id, []))
     current_private = _latest_private(private_map.get(post.id, []))
-    current = _values(current_stat, current_private)
+
+    def values(item: PlatformPost, stat: PlatformPostStat | None, private: DouyinPostMetric | None) -> dict:
+        result = _values(stat, private)
+        if publish_rates:
+            from .douyin_dashboard import _overview_values
+
+            # 同一作品的分子分母取同日，私有快照缺项时不能拼用另一天的播放量。
+            same_day = stat
+            if private and (not stat or stat.stat_date != private.snapshot_date):
+                same_day = next((s for s in stat_map.get(item.id, []) if s.stat_date == private.snapshot_date), None)
+            raw = _overview_values(private, same_day)
+            for key, source in (("follower_per_1k", "follower_gain"), ("comments_per_1k", "comments")):
+                plays, count = raw["plays"], raw[source]
+                if source == "comments" and stat and (count is None or plays is None):
+                    plays, count = stat.plays, stat.comments
+                result[key] = count * 1000 / plays if plays and plays > 0 and count is not None and count >= 0 else None
+        return result
+
+    current = values(post, current_stat, current_private)
+    past = [values(p, _stat_at(p, age, stat_map), _private_at(p, age, private_map)) for p in baseline_posts]
     metrics: list[dict] = []
     facts: dict[str, dict] = {}
-    for spec in SPECS:
-        history: list[float] = []
-        for candidate in baseline_posts:
-            value = _values(_stat_at(candidate, age, stat_map), _private_at(candidate, age, private_map))[spec.key]
-            if value is not None:
-                history.append(float(value))
+    specs = [*SPECS, MetricSpec("comments_per_1k", "每1000次播放带来的评论", "条")] if publish_rates else SPECS
+    for spec in specs:
+        history = [float(row[spec.key]) for row in past if row[spec.key] is not None]
         value = current[spec.key]
         baseline = float(median(history)) if history else None
         percentile = _percentile(history, float(value)) if history and value is not None else None

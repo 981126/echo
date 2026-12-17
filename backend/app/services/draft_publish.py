@@ -39,6 +39,8 @@ METRIC_KEYS = (
     "bounce_2s_rate",
     "finish_rate",
     "avg_view_proportion",
+    "follower_per_1k",
+    "comments_per_1k",
 )
 
 
@@ -177,12 +179,13 @@ def refresh(db: Session, draft: Draft, *, force: bool = False) -> dict | None:
     if not draft.post_id:
         return None
     current = _loads(draft.performance)
-    if not force and current.get("refreshed_at") and _hours_since(current["refreshed_at"]) < CACHE_HOURS:
+    if (not force and current.get("refreshed_at") and _hours_since(current["refreshed_at"]) < CACHE_HOURS
+            and all(key in (current.get("metrics") or {}) for key in METRIC_KEYS)):
         return current
     post = db.get(PlatformPost, draft.post_id)
     if not post or not draft.creator_id or post.account_id not in owner_account_ids(db, draft.creator_id):
         return None
-    comparison = build_comparison(db, post)
+    comparison = build_comparison(db, post, publish_rates=True)
     facts: dict[str, dict] = comparison.get("facts") or {}
     metrics: dict[str, dict] = {}
     for key in METRIC_KEYS:

@@ -7,7 +7,12 @@ import type { GenerationRun } from './generation-run-panels'
 
 vi.mock('@/api/client', () => ({ apiJson: vi.fn() }))
 vi.mock('./script-editor', () => ({
-  ScriptEditor: ({ value }: { value: string }) => <div data-testid="script">{value}</div>
+  ScriptEditor: ({ value, onChange }: { value: string; onChange: (value: string) => void }) => (
+    <>
+      <div data-testid="script">{value}</div>
+      <button onClick={() => onChange('我刚亲手改过的正文')}>模拟手改</button>
+    </>
+  )
 }))
 vi.mock('./focus-writer', () => ({ FocusWriter: () => null }))
 vi.mock('./draft-meta-form', () => ({
@@ -45,8 +50,9 @@ const running: GenerationRun = {
   attempts: { composition_version: 'R-283' }
 }
 
-function mockDraft(readRun: () => GenerationRun, exists = true, data = draft) {
+function mockDraft(readRun: () => GenerationRun, exists = true, data = draft, reviewEdit?: () => Promise<unknown>) {
   vi.mocked(apiJson).mockImplementation(async (path) => {
+    if (path === '/api/drafts/7/review-edit') return reviewEdit?.()
     if (path === '/api/drafts/generate-async') {
       exists = true
       return { draft_id: 7, task_id: 1, run_id: 11 }
@@ -76,6 +82,117 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals()
   vi.clearAllMocks()
+})
+
+const reviewed: GenerationRun = {
+  ...running,
+  attempts: { composition_version: 'R-284' },
+  status: 'succeeded',
+  stage: 'review',
+  quality_passed: true,
+  current: true,
+  can_review: true,
+  can_apply_edit: true,
+  base_hash: 'original',
+  base_version: 3,
+  undo_version_id: null,
+  review: { executed: true, edits: [{ quote: '手改', replacement: '更清楚的', reason: '明确先后顺序' }] }
+}
+
+it('applies the server-verified edit once, invalidates the score, and undoes with the new version', async () => {
+  let run = reviewed
+  mockDraft(
+    () => run,
+    true,
+    draft,
+    async () => {
+      const applying = run === reviewed
+      run = {
+        ...reviewed,
+        current: false,
+        can_apply_edit: false,
+        quality_passed: false,
+        base_hash: applying ? 'edited' : 'restored',
+        base_version: applying ? 4 : 5,
+        undo_version_id: applying ? 21 : null
+      }
+      return {
+        version_id: applying ? 21 : 22,
+        version: run.base_version,
+        hash: run.base_hash,
+        quality_passed: false,
+        script: applying ? '更清楚的正文' : '手改正文'
+      }
+    }
+  )
+  workbench('/drafts?id=7')
+  fireEvent.click(await screen.findByText(/质量检查/))
+  fireEvent.click(screen.getByText('采用这处'))
+  expect(await screen.findByText('更清楚的正文')).toBeInTheDocument()
+  expect(screen.queryByText('质量通过')).not.toBeInTheDocument()
+  expect(screen.queryByText('采用这处')).not.toBeInTheDocument()
+  const url = '/api/drafts/7/review-edit'
+  expect(apiJson).toHaveBeenCalledWith(url, {
+    method: 'POST',
+    body: JSON.stringify({ run_id: 11, base_version: 3, base_hash: 'original', edit_index: 0 })
+  })
+  const undo = await screen.findByText('撤销')
+  expect(screen.queryByText('重新生成')).not.toBeInTheDocument()
+  fireEvent.click(undo)
+  await waitFor(() => expect(screen.getByTestId('script')).toHaveTextContent('手改正文'))
+  expect(screen.queryByText('质量通过')).not.toBeInTheDocument()
+  expect(screen.queryByText('采用这处')).not.toBeInTheDocument()
+  expect(screen.queryByText('撤销')).not.toBeInTheDocument()
+  expect(apiJson).toHaveBeenCalledWith(url, {
+    method: 'POST',
+    body: JSON.stringify({ run_id: 11, base_version: 4, base_hash: 'edited', undo_version_id: 21 })
+  })
+  expect(vi.mocked(apiJson).mock.calls.some(([, opts]) => opts?.method === 'PATCH')).toBe(false)
+  fireEvent.click(screen.getByText('仅复核'))
+  await waitFor(() =>
+    expect(apiJson).toHaveBeenCalledWith('/api/drafts/7/rework', { method: 'POST', body: '{"review_only":true}' })
+  )
+})
+
+it('keeps old advice read-only after a server conflict and never sends the editor text', async () => {
+  mockDraft(
+    () => reviewed,
+    true,
+    draft,
+    async () => {
+      throw Object.assign(new Error('版本不符'), { status: 409 })
+    }
+  )
+  workbench('/drafts?id=7')
+  fireEvent.click(await screen.findByText('采用这处'))
+  expect(await screen.findByRole('alert')).toHaveTextContent('未覆盖')
+  expect(screen.getByTestId('script')).toHaveTextContent('手改正文')
+  expect(screen.queryByText('采用这处')).not.toBeInTheDocument()
+  expect(screen.queryByText('质量通过')).not.toBeInTheDocument()
+  expect(vi.mocked(apiJson).mock.calls.some(([, opts]) => opts?.method === 'PATCH')).toBe(false)
+})
+
+it('protects author edits when a review-edit response arrives late and blocks extra submissions', async () => {
+  let finish!: (value: unknown) => void
+  const pending = new Promise((resolve) => {
+    finish = resolve
+  })
+  mockDraft(
+    () => reviewed,
+    true,
+    draft,
+    () => pending
+  )
+  workbench('/drafts?id=7')
+  const apply = await screen.findByText('采用这处')
+  fireEvent.click(apply)
+  expect(apply).toBeDisabled()
+  fireEvent.click(screen.getByText('模拟手改'))
+  finish({ version_id: 21, version: 4, hash: 'edited', script: '迟到的正文', quality_passed: false })
+  expect(await screen.findByText(/保留.*手改/)).toBeInTheDocument()
+  expect(screen.getByTestId('script')).toHaveTextContent('我刚亲手改过的正文')
+  expect(screen.queryByText('采用这处')).not.toBeInTheDocument()
+  expect(screen.queryByText('质量通过')).not.toBeInTheDocument()
 })
 
 it('submits just the typed topic and opens the returned draft even before the list has caught up', async () => {

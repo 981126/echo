@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
 
 from ..db import get_db
+from ..services import asset_recovery
 from ..services.creator_service import current_creator_id
 from ..models.persona import PersonaCheck, PersonaTag
 from ..schemas.persona import (
@@ -25,6 +28,46 @@ from ..services.ingest import (
 from ..tasks import start_task
 
 router = APIRouter()
+
+
+class AssetSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: int = Field(strict=True, gt=0, le=2147483647)
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class AssetRecovery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[AssetSelection] = Field(min_length=1, max_length=50)
+
+    @field_validator("items")
+    @classmethod
+    def unique(cls, items: list[AssetSelection]) -> list[AssetSelection]:
+        if len({row.id for row in items}) != len(items):
+            raise ValueError("不能重复勾选同一份素材")
+        return items
+
+
+def _asset_owner(db: Session) -> int:
+    creator_id = current_creator_id(db)
+    if not creator_id:
+        raise HTTPException(400, "请先选择主博主")
+    return creator_id
+
+
+@router.get("/author-assets/recovery")
+def preview_assets(
+    offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=50),
+    q: str = Query("", max_length=100), db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return asset_recovery.preview(db, _asset_owner(db), offset, limit, q)
+
+
+@router.post("/author-assets/recovery")
+def restore_assets(payload: AssetRecovery, db: Session = Depends(get_db)) -> dict[str, Any]:
+    return asset_recovery.restore(db, _asset_owner(db), {item.id: item.digest for item in payload.items})
 
 
 @router.get("", response_model=list[PersonaTagOut])

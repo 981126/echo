@@ -61,6 +61,8 @@
 
 ## `author_assets`
 
+R-284 保留无法确认原因的 archived。按篇提取成功后，只有失去全部可用引用的机器素材会标 superseded。手动恢复在 context_json.recovery 记录原状态和时间，手改学习在 context_json.learning_key 记录内容摘要。恢复和晋升都核对原句及所属作者。
+
 作者内容资产（R-263）：按当前主博主隔离，原始 ASR、作者输入、确认改稿、反馈与真实发布均可作为来源；每条资产必须有可追溯证据。
 
 | 字段 | 类型 | 主键 | 可空 | 默认 |
@@ -88,6 +90,8 @@
 ---
 
 ## `generation_runs`
+
+R-284 复用 evidence_json.voice、edit_pair 和 pitch 保存分维度原话、手改对照和本题讲法。attempts_json.composition_version 区分口播版本，stages.pitch.candidates 记录筛选分项和淘汰原因。reviews_json 中的建议只能应用于对应版本和摘要。应用、撤销均以 ai_rewrite 留痕，drafts.quality.changed 表示需要重新复核。发布对照在 drafts.performance.metrics 保存千播涨粉和千播评论。
 
 R-279 至 R-282 复用 JSON 字段。`model_trace_json` 记录实际模型。`evidence_json` 保存本人原话的作品编号、原文区间和用途。`draft_json/reviews_json/attempts_json` 记录引用、核对与重试情况。`input_context.origin` 保留选题或复盘的服务端证据快照，`review_verification` 记录后续作品及是否采用。
 

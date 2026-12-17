@@ -39,7 +39,7 @@ import { DraftMetaForm } from './draft-meta-form'
 import { SaveStatus } from './draft-save-status'
 import { ErrorBoundary } from '@/components/ui/error-boundary'
 import { DraftAiStatus } from './draft-ai-status'
-import { GenerationRunPanels, type GenerationRun, type ReworkOptions } from './generation-run-panels'
+import { GenerationRunPanels, type GenerationRun, type ReviewEdit, type ReworkOptions } from './generation-run-panels'
 import { createAutoSaver, draftFingerprint, type AutoSaveStatus } from './autosave'
 import { clearLocalCopy, readLocalCopy, type LocalDraftCopy } from './local-copy'
 import { countNewRows, isNearBottom, maxRowId } from './discuss-follow'
@@ -175,6 +175,8 @@ export function DraftEditDrawer({
   const reviewedText = useRef('')
   const editorRef = useRef<Editor | null>(null)
   const [generationRun, setGenerationRun] = useState<GenerationRun | null>(null)
+  const [editing, setEditing] = useState(false)
+  const [editConflict, setEditConflict] = useState('')
   const [undo, setUndo] = useState<{ before: DraftEditState; after: DraftEditState } | null>(null)
   const working = generationRun?.draft_id === state.id && generating(generationRun)
   const discussing = debate?.state === 'running' || working
@@ -339,6 +341,8 @@ export function DraftEditDrawer({
   }, [open])
 
   const id = state.id
+  const changed = reviewedText.current !== JSON.stringify([state.title, state.cover_text, state.script])
+  const unsaved = !!(saving || finalizing || rollingBack || localCopy || !['idle', 'saved'].includes(autoStatus))
 
   /** R-206：滚到最新。`auto` 用于切进 tab（不能慢悠悠地滚，否则新留痕的入场动画又跑掉了） */
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
@@ -408,6 +412,7 @@ export function DraftEditDrawer({
     setLiveQuality(null)
     setGenerationRun(null)
     setUndo(null)
+    setEditConflict('')
     if (!open || !id) {
       setDiscussions([])
       setVersions([])
@@ -746,12 +751,57 @@ export function DraftEditDrawer({
     })
   }
 
+  async function reviewEdit(action: ReviewEdit) {
+    const run = generationRun
+    if (!run?.base_hash || run.base_version == null || run.draft_id !== id || editing || reworking || discussing || changed || unsaved || editConflict) return
+    if ('edit_index' in action ? !run.current || !run.can_apply_edit : action.undo_version_id !== run.undo_version_id) return
+    setEditing(true)
+    try {
+      const result = await apiJson<{ script: string; version: number; hash: string; quality_passed: false }>(`/api/drafts/${id}/review-edit`, {
+        method: 'POST',
+        body: JSON.stringify({ run_id: run.run_id, base_version: run.base_version, base_hash: run.base_hash, ...action })
+      })
+      onSaved()
+      if (latestRef.current.id !== id) return
+      if (latestRef.current !== state) {
+        setEditConflict('已保留你的手改。服务器另存了修订版本，请核对后再复核。')
+        return
+      }
+      const synced = { ...state, script: result.script }
+      reviewedText.current = JSON.stringify([synced.title, synced.cover_text, synced.script])
+      autoSaver.markSaved(synced)
+      setState(synced)
+      setUndo(null)
+      setGenerationRun({ ...run, current: false, quality_passed: false, can_apply_edit: false, undo_version_id: null,
+        base_hash: result.hash, base_version: result.version })
+      void apiJson<DraftVersion[]>(`/api/drafts/${id}/versions`).then(rows => {
+        if (latestRef.current.id === id) setVersions(rows)
+      }).catch(() => undefined)
+      const latest = await refreshGenerationRun(id)
+      if (latestRef.current.id !== id) return
+      if (!latest || latest.base_hash !== result.hash || latest.base_version !== result.version) {
+        setEditConflict('修订已保存，未能确认最新版本。请重新打开草稿核对。')
+      } else {
+        toast.success('edit_index' in action ? '已采用这处，建议仅复核当前稿' : '已撤销修订')
+      }
+    } catch (e) {
+      if (latestRef.current.id !== id) return
+      if ((e as { status?: number }).status === 409) setEditConflict('稿件或建议已有变化，未覆盖编辑器。请重新打开草稿核对。')
+      else toast.error((e as Error).message)
+    } finally {
+      setEditing(false)
+    }
+  }
+
   async function rework(angleId = '', options?: ReworkOptions) {
-    if (!id || reworking) return
+    if (!id || reworking || editing || editConflict) return
     setReworking(true)
     try {
-      await ensureSaved()
-      autoSaver.markSaved(state)
+      if (changed || unsaved || generationRun?.attempts?.composition_version !== 'R-284') {
+        await ensureSaved()
+        if (latestRef.current !== state) return
+        autoSaver.markSaved(state)
+      }
       await apiJson(`/api/drafts/${id}/rework`, { method: 'POST', body: JSON.stringify(options ?? (angleId ? { angle_id: angleId } : {})) })
       const reviewing = options && ('review_only' in options || ('retry' in options && generationRun?.stage === 'review'))
       toast.success(reviewing ? '已提交审稿' : '已提交重新生成')
@@ -932,7 +982,7 @@ export function DraftEditDrawer({
                 variant="ghost"
                 size="sm"
                 data-testid="draft-prompter"
-                disabled={!state.script.trim()}
+                disabled={editing || !state.script.trim()}
                 title={state.script.trim() ? '全屏提词 + 录像（先保存当前内容再进入）' : '正文为空，无法提词'}
                 onClick={() => void openPrompter()}
               >
@@ -1005,7 +1055,7 @@ export function DraftEditDrawer({
               </AnimatePresence>
             </div>
 
-            {!!id && checkInfo && !discussing && generationRun?.attempts?.composition_version !== 'R-283' && (
+            {!!id && checkInfo && !discussing && !['R-283', 'R-284'].includes(generationRun?.attempts?.composition_version ?? '') && (
               <motion.div
                 initial={{ opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -1034,12 +1084,16 @@ export function DraftEditDrawer({
               </motion.div>
             )}
 
+            {editConflict && <p role="alert" className="text-xs text-warning">{editConflict}</p>}
             {generationRun && (
               <GenerationRunPanels
                 key={generationRun.run_id}
                 run={generationRun}
                 script={state.script}
-                changed={reviewedText.current !== JSON.stringify([state.title, state.cover_text, state.script])}
+                changed={changed || !!editConflict}
+                unsaved={unsaved}
+                editing={editing}
+                onReviewEdit={action => void reviewEdit(action)}
                 onAngle={(angleId) => void rework(angleId)}
                 onRequest={(options) => void rework('', options)}
                 onLocate={locateIssue}
@@ -1050,7 +1104,7 @@ export function DraftEditDrawer({
                   setCheckInfo(null)
                   toast.success('已放入编辑器，请核对后复核当前稿')
                 }}
-                reworking={reworking || discussing}
+                reworking={reworking || discussing || !!editConflict}
               />
             )}
             {undo && state === undo.after && !discussing && (
@@ -1325,11 +1379,11 @@ export function DraftEditDrawer({
       </DrawerBody>
 
       <DrawerFooter>
-        <Button size="sm" onClick={save} disabled={saving}>
+        <Button size="sm" onClick={save} disabled={saving || editing}>
           {saving ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
           保存
         </Button>
-        <Button variant="secondary" size="sm" onClick={finalize} disabled={finalizing}>
+        <Button variant="secondary" size="sm" onClick={finalize} disabled={finalizing || editing}>
           {finalizing ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <BadgeCheck className="h-3.5 w-3.5" />}
           定稿
         </Button>

@@ -43,9 +43,6 @@ async def lifespan(app: FastAPI):
     from .services.pipeline import mark_stale_pipeline_runs_on_startup
 
     mark_stale_pipeline_runs_on_startup()  # R-133：流水线 running 卡死自愈
-    from .services.author_assets import maybe_rebuild_author_assets_on_startup
-
-    maybe_rebuild_author_assets_on_startup()
     setup_scheduler()
     start_inbox_watcher()
     # R-179：历史封面补缩略图（后台线程，幂等；首次约几分钟，之后秒过）

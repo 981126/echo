@@ -64,6 +64,8 @@ const METRIC_LABELS: Array<[string, string]> = [
   ['finish_5s_rate', '5 秒完播'],
   ['bounce_2s_rate', '2 秒跳出'],
   ['finish_rate', '完整完播'],
+  ['follower_per_1k', '千播涨粉'],
+  ['comments_per_1k', '千播评论'],
   ['avg_view_proportion', '平均播放占比']
 ]
 
@@ -81,11 +83,12 @@ function fmtTime(iso?: string | null): string {
   return `${date.getMonth() + 1}/${date.getDate()} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
 }
 
-export function PublishPanel({ draft, onChanged }: { draft: Draft; onChanged: () => void }) {
+export function PublishPanel({ draft, onChanged }: { draft: Pick<Draft, 'id' | 'post_id' | 'publish_platform' | 'performance'>; onChanged: () => void }) {
   const [candidates, setCandidates] = useState<Candidate[]>([])
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState<string>('')
   const [perf, setPerf] = useState<Performance | null>((draft.performance as Performance) || null)
+  const [postId, setPostId] = useState(draft.post_id)
   const [busy, setBusy] = useState(false)
   const [loadingList, setLoadingList] = useState(false)
 
@@ -104,9 +107,9 @@ export function PublishPanel({ draft, onChanged }: { draft: Draft; onChanged: ()
   }, [])
 
   useEffect(() => {
-    if (draft.post_id) return
+    if (postId) return
     void loadCandidates('')
-  }, [draft.post_id, loadCandidates])
+  }, [postId, loadCandidates])
 
   const bind = useCallback(async () => {
     if (!selected) return
@@ -117,6 +120,7 @@ export function PublishPanel({ draft, onChanged }: { draft: Draft; onChanged: ()
         body: JSON.stringify({ post_id: Number(selected) })
       })
       setPerf(data.performance)
+      setPostId(Number(selected))
       setSelected('')
       toast.success('已绑定作品，效果已回填')
       onChanged()
@@ -132,6 +136,7 @@ export function PublishPanel({ draft, onChanged }: { draft: Draft; onChanged: ()
     try {
       await apiJson(`/api/drafts/${draft.id}/publish`, { method: 'DELETE' })
       setPerf(null)
+      setPostId(undefined)
       toast.success('已解除绑定')
       onChanged()
     } catch (e) {
@@ -154,7 +159,7 @@ export function PublishPanel({ draft, onChanged }: { draft: Draft; onChanged: ()
     }
   }, [draft.id])
 
-  if (draft.post_id) {
+  if (postId) {
     const metrics = perf?.metrics || {}
     return (
       <section className="rounded-xl border border-border bg-muted/40 p-3">
@@ -162,7 +167,7 @@ export function PublishPanel({ draft, onChanged }: { draft: Draft; onChanged: ()
           <Link2 className="h-3.5 w-3.5 text-emerald-600" />
           <span className="font-medium">已绑定作品</span>
           <span className="truncate text-muted-foreground" title={perf?.post_title || ''}>
-            {perf?.post_title || `#${draft.post_id}`}
+            {perf?.post_title || `#${postId}`}
           </span>
           <span className="rounded-full bg-background px-2 py-0.5">{perf?.platform || draft.publish_platform || '—'}</span>
           {perf?.published_at && <span className="text-muted-foreground">{fmtTime(perf.published_at)}</span>}
@@ -178,16 +183,16 @@ export function PublishPanel({ draft, onChanged }: { draft: Draft; onChanged: ()
           <p className="mt-2 text-xs text-amber-700 dark:text-amber-300">该作品没有创作者数据，只有公开互动。</p>
         )}
         <div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-3">
-          {METRIC_LABELS.filter(([key]) => !(metrics[key]?.missing ?? true)).map(([key, label]) => (
+          {METRIC_LABELS.filter(([key]) => ['finish_5s_rate', 'finish_rate', 'follower_per_1k', 'comments_per_1k'].includes(key) || metrics[key]?.value != null).map(([key, label]) => (
             <div key={key} className="rounded-lg bg-background px-2 py-1.5 text-xs">
               <div className="flex items-baseline justify-between gap-1">
                 <span className="text-muted-foreground">{label}</span>
-                <span className="tnum font-medium">{fmt(metrics[key]?.value, metrics[key]?.unit)}</span>
+                <span className="tnum font-medium">{metrics[key]?.value == null ? '暂无数据' : fmt(metrics[key].value, metrics[key]?.unit)}</span>
               </div>
-              <div className="mt-0.5 text-[10px] text-muted-foreground">
+              {metrics[key]?.baseline != null && <div className="mt-0.5 text-[10px] text-muted-foreground">
                 你平时 {fmt(metrics[key]?.baseline, metrics[key]?.unit)}
                 {metrics[key]?.sample_count ? ` · 样本 ${metrics[key]?.sample_count} 条` : ''}
-              </div>
+              </div>}
             </div>
           ))}
         </div>
@@ -202,7 +207,9 @@ export function PublishPanel({ draft, onChanged }: { draft: Draft; onChanged: ()
                   <p className="mt-1 text-muted-foreground">
                     {s.in_final && s.in_video ? '定稿和成片均采用' : '待判断'} · {s.reason}
                     {s.start_ms != null && s.end_ms != null && ` · ${s.start_ms / 1000}–${s.end_ms / 1000} 秒`}
-                    {s.opening_percentile != null && ` · 五秒完播率位于第 ${fmt(s.opening_percentile)} 百分位`}
+                    {s.in_final && s.in_video && s.start_ms != null && s.start_ms >= 0 && s.end_ms != null && s.end_ms > s.start_ms &&
+                      s.end_ms <= 5000 && (metrics.finish_5s_rate?.sample_count ?? 0) >= 5 && s.opening_percentile != null &&
+                      ` · 这条作品的五秒完播率位于第 ${fmt(s.opening_percentile)} 百分位`}
                   </p>
                   {s.asset_ids.map(id => {
                     const history = perf.adoption?.opening_history?.[String(id)]

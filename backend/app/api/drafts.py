@@ -28,7 +28,8 @@ from ..services.draft_versions import (
     pure_manual_map,
     version_payload,
 )
-from ..services.generation_validators import invalidate_changed_quality
+from ..services.generation_validators import draft_hash, invalidate_changed_quality
+from ..services.review_edit import apply_edit
 from ..services.feedback import add_feedback
 from ..services.generation_pipeline import generation_run_payload
 from ..tasks import find_running_task, start_task
@@ -74,6 +75,21 @@ class ReworkIn(BaseModel):
     def validate_action(self) -> "ReworkIn":
         if sum([bool(self.angle_id), self.supplement is not None, self.retry, self.review_only]) > 1:
             raise ValueError("请一次选择一种操作")
+        return self
+
+
+class ReviewEditIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    run_id: int = Field(gt=0, le=2**63 - 1)
+    base_version: int = Field(gt=0)
+    base_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+    edit_index: int | None = Field(default=None, ge=0)
+    undo_version_id: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def one_action(self) -> "ReviewEditIn":
+        if (self.edit_index is None) == (self.undo_version_id is None):
+            raise ValueError("请选择一条审稿建议或撤销上一次采用")
         return self
 
 
@@ -195,6 +211,11 @@ def draft_rework(draft_id: int, payload: ReworkIn | None = None, db: Session = D
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"task_id": task_id, "run_id": run_id, "message": "已提交重新生成"}
+
+
+@router.post("/{draft_id}/review-edit", response_model=dict)
+def review_edit(draft_id: int, payload: ReviewEditIn, db: Session = Depends(get_db)) -> dict:
+    return apply_edit(db, draft_id, **payload.model_dump())
 
 
 @router.get("/{draft_id}/generation-runs/latest", response_model=dict)
@@ -486,9 +507,10 @@ def get_draft(draft_id: int, db: Session = Depends(get_db)):
 
 @router.patch("/{draft_id}", response_model=DraftOut)
 def update_draft(draft_id: int, payload: DraftUpdate, db: Session = Depends(get_db)):
-    draft = db.get(Draft, draft_id)
+    draft = db.get(Draft, draft_id, with_for_update=True, populate_existing=True)
     if draft is None:
         raise HTTPException(status_code=404, detail="草稿不存在")
+    before = draft_hash(draft)
     data = payload.model_dump(exclude_unset=True)
     if "platform_shells" in data:
         data["platform_shells"] = json.dumps(data["platform_shells"] or {}, ensure_ascii=False)
@@ -496,6 +518,8 @@ def update_draft(draft_id: int, payload: DraftUpdate, db: Session = Depends(get_
         data["tags"] = json.dumps(data["tags"] or [], ensure_ascii=False)
     for field, value in data.items():
         setattr(draft, field, value)
+    if before != draft_hash(draft):
+        draft.version += 1
     invalidate_changed_quality(draft)
     db.commit()
     db.refresh(draft)
@@ -564,7 +588,7 @@ def draft_versions(draft_id: int, db: Session = Depends(get_db)):
 @router.post("/{draft_id}/finalize", response_model=dict)
 def draft_finalize(draft_id: int, payload: FinalizeIn, db: Session = Depends(get_db)):
     """R-156：定稿——先保存当前编辑，再记一条版本（正文+标题+封面字+标签），并异步分析版本链偏好。"""
-    draft = db.get(Draft, draft_id)
+    draft = db.get(Draft, draft_id, with_for_update=True, populate_existing=True)
     if draft is None:
         raise HTTPException(status_code=404, detail="草稿不存在")
     if not (
@@ -575,11 +599,14 @@ def draft_finalize(draft_id: int, payload: FinalizeIn, db: Session = Depends(get
         or payload.video_id
     ):
         raise HTTPException(status_code=400, detail="草稿内容为空，未定稿")
+    before = draft_hash(draft)
     draft.title = payload.title
     draft.cover_text = payload.cover_text
     draft.script = payload.script
     draft.tags = json.dumps(payload.tags or [], ensure_ascii=False)
     draft.video_id = payload.video_id
+    if before != draft_hash(draft):
+        draft.version += 1
     invalidate_changed_quality(draft)
     db.commit()
     db.refresh(draft)
@@ -599,7 +626,7 @@ def draft_version_rollback(draft_id: int, version_id: int, db: Session = Depends
     版本链终点反映真实内容——否则差异分析/改稿样本会把 AI 讨论的产出错当「作者定稿」。
     若回退跨过了 AI 侧版本（= 否定了 AI 的产出），同时把最近讨论运行头回填 `reverted: true`。
     """
-    draft = db.get(Draft, draft_id)
+    draft = db.get(Draft, draft_id, with_for_update=True, populate_existing=True)
     if draft is None:
         raise HTTPException(status_code=404, detail="草稿不存在")
     ver = db.get(DraftVersion, version_id)
@@ -610,10 +637,13 @@ def draft_version_rollback(draft_id: int, version_id: int, db: Session = Depends
     crossed_ai = bool(
         prior and prior[-1].id > ver.id and (prior[-1].source or "") in AI_SOURCES
     )
+    before = draft_hash(draft)
     draft.title = ver.title or ""
     draft.cover_text = ver.cover_text or ""
     draft.script = ver.script or ""
     draft.tags = ver.tags or "[]"
+    if before != draft_hash(draft):
+        draft.version += 1
     invalidate_changed_quality(draft)
     db.commit()
     db.refresh(draft)

@@ -146,7 +146,7 @@ class _Responses:
     def __init__(self) -> None:
         self.calls: list[str] = []
         self.prompts: dict[str, str] = {}
-        self.pitch: dict[str, Any] = {"pitch": _PITCH}
+        self.pitch: dict[str, Any] = {"candidates": [{"stance": _PITCH}]}
         self.body = _SCRIPT
         self.fail_review = False
         self.review: dict[str, Any] = {
@@ -159,7 +159,7 @@ class _Responses:
             ],
             "watch": {
                 k: {"quote": v, "score": 4, "reason": "用岗位要求对照原稿，具体回答投递问题"}
-                for k, v in {"first5": "投简历一直被拒。", "hold": "先确定目标，再检查必要条件。",
+                for k, v in {"first5": "投简历一直被拒。", "hold": "对一遍。",
                              "follow": "和原稿对一遍", "response": "投简历一直被拒。"}.items()
             },
             "promise_quote": "投简历一直被拒。", "payoff_quote": "先确定目标，再检查必要条件。",
@@ -230,10 +230,10 @@ def test_pitch_spoken_review_protocol(db: Session, draft: Draft, responses: _Res
     assert not json.loads(run.blueprint_json) and not json.loads(run.angles_json)
     trace = json.loads(run.model_trace_json)
     assert {k: v["prompt_key"] for k, v in trace.items()} == {
-        "pitch": "creator_pitch", "writing": "creator_spoken", "review": "creator_check",
+        "pitch": "creator_decision", "writing": "creator_voice", "review": "creator_audit",
     }
     attempts = json.loads(run.attempts_json)
-    assert attempts["composition_version"] == "R-283"
+    assert attempts["composition_version"] == "R-284"
     assert not {"angles", "blueprint"}.intersection(attempts["stages"])
     assert attempts["stages"]["opening_check"]["preview"]["text"].startswith("投简历")
     pitch = json.loads(run.evidence_json)["pitch"]
@@ -414,7 +414,7 @@ def test_rework_sends_old_wording_only_to_writer_and_shares_original_voice(
     writing, review = responses.prompts["writing"], responses.prompts["review"]
     assert "旧稿待改。" in writing and "旧稿待改。" not in review
     assert "本题口播提醒" not in writing
-    assert original in writing and original in review
+    assert original in writing and original in review and original in responses.prompts["pitch"]
 
 
 def test_verified_experience_can_be_quoted_only_once(
@@ -744,13 +744,57 @@ def test_programmatic_style_assets_have_real_multi_document_evidence(db):
 def test_pitch_question_must_be_answered_in_the_script(
     db: Session, draft: Draft, responses: _Responses, has_answer: bool,
 ) -> None:
-    responses.pitch.update(question="究竟先看什么？", answer="确认目标和必要条件。")
+    candidate = responses.pitch["candidates"][0]
+    candidate.update(question="究竟先看什么？", answer="确认目标和必要条件。")
     responses.review["answer_quote"] = "先确定目标，再检查必要条件。" if has_answer else "究竟先看什么？"
     run = _run(db, draft)
     result = pipeline.run_generation_pipeline(db, run, draft)
-    assert responses.pitch["answer"] in responses.prompts["writing"]
-    assert responses.pitch["question"] in responses.prompts["review"]
-    assert responses.pitch["answer"] not in responses.prompts["review"]
+    assert candidate["answer"] in responses.prompts["writing"]
+    assert candidate["question"] in responses.prompts["review"]
+    assert candidate["answer"] not in responses.prompts["review"]
     assert result["status"] == ("succeeded" if has_answer else "needs_review")
     if not has_answer:
         assert "追问" in result["message"]
+
+
+def test_published_snapshot_preserves_related_author_edit(db: Session, draft: Draft) -> None:
+    from app.models.draft_version import DraftVersion
+    from app.services.creator_voice import matching_edit
+
+    draft.status = "done"
+    draft.script = "做完自我介绍，别急着停。"
+    db.add_all([DraftVersion(draft_id=draft.id, script="自我介绍要全面。", source="ai_generate"),
+                DraftVersion(draft_id=draft.id, script=draft.script, source="manual"),
+                DraftVersion(draft_id=draft.id, script=draft.script, source="manual", note="发布时快照")])
+    db.commit()
+    assert draft.creator_id
+    result = matching_edit(db, draft.creator_id, 0, "面试自我介绍")
+    assert result and result["after"] == draft.script and result["before"] == "自我介绍要全面。"
+    assert not matching_edit(db, draft.creator_id, 0, "旅行时如何收纳")
+    db.add(DraftVersion(draft_id=draft.id, script=draft.script, source="ai_rewrite", note="采用审稿建议"))
+    db.commit()
+    assert not matching_edit(db, draft.creator_id, 0, "面试自我介绍")
+
+
+def test_postgres_rebuild_keeps_evidence_on_error(db: Session) -> None:
+    from app.services.author_assets import rebuild_author_assets
+
+    owner = _owner(db)
+    first = _video(db, owner, "工作中别急着辩解。", "前一篇")
+    second = _video(db, owner, "我当时没说话。", "后一篇")
+    first.status = second.status = "published"
+    kept = _asset(db, owner, first, "别急着辩解", "别急着辩解。")
+    db.commit()
+    second_id = second.id
+
+    class Client:
+        def chat_json(self, messages: list[dict[str, Any]], **kwargs: Any) -> dict:
+            if "别急着辩解" in messages[-1]["content"]:
+                raise TimeoutError("模拟超时")
+            return {"assets": [{"asset_kind": "experience", "content": "没说话",
+                                "evidence": [{"video_id": second_id, "quote": "我当时没说话。"}]}]}
+
+    result = rebuild_author_assets(db, owner.id, llm=Client())
+    db.refresh(kept)
+    assert (result["succeeded"], result["failed"], result["retained"]) == (1, 1, 1)
+    assert kept.status == "active"

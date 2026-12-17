@@ -18,10 +18,12 @@ from .author_assets import _cosine, retrieve_author_assets
 from .evidence import gather_online_cached, mark_logs_used, public_items
 from .llm import LLMError
 from .opening_checks import evaluate_opening, opening_pace, opening_preview
-from .author_samples import bigrams, collect_samples, near_duplicate, published_texts
+from .author_samples import bigrams, near_duplicate, published_texts
 from .creator_script import REVIEW_CONTRACT
 from .script_references import script_references
-from .author_style import _avoid_words
+from .author_style import _avoid_words, _style_anchor_ids
+from .creator_voice import adopted_videos, build_task, choose_pitch, matching_edit, select_voice, writing_message
+from .review_edit import edit_state
 from .generation_validators import (
     GenerationValidationError,
     compute_quality_passed,
@@ -230,7 +232,7 @@ def _call_model(
     if stage == "writing":
         data = _spoken_response(client.chat(messages, temperature=0.85, max_tokens=budget))
     elif stage == "pitch":
-        data = client.chat_json(messages, temperature=0.8, max_tokens=min(budget, 480), require=())
+        data = client.chat_json(messages, temperature=0.8, max_tokens=min(budget, 1200), require=())
     else:
         data = client.chat_json(messages, temperature=0.35, max_tokens=budget,
                                 require=("logic_passed", "attraction_score", "author_score"))
@@ -354,7 +356,7 @@ def _verified_writer(db: Session, run: GenerationRun) -> GenerationRun | None:
         stage = attempts["stages"].get("writing", {})
         if stage.get("status") != "completed" or not current.final_script_hash:
             return None
-        if attempts.get("composition_version") != "R-283" and (
+        if attempts.get("composition_version") not in ("R-283", "R-284") and (
             not json_dict(current.blueprint_json) or not json_dict(current.selected_angle_json)
         ):
             return None
@@ -399,15 +401,23 @@ def run_generation_pipeline(
     attempts = _attempts(run)
     attempts["pipeline_version"] = "R-280"
     attempts["watch_version"] = 1
-    attempts["composition_version"] = "R-283"
+    legacy_review = bool(prior and _attempts(prior).get("composition_version") == "R-283" and
+                         (inputs.get("review_only") or (inputs.get("retry") and prior.stage == "review")))
+    attempts["composition_version"] = "R-283" if legacy_review else "R-284"
     _save_attempts(db, run, attempts)
     persona = _persona(db, run.creator_id, retrieval_query)
     corpus = published_texts(db, run.creator_id)
     pace = opening_pace(corpus)
-    context = collect_samples(db, run.creator_id, retrieval_query, draft_id=draft.id, corpus=corpus)
-    references = script_references(db, run.creator_id, run.topic, corpus)
-    voices = _voice_samples(context["samples"], references)
-    context["samples"] = [r for r in voices if r in context["samples"]]
+    forbidden = [w for w in persona["redlines"] if w]
+    usable = [(v, t) for v, t in corpus if not any(w in t for w in forbidden)]
+    subject = " ".join(s for s in (run.topic, requested_angle) if s)
+    references = script_references(db, run.creator_id, subject, usable)
+    priorities = adopted_videos(db, run.creator_id, usable)
+    context = select_voice(subject, usable, references, adopted=priorities, anchors=_style_anchor_ids(db))
+    if requested_angle and context["limitations"]:
+        context = select_voice(run.topic, usable, references, adopted=priorities, anchors=_style_anchor_ids(db))
+    pair = matching_edit(db, run.creator_id, draft.id, subject)
+    context["edit_pair"] = pair if pair and not any(w in pair["before"] + pair["after"] for w in forbidden) else None
     context["references"] = references
     sample_texts = [row["quote"] for row in context["samples"] + references]
     old = json_dict(prior.evidence_json) if prior else {}
@@ -418,7 +428,14 @@ def run_generation_pipeline(
     if reuse:
         required.update(a["id"] for a in old.get("author_assets", []))
     assets = retrieve_author_assets(db, run.creator_id, retrieval_query, samples=context["samples"],
-                                    focus=run.topic, required_ids=required)
+                                    focus=subject, required_ids=required)
+    assets = [a for a in assets if not any(w in _dump(a) for w in forbidden)]
+    dimensions = context["voice"]["dimensions"]
+    for kind, label in (("viewpoint", "立场"), ("experience", "本人经历")):
+        match = next((a for a in assets if a["kind"] == kind and a["evidence_refs"]), None)
+        if match:
+            dimensions.append({"label": label, "source_id": f"asset:{match['id']}",
+                               "quote": match["evidence_refs"][0]["quote"], "purpose": "已核对原文"})
     online = old.get("online_sources", []) if selected or inputs.get("review_only") or inputs.get("retry") else []
     if not online and requires_external_facts(query, inputs.get("query_source", "")) and not reuse:
         raw = gather_online_cached(db, run.topic, material=query, draft_id=draft.id,
@@ -442,21 +459,14 @@ def run_generation_pipeline(
         task["作者指定备选"] = {k: selected.get(k) for k in ("title", "promise", "audience", "reasoning")}
     if not any(a["kind"] == "experience" for a in sources) and not supplement:
         task["经历边界"] = "没有本人亲历可用。不讲本人往事，假设演示要让人一听就知道。"
-    task = {k: v for k, v in task.items() if v}
-    # 构思只取题面、立场和证据，不向它重复发送全部风格样本。
-    brief = _dump({**task, "本人已确认人设及禁区": {
-        "tags": [tag["label"] for tag in persona["tags"]], "redlines": persona["redlines"],
-    }}) + "\n" + PITCH_CONTRACT
-    task["本人原话（仅学表达）"] = [r["quote"] for r in voices]
+    task = build_task(task, context, pace[0])
     review_context = _dump(task)
     if inputs.get("rework"):
         task["本次回炉"] = inputs["rework"]
-    if context.get("edit_pair"):
-        task["本人改稿示例"] = context["edit_pair"]
-    task["五秒估读"] = f"约{pace[0]}个有效字，第一口气就说到观众关心的事。"
-    message = _dump(task)
-    signature = script_hash(message + brief + get_prompt("creator_spoken", db) + get_prompt("creator_pitch", db))
-    _complete_stage(db, run, "assets", {"input_hash": signature, "asset_count": len(assets), "sample_count": len(voices)})
+    brief = _dump(task)
+    signature = script_hash(brief + get_prompt("creator_voice", db) + get_prompt("creator_decision", db))
+    _complete_stage(db, run, "assets", {"input_hash": signature, "asset_count": len(assets),
+                                       "sample_count": len(context["samples"])})
     data: dict[str, Any] = {}
 
     def finish(status: str, error: str = "") -> dict[str, Any]:
@@ -514,31 +524,28 @@ def run_generation_pipeline(
                 pitch = {"text": requested_angle, "source": "selected" if selected else "origin"}
             else:
                 _set_stage(db, run, "pitch", "正在找出观众最想追问的细节…")
-                plan = _call_model(db, run, client=writer, stage="pitch", prompt_key="creator_pitch", user=brief)
+                plan = _call_model(db, run, client=writer, stage="pitch", prompt_key="creator_decision", user=brief)
                 questions = plan.get("questions")
                 if isinstance(questions, list) and questions and isinstance(questions[0], str) and questions[0].strip():
                     evidence["questions"] = [questions[0].strip()]
                     run.evidence_json = _dump(evidence)
                     return finish("needs_input", questions[0].strip())
-                if not isinstance(plan.get("pitch"), str) or not plan["pitch"].strip():
-                    raise LLMError("没有收到有效的构思，请重试")
-                pitch = {"text": plan["pitch"].strip(), "source": "model"}
-                for key in ("question", "answer"):
-                    if isinstance(plan.get(key), str) and plan[key].strip():
-                        pitch[key] = plan[key].strip()
-                _complete_stage(db, run, "pitch")
+                pitch, ranking = choose_pitch(plan, task)
+                _complete_stage(db, run, "pitch", {"candidates": ranking})
+                if pitch["source"] == "fallback":
+                    evidence["limitations"].append("没有可用的构思，按题面和已核实依据直接写作")
+                    if context["voice"]["mode"] == "亲历" and task.get("经历边界"):
+                        evidence["questions"] = ["这件事里你亲自做过的关键选择是什么？"]
+                        run.evidence_json = _dump(evidence)
+                        return finish("needs_input", evidence["questions"][0])
             evidence["pitch"] = pitch
             run.evidence_json = _dump(evidence)
             _set_stage(db, run, "writing", "正在写可直接录制的口播…")
             attempts = _attempts(run)
             attempts["write_count"] += 1
             _save_attempts(db, run, attempts)
-            writing = message
-            if not requested_angle:
-                writing += "\n本次构思（仅供创作，不能证明事实）\n" + _dump(pitch)
-                if pitch.get("question"):
-                    writing += "\n从刚才那件事里最有劲的一句开口。不要绕回通用道理。请把追问真正答完，听众要能用你的回答解决这件小事。别在最想听答案的地方切走，也不要把问答标签念出来。"
-            composed = _call_model(db, run, client=writer, stage="writing", prompt_key="creator_spoken", user=writing)
+            composed = _call_model(db, run, client=writer, stage="writing", prompt_key="creator_voice",
+                                   user=writing_message(task, pitch))
             if composed.get("questions"):
                 evidence["questions"] = composed["questions"]
                 run.evidence_json = _dump(evidence)
@@ -559,10 +566,14 @@ def run_generation_pipeline(
         _save_attempts(db, run, attempts)
         review_task = ("先单看五秒估读原文\n" + preview["text"] + "\n完整成稿\n" + _dump(data)
                        + "\n原任务与依据\n" + review_context + "\n" + REVIEW_CONTRACT + "\n" + CLAIMS_CONTRACT)
+        if not legacy_review:
+            review_task += ("\nclaims 仅登记确需核实的作者亲历、外部事实、数字和因果。无需逐句登记观点、建议和假设台词。"
+                            "每一条逐字引文是正文中连续且唯一的短语，不合并跨行内容。"
+                            "先定位 hold 引文，再从它之后取 payoff_quote。")
         question = (evidence.get("pitch") or {}).get("question")
         if question:
             review_task += "\n关键追问：" + question + "\n如有关键追问，请用 answer_quote 逐字摘出正文实际回答它的原句。仅仅把问题再问一次，或说自己会处理，都算没有回答，填空串并说明哪里缺了一步。"
-        raw_review = _call_model(db, run, client=reviewer, stage="review", prompt_key="creator_check", user=review_task)
+        raw_review = _call_model(db, run, client=reviewer, stage="review", prompt_key="creator_check" if legacy_review else "creator_audit", user=review_task)
         review = _review_shape(raw_review, run.final_script_hash, body)
         if not inputs.get("review_only"):
             for field, limit in (("title", 255), ("cover_text", 100)):
@@ -580,7 +591,8 @@ def run_generation_pipeline(
                            and all(isinstance(x.get(k), str) and x[k].strip() for k in ("quote", "replacement", "reason"))
                            and body.count(x["quote"]) == 1
                            and set(extract_numbers(x["replacement"])) <= set(extract_numbers(x["quote"]))
-                           and not any(word and word in x["replacement"] for word in persona["redlines"])]
+                           and x["quote"] != x["replacement"]
+                           and not any(word and word in x["replacement"] for word in persona["redlines"])][:2]
         run.reviews_json = _dump([review])
         run.draft_json = _dump(data)
         if not isinstance(claims, list):
@@ -607,7 +619,7 @@ def run_generation_pipeline(
         _complete_stage(db, run, "opening_check", {**opening, "rewritten": False})
         if not opening["passed"]:
             raise GenerationValidationError("；".join(item["detail"] for item in opening["issues"]))
-        issue = watch_problem(review, body.strip(), preview["text"])
+        issue = watch_problem(review, body.strip(), preview["text"], ordered=not legacy_review)
         if issue:
             return finish("needs_review", issue)
         if question:
@@ -710,7 +722,11 @@ def generation_run_payload(run: GenerationRun, draft: Draft | None = None) -> di
         current = content_hash(data.get("title"), data.get("cover_text"), data["script"]) == draft_hash(draft)
     candidate = (data if draft and data.get("script") and run.status in ("failed", "needs_review")
                  and content_hash(data.get("title"), data.get("cover_text"), data["script"]) != draft_hash(draft) else None)
+    edit = edit_state(db, run, draft) if db and draft else {}
+    if edit.pop("edited", False):
+        current, candidate = False, None
     return {
+        **edit,
         "origin": json_dict(run.input_context).get("origin"),
         "candidate": candidate,
         "current": current,
@@ -726,6 +742,7 @@ def generation_run_payload(run: GenerationRun, draft: Draft | None = None) -> di
         "angles": json_list(run.angles_json),
         "blueprint": json_dict(run.blueprint_json),
         "evidence": {
+            "voice": evidence.get("voice") or {},
             "pitch": evidence.get("pitch") or {},
             "author_assets": evidence.get("author_assets") or [],
             "online_sources": evidence.get("online_sources") or [],

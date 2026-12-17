@@ -21,6 +21,58 @@ function run(patch: Partial<GenerationRun> = {}): GenerationRun {
 }
 
 describe('GenerationRunPanels', () => {
+  it('keeps the new pitch, source and correction together in one closed evidence panel', () => {
+    const item = run({
+      attempts: { composition_version: 'R-284' }, angles: [], selected_angle: undefined,
+      evidence: {
+        pitch: { source: 'model', text: '带着面试官追问', audience: '只会自报姓名', stance: '主动选方向',
+          opening: '为什么老问你不擅长的？', development: '说一句可以追问的话', payoff: '把话题引回来' },
+        voice: { mode: '实用', dimensions: [
+          { label: '判断过程', source_id: 'video:19', quote: '要想办法引导。', purpose: '比较被动和主动' },
+          { label: '本人经历', source_id: '', quote: '', purpose: '无证据' }
+        ] },
+        edit_pair: { before: '旧口吻', after: '本人改句' }
+      }
+    })
+    render(<GenerationRunPanels run={item} onAngle={vi.fn()} reworking={false} />)
+    const panel = screen.getByText(/创作依据/).closest('details')
+    expect(panel).not.toHaveAttribute('open')
+    fireEvent.click(screen.getByText(/创作依据/))
+    expect(panel).toHaveAttribute('open')
+    for (const text of ['只会自报姓名', '主动选方向', '为什么老问你不擅长的？', '说一句可以追问的话', '把话题引回来',
+      '判断过程', '要想办法引导。', '比较被动和主动', '旧口吻', '本人改句']) {
+      expect(panel).toHaveTextContent(text)
+    }
+    expect(panel).not.toHaveTextContent('无证据')
+    expect(screen.queryByText(/本次没有使用作者资产|缺少本人依据/)).not.toBeInTheDocument()
+  })
+
+  it('never uses local replacement on R-284, even for missing metadata or stale, ambiguous text', () => {
+    const item = run({ attempts: { composition_version: 'R-284' }, review: { executed: true,
+      edits: [{ quote: '原句', replacement: '新句', reason: '说清楚' }] }, can_apply_edit: true, current: true })
+    const props = { run: item, script: '原句', onAngle: vi.fn(), onApply: vi.fn(), onReviewEdit: vi.fn(), reworking: false }
+    const { rerender } = render(<GenerationRunPanels {...props} />)
+    expect(screen.getByText(/缺少本人依据/)).toBeInTheDocument()
+    expect(screen.queryByText(/仅替换这句|采用这处/)).not.toBeInTheDocument()
+    const valid = { ...item, base_hash: 'abc', base_version: 3 }
+    rerender(<GenerationRunPanels {...props} run={valid} unsaved />)
+    expect(screen.queryByText(/仅替换这句|采用这处/)).not.toBeInTheDocument()
+    rerender(<GenerationRunPanels {...props} run={valid} script="原句原句" />)
+    expect(screen.queryByText(/仅替换这句|采用这处/)).not.toBeInTheDocument()
+    rerender(<GenerationRunPanels {...props} run={valid} changed />)
+    expect(screen.queryByText(/仅替换这句|采用这处/)).not.toBeInTheDocument()
+  })
+
+  it('shows the actual lines fulfilling the agreed angle and experiment, never a missing line', () => {
+    const item = run({ attempts: { composition_version: 'R-284' }, review: {
+      executed: true, angle_quote: '从那张单子讲起。', experiment_quote: '上面是谁签的字？', answer_quote: '稿中不存在的回答'
+    } })
+    render(<GenerationRunPanels run={item} script="从那张单子讲起。上面是谁签的字？" onAngle={vi.fn()} reworking={false} />)
+    expect(screen.getByText(/指定讲法.*从那张单子讲起/)).toBeInTheDocument()
+    expect(screen.getByText(/实验.*上面是谁签的字/)).toBeInTheDocument()
+    expect(screen.queryByText(/稿中不存在的回答/)).not.toBeInTheDocument()
+  })
+
   it('shows only real creative material and scores for a spoken draft', () => {
     const item = run({
       attempts: { composition_version: 'R-283' },

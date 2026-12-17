@@ -30,6 +30,7 @@ import { Select, SelectValue, SelectTrigger, SelectContent, SelectItem } from '@
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { toast } from '@/components/ui/toaster'
+import { AssetRecovery } from './asset-recovery'
 
 interface PersonaTag {
   id: number
@@ -424,6 +425,8 @@ export default function PersonaPage() {
           推倒重建（四层）
         </Button>
       </motion.div>
+
+      <AssetRecovery />
 
       {/* 增量校验 */}
       <motion.div variants={itemVariants}>

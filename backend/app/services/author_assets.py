@@ -9,11 +9,13 @@ import re
 from collections import Counter
 from typing import Any, Iterable
 
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy import or_
+from sqlalchemy.orm import Session, contains_eager, selectinload
 
 from ..core.retrieval import TfidfIndex, tokenize
 from ..core.timeutil import now as _app_now
 from ..models.author_generation import AuthorAsset
+from ..models.platform import Creator, CreatorAccount, PlatformPost
 from ..models.video import Transcript, Video
 from . import llm_router
 from .generation_validators import json_dict, json_list
@@ -38,7 +40,25 @@ def transcript_text(video: Video) -> str:
     transcript = video.transcript
     if transcript is None:
         return ""
-    return (transcript.corrected_text or transcript.transcript_text or "").strip()
+    return (transcript.corrected_text or "").strip() or (transcript.transcript_text or "").strip()
+
+
+def source_videos(
+    db: Session, creator_id: int, ids: Iterable[int] | None = None, *, lock: bool = False, published: bool = True,
+) -> list[Video]:
+    """一次读取作品及其有效转写。写回时一起锁定，避免使用模型调用前的旧文本。"""
+    query = (db.query(Video).join(Transcript).options(contains_eager(Video.transcript))
+             .filter(Video.creator_id == creator_id, Video.is_ad.is_(False), Transcript.asr_provider != "mock"))
+    if ids is not None:
+        query = query.filter(Video.id.in_(list(ids)))
+    if published:
+        linked = (db.query(PlatformPost.local_video_id).join(CreatorAccount)
+                  .filter(CreatorAccount.creator_id == creator_id, CreatorAccount.enabled.is_(True),
+                          PlatformPost.is_ad.is_(False)))
+        query = query.filter(or_(Video.status == "published", Video.published_at.isnot(None), Video.id.in_(linked)))
+    if lock:
+        query = query.with_for_update()
+    return [v for v in query.order_by(Video.id).populate_existing().all() if transcript_text(v)]
 
 
 def content_hash(creator_id: int, asset_kind: str, content: str) -> str:
@@ -64,18 +84,23 @@ def resolve_evidence(
     for item in raw:
         if not isinstance(item, dict):
             continue
-        try:
-            video_id = int(item.get("video_id") or 0)
-        except (TypeError, ValueError):
+        video_id = item.get("video_id")
+        if isinstance(video_id, str) and video_id.isdecimal() and len(video_id) < 20:
+            video_id = int(video_id)
+        if type(video_id) is not int or not isinstance(item.get("quote"), str):
             continue
         pair = transcripts.get(video_id)
         quote = str(item.get("quote") or "").strip()
         if pair is None or not quote:
             continue
         transcript, text = pair
-        start = text.find(quote)
-        if start < 0:
+        if "transcript_id" in item and (type(item["transcript_id"]) is not int or item["transcript_id"] != transcript.id):
             continue
+        start, end = item.get("start_char"), item.get("end_char")
+        if not (type(start) is int and type(end) is int and 0 <= start < end <= len(text) and text[start:end] == quote):
+            start = text.find(quote)
+            if start < 0 or text.find(quote, start + 1) >= 0:
+                continue
         resolved.append(
             {
                 "video_id": video_id,
@@ -94,15 +119,8 @@ def validate_asset_evidence(db: Session, asset: AuthorAsset) -> bool:
         return False
     video_refs = [ref for ref in refs if isinstance(ref, dict) and ref.get("video_id")]
     other_refs = [ref for ref in refs if ref not in video_refs]
-    video_ids = [ref.get("video_id") for ref in video_refs]
-    rows = (
-        db.query(Video)
-        .options(selectinload(Video.transcript))
-        .filter(Video.id.in_(video_ids), Video.creator_id == asset.creator_id, Video.is_ad.is_(False))
-        .all()
-        if video_ids
-        else []
-    )
+    video_ids = [ref["video_id"] for ref in video_refs if type(ref["video_id"]) is int]
+    rows = source_videos(db, asset.creator_id, video_ids, published=False) if video_ids else []
     transcripts = _transcript_map(rows)
     if len(resolve_evidence(video_refs, transcripts)) != len(video_refs):
         return False
@@ -154,8 +172,12 @@ def upsert_asset(
             AuthorAsset.asset_kind == asset_kind,
             AuthorAsset.content_hash == digest,
         )
+        .with_for_update()
+        .populate_existing()
         .first()
     )
+    if row is not None and row.status == "archived":
+        return row
     if row is None:
         row = AuthorAsset(
             creator_id=creator_id,
@@ -168,12 +190,56 @@ def upsert_asset(
         db.add(row)
     old_refs = json_list(row.evidence_refs)
     merged = old_refs + [ref for ref in evidence_refs if ref not in old_refs]
-    row.context_json = json.dumps(context, ensure_ascii=False)
+    recovery = json_dict(row.context_json).get("recovery")
+    row.context_json = json.dumps({**context, **({"recovery": recovery} if recovery else {})}, ensure_ascii=False)
     row.evidence_refs = json.dumps(merged, ensure_ascii=False)
     row.quality_score = max(float(row.quality_score or 0), quality_score)
     row.status = status if row.status != "active" or status == "archived" else "active"
     row.updated_at = _app_now()
     return row
+
+
+def covered_video_ids(db: Session, creator_id: int, videos: list[Video]) -> set[int]:
+    transcripts = _transcript_map(videos)
+    rows = db.query(AuthorAsset).filter(
+        AuthorAsset.creator_id == creator_id, AuthorAsset.status == "active", AuthorAsset.asset_kind.in_(TOPIC_KINDS),
+    ).populate_existing()
+    covered: set[int] = set()
+    for asset in rows:
+        refs = json_list(asset.evidence_refs)
+        checked = resolve_evidence(refs, transcripts)
+        if not checked:
+            continue
+        if len(checked) != len(refs) and not validate_asset_evidence(db, asset):
+            continue
+        covered.update(ref["video_id"] for ref in checked)
+    return covered
+
+
+def _clean_video_refs(db: Session, creator_id: int, video: Video) -> None:
+    """成功提取后只处理本篇机器引用，保留未重新抽中的有效原话及其它篇。"""
+    transcripts = _transcript_map([video])
+    rows = db.query(AuthorAsset).filter(
+        AuthorAsset.creator_id == creator_id, AuthorAsset.source_kind.in_(["asr", "published"]),
+        AuthorAsset.status.in_(["candidate", "active"]),
+    ).order_by(AuthorAsset.id).with_for_update().populate_existing().all()
+    for row in rows:
+        old = json_list(row.evidence_refs)
+        kept: list[Any] = []
+        for ref in old:
+            if isinstance(ref, dict) and ref.get("video_id") == video.id:
+                kept.extend(r for r in resolve_evidence([ref], transcripts) if r not in kept)
+            else:
+                kept.append(ref)
+        if kept != old:
+            row.evidence_refs = json.dumps(kept, ensure_ascii=False)
+            if not kept:
+                row.status = "superseded"
+
+
+def _source_snapshot(videos: list[Video]) -> dict[int, tuple[Any, ...]]:
+    return {v.id: (v.creator_id, v.title, v.status, v.transcript.id, transcript_text(v))
+            for v in videos if v.transcript}
 
 
 def extract_assets_from_videos(
@@ -182,19 +248,25 @@ def extract_assets_from_videos(
     *,
     llm: Any | None = None,
     aggregate: bool = False,
+    published_only: bool = False,
 ) -> dict[str, int]:
-    usable = [video for video in videos if not video.is_ad and transcript_text(video)]
+    stats = {"created": 0, "rejected": 0}
+    usable = [v for v in videos if not v.is_ad and v.transcript and v.transcript.asr_provider != "mock" and transcript_text(v)]
     if not usable:
-        return {"created": 0, "rejected": 0}
+        return stats
+    creator_id = usable[0].creator_id
+    if not creator_id or any(v.creator_id != creator_id for v in usable):
+        raise ValueError("素材来源不属于同一作者")
+    if not db.query(Creator.id).filter(Creator.id == creator_id, Creator.kind == "owner").first():
+        raise ValueError("素材来源不属于主博主")
+    before = _source_snapshot(usable)
     client = llm or llm_router.primary_llm(db, "persona_updates")
-    transcripts = _transcript_map(usable)
-    source = "\n\n".join(
-        f"【video_id={video.id}｜标题={video.title or '无题'}】\n{transcript_text(video)}"
-        for video in usable
-    )
+    system = get_prompt("author_asset_extract", db)
+    source = "\n\n".join(f"【video_id={v.id}｜标题={v.title or '无题'}】\n{transcript_text(v)}" for v in usable)
+    db.commit()  # 等待模型时不占事务，写入前重新读取并锁定实际引用的来源。
     data = client.chat_json(
         [
-            {"role": "system", "content": get_prompt("author_asset_extract", db)},
+            {"role": "system", "content": system},
             {
                 "role": "user",
                 "content": ("请聚合多篇资产，结构与表达必须引用至少两篇。" if aggregate else "请逐篇提取这篇原文的资产。")
@@ -204,42 +276,52 @@ def extract_assets_from_videos(
         ],
         temperature=0.2,
         max_tokens=8000,
-        require=("assets",),
+        require=(),
     )
-    stats = {"created": 0, "rejected": 0}
-    for item in data.get("assets") or []:
-        if not isinstance(item, dict):
-            stats["rejected"] += 1
-            continue
-        kind = str(item.get("asset_kind") or "").strip()
-        content = str(item.get("content") or "").strip()
-        refs = resolve_evidence(item.get("evidence"), transcripts)
-        distinct_videos = {ref["video_id"] for ref in refs}
-        valid = bool(kind in ASSET_KINDS and content and refs)
-        if aggregate and kind in {"structure", "expression"} and len(distinct_videos) < 2:
-            valid = False
-        if not valid:
-            stats["rejected"] += 1
-            continue
-        raw_context = item.get("context")
-        context: dict[str, Any] = raw_context if isinstance(raw_context, dict) else {}
-        status = "active" if kind in TOPIC_KINDS or aggregate else "candidate"
-        source_id = f"video:{usable[0].id}" if len(usable) == 1 else ""
-        published = all(video.status == "published" for video in usable)
-        upsert_asset(
-            db,
-            creator_id=usable[0].creator_id or 0,
-            asset_kind=kind,
-            source_kind="published" if published else "asr",
-            source_id=source_id,
-            content=content,
-            context=context,
-            evidence_refs=refs,
-            status=status,
-            quality_score=(1.0 if published else 0.8) if len(refs) == 1 else 1.0,
-        )
-        stats["created"] += 1
-    db.commit()
+    items = data.get("assets") if isinstance(data, dict) else None
+    if not isinstance(items, list) or not items:
+        return stats
+    try:
+        owner = db.query(Creator.id).filter(Creator.id == creator_id, Creator.kind == "owner").with_for_update().first()
+        current = source_videos(db, creator_id, before, lock=True, published=published_only)
+        if not owner or before != _source_snapshot(current):
+            raise ValueError("作者或转写来源已变化，请重新提取")
+        transcripts = _transcript_map(current)
+        published = published_only or all(video.status == "published" for video in current)
+        for item in items:
+            if not isinstance(item, dict):
+                stats["rejected"] += 1
+                continue
+            kind = str(item.get("asset_kind") or "").strip()
+            content = item.get("content")
+            evidence = item.get("evidence")
+            refs = resolve_evidence(evidence, transcripts)
+            if (
+                kind not in ASSET_KINDS or not isinstance(content, str) or not content.strip()
+                or not refs or not isinstance(evidence, list) or len(refs) != len(evidence)
+                or (aggregate and kind not in TOPIC_KINDS and len({ref["video_id"] for ref in refs}) < 2)
+            ):
+                stats["rejected"] += 1
+                continue
+            context = item.get("context")
+            row = upsert_asset(
+                db, creator_id=creator_id, asset_kind=kind, source_kind="published" if published else "asr",
+                source_id=f"video:{current[0].id}" if len(current) == 1 else "", content=content,
+                context=context if isinstance(context, dict) else {}, evidence_refs=refs,
+                status="active" if kind in TOPIC_KINDS or aggregate else "candidate",
+                quality_score=1.0 if published or len(refs) > 1 else 0.8,
+            )
+            stats["rejected" if row.status == "archived" else "created"] += 1
+            db.flush()
+        if not stats["created"]:
+            db.rollback()
+            return stats
+        if len(current) == 1 and not aggregate:
+            _clean_video_refs(db, creator_id, current[0])
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return stats
 
 
@@ -252,51 +334,46 @@ def rebuild_author_assets(
 ) -> dict[str, Any]:
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    from ..db import SessionLocal
-
-    videos = (
-        db.query(Video)
-        .options(selectinload(Video.transcript))
-        .filter(Video.creator_id == creator_id, Video.is_ad.is_(False))
-        .order_by(Video.id)
-        .all()
-    )
-    usable = [video for video in videos if transcript_text(video)]
-    db.query(AuthorAsset).filter(
-        AuthorAsset.creator_id == creator_id, AuthorAsset.source_kind.in_(["asr", "published"])
-    ).update({"status": "archived"}, synchronize_session=False)
+    ids = [v.id for v in source_videos(db, creator_id)]
+    bind = db.get_bind()
     db.commit()
-    report: dict[str, Any] = {"total": len(usable), "succeeded": 0, "failed": 0, "rejected": 0, "errors": []}
+    report: dict[str, Any] = {"total": len(ids), "succeeded": 0, "failed": 0, "retained": 0, "rejected": 0, "errors": []}
+    failed: set[int] = set()
 
     def _one(video_id: int) -> dict[str, int]:
-        session = SessionLocal()
-        try:
-            video = session.get(Video, video_id)
-            if video is None:
-                raise ValueError("视频不存在")
-            client = llm or llm_router.primary_llm(session, "persona_updates")
-            return extract_assets_from_videos(session, [video], llm=client)
-        finally:
-            session.close()
+        with Session(bind, autoflush=False) as session:
+            videos = source_videos(session, creator_id, [video_id])
+            if not videos:
+                raise ValueError("视频来源已变化")
+            return extract_assets_from_videos(session, videos, llm=llm, published_only=True)
 
-    with ThreadPoolExecutor(max_workers=min(4, max(len(usable), 1)), thread_name_prefix="author-assets") as executor:
-        futures = {executor.submit(_one, video.id): video.id for video in usable}
+    # PostgreSQL 以作者行锁串行合并相同素材。SQLite 不支持行锁，逐篇执行。
+    workers = 1 if bind.dialect.name == "sqlite" else 4
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="author-assets") as executor:
+        futures = {executor.submit(_one, id_): id_ for id_ in ids}
         for index, future in enumerate(as_completed(futures), 1):
             video_id = futures[future]
             if progress:
-                progress(index, len(usable), f"已完成 {index}/{len(usable)} 篇 ASR")
+                progress(index, len(ids), f"已完成 {index}/{len(ids)} 篇 ASR")
             try:
                 result = future.result()
-                report["succeeded"] += 1
                 report["rejected"] += result["rejected"]
+                if not result["created"]:
+                    raise ValueError("没有提取到可核实的新素材")
+                report["succeeded"] += 1
             except Exception as exc:  # noqa: BLE001 单篇失败不丢其它篇，报告必须留痕
-                report["failed"] += 1
+                failed.add(video_id)
                 report["errors"].append({"video_id": video_id, "error": str(exc)[:300]})
-    if len(usable) >= 2:
+    report["failed"] = len(failed)
+    videos = source_videos(db, creator_id, ids)
+    report["retained"] = len(covered_video_ids(db, creator_id, videos) & failed)
+    succeeded = [v for v in videos if v.id not in failed]
+    if len(succeeded) >= 2:
         try:
-            client = llm or llm_router.primary_llm(db, "persona_updates")
-            result = extract_assets_from_videos(db, usable[:12], llm=client, aggregate=True)
+            result = extract_assets_from_videos(db, succeeded[:12], llm=llm, aggregate=True, published_only=True)
             report["rejected"] += result["rejected"]
+            if not result["created"]:
+                raise ValueError("未提取到可核实的聚合素材")
         except Exception as exc:  # noqa: BLE001
             db.rollback()
             report["errors"].append({"aggregate": True, "error": str(exc)[:300]})
@@ -305,8 +382,12 @@ def rebuild_author_assets(
         AuthorAsset.asset_kind.in_(["structure", "expression"]),
         AuthorAsset.status == "active",
     ).count()
-    if not style_count:
-        build_programmatic_style_assets(db, creator_id, usable)
+    if not style_count and len(succeeded) >= 2:
+        try:
+            build_programmatic_style_assets(db, creator_id, source_videos(db, creator_id, set(ids) - failed, lock=True))
+        except Exception as exc:  # noqa: BLE001
+            db.rollback()
+            report["errors"].append({"aggregate": True, "error": str(exc)[:300]})
     counts: dict[str, int] = {}
     for kind, status in (
         db.query(AuthorAsset.asset_kind, AuthorAsset.status)
@@ -419,6 +500,7 @@ def retrieve_author_assets(
     query = focus if focus is not None else f"{topic}\n{input_text}".strip()
     required = required_ids or set()
     terms = reference_topics(focus) if focus is not None else set()
+    windows = {s["video_id"]: s["quote"] for s in samples or [] if s.get("reason") == "相近处境的判断"}
     matched: dict[int, list[dict[str, Any]]] = {}
     topic_rows: list[AuthorAsset] = []
     docs: list[str] = []
@@ -431,14 +513,16 @@ def retrieve_author_assets(
             # 先查可引用原句，再排前六。摘要、附带材料和其他引文不能替原句证明切题。
             refs = [ref for ref in json_list(asset.evidence_refs)
                     if isinstance(ref, dict) and isinstance(ref.get("quote"), str)
-                    and any(term in ref["quote"].lower() for term in terms)]
+                    and (any(term in ref["quote"].lower() for term in terms)
+                         or (len(ref["quote"]) >= 8 and ref["quote"] in windows.get(ref.get("video_id"), "")))]
             if not refs:
                 continue
             matched[asset.id] = refs
             docs.append("\n".join(ref["quote"] for ref in refs))
         topic_rows.append(asset)
     ranked: list[tuple[float, int, float, int, AuthorAsset]] = []
-    for hit in TfidfIndex().build(docs).search(query, top_k=40):
+    search = query + " " + " ".join(windows.values()) if windows else query
+    for hit in TfidfIndex().build(docs).search(search, top_k=40):
         i = int(hit["index"])
         asset = topic_rows[i]
         r = _cosine(query, docs[i])
@@ -542,31 +626,6 @@ def author_asset_task(db: Session, payload: dict[str, Any], update: Any = None) 
     if update:
         update(100, "作者内容资产整理完成")
     return report
-
-
-def maybe_rebuild_author_assets_on_startup() -> None:
-    from ..models.platform import Creator
-    from ..db import SessionLocal
-    from ..tasks import start_task
-
-    db = SessionLocal()
-    try:
-        from ..models.kv import Kv
-
-        owners = db.query(Creator).filter(Creator.kind == "owner").all()
-        for owner in owners:
-            if db.get(Kv, f"author_assets_rebuilt:{owner.id}") is not None:
-                continue
-            videos = (
-                db.query(Video)
-                .options(selectinload(Video.transcript))
-                .filter(Video.creator_id == owner.id, Video.is_ad.is_(False))
-                .all()
-            )
-            if any(transcript_text(video) for video in videos):
-                start_task("author_assets", {"creator_id": owner.id}, author_asset_task)
-    finally:
-        db.close()
 
 
 __all__ = [

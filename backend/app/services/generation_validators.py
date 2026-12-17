@@ -220,6 +220,7 @@ _SPOKEN_IDIOMS = re.compile(
 def extract_numbers(text: str) -> list[str]:
     text = _SPOKEN_IDIOMS.sub(" ", text or "")
     values = _ARABIC_NUMBER.findall(text) + _CHINESE_NUMBER.findall(text)
+    values += re.findall(r"(?<![零一二三四五六七八九十百千万亿两])[二三四五六七八九十两]遍", text)
     values.extend(value for pair in _MEASURED_CHANGE.findall(text) for value in pair)
     normalized = [re.sub(r"\s+", "", value) for value in values]
     return list(dict.fromkeys(value for value in normalized if value not in _VAGUE_QUANTITIES))
@@ -380,7 +381,7 @@ WATCH_CRITERIA = {
 }
 
 
-def watch_problem(review: dict[str, Any], script: str, preview: str) -> str:
+def watch_problem(review: dict[str, Any], script: str, preview: str, *, ordered: bool = False) -> str:
     """核验编辑判断的依据，不把模型打分当作平台留存率。"""
     def words(text: str) -> str:
         return re.sub(r"[\W_]", "", text).lower()
@@ -407,6 +408,10 @@ def watch_problem(review: dict[str, Any], script: str, preview: str) -> str:
             return f"{label}未能定位对应片段，请对照正文核实"
         if key == "hold" and words(quote) in words(preview):
             return "中段推进只引用了开场，请核实正文是否有新信息"
+        if ordered and key == "hold":
+            middle = script.find(quote.strip(), len(preview))
+            if script.find(payoff, middle + len(quote.strip())) < 0 or words(quote) == words(payoff):
+                return "中段新信息和后文兑现没有按顺序定位，请核实原句"
         if score < minimum:
             return f"{label}需要修改，{reason[:120]}"
     attraction = review.get("attraction_score")
@@ -419,7 +424,7 @@ def compute_quality_passed(run: Any, *, verified_parent_id: int | None = None) -
     attempts = json_dict(getattr(run, "attempts_json", "{}"))
     stages = attempts.get("stages") if isinstance(attempts, dict) else {}
     required_stages = {"assets", "angles", "blueprint", "writing", "review"}
-    spoken = attempts.get("composition_version") == "R-283"
+    spoken = attempts.get("composition_version") in ("R-283", "R-284")
     if spoken:
         required_stages = {"assets", "writing", "facts", "opening_check", "review"}
     elif attempts.get("pipeline_version") == "R-280":
@@ -443,7 +448,8 @@ def compute_quality_passed(run: Any, *, verified_parent_id: int | None = None) -
         if final_review.get("content_hash") != content_hash(data.get("title"), data.get("cover_text"), data.get("script")):
             return False
         if attempts.get("watch_version") and watch_problem(
-            final_review, _text(data.get("script")), ((opening or {}).get("preview") or {}).get("text", "")
+            final_review, _text(data.get("script")), ((opening or {}).get("preview") or {}).get("text", ""),
+            ordered=attempts.get("composition_version") == "R-284",
         ):
             return False
         if verified_parent_id and completed and isinstance(stages, dict):
