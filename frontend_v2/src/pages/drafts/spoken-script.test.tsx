@@ -52,6 +52,22 @@ const running: GenerationRun = {
 
 function mockDraft(readRun: () => GenerationRun, exists = true, data = draft, reviewEdit?: () => Promise<unknown>) {
   vi.mocked(apiJson).mockImplementation(async (path) => {
+    if (path === '/api/creators/current') return { id: 5 }
+    if (path.includes('/api/drafts/7/history')) {
+      const record = { record_key: 'generation:11', kind: 'generation', current: true, status: 'succeeded', stage: 'done', quality_passed: true }
+      if (path.endsWith('/history')) return { draft_id: 7, items: [record] }
+      return {
+        draft_id: 7,
+        record,
+        view: 'thinking',
+        data: {
+          basis: { author_assets: [], references: [], samples: [], limitations: [], questions: [] },
+          sources: { state: 'not_needed', counts: {}, items: [], providers: [] },
+          discussion: { steps: [{ kind: 'review', status: 'completed', review: reviewed.review }] },
+          quality: { review_step_index: 0, opening_check: null, edit_indices: [0] }
+        }
+      }
+    }
     if (path === '/api/drafts/7/review-edit') return reviewEdit?.()
     if (path === '/api/drafts/generate-async') {
       exists = true
@@ -88,7 +104,7 @@ const reviewed: GenerationRun = {
   ...running,
   attempts: { composition_version: 'R-284' },
   status: 'succeeded',
-  stage: 'review',
+  stage: 'done',
   quality_passed: true,
   current: true,
   can_review: true,
@@ -127,9 +143,10 @@ it('applies the server-verified edit once, invalidates the score, and undoes wit
     }
   )
   workbench('/drafts?id=7')
-  fireEvent.click(await screen.findByText(/质量检查/))
-  fireEvent.click(screen.getByText('采用这处'))
+  fireEvent.click(await screen.findByText('查看AI思考'))
+  fireEvent.click(await screen.findByText('采用这处'))
   expect(await screen.findByText('更清楚的正文')).toBeInTheDocument()
+  expect(screen.getByRole('tab', { name: '编辑' })).toHaveAttribute('aria-selected', 'true')
   expect(screen.queryByText('质量通过')).not.toBeInTheDocument()
   expect(screen.queryByText('采用这处')).not.toBeInTheDocument()
   const url = '/api/drafts/7/review-edit'
@@ -151,6 +168,10 @@ it('applies the server-verified edit once, invalidates the score, and undoes wit
     body: JSON.stringify({ run_id: 11, base_version: 4, base_hash: 'edited', undo_version_id: 21 })
   })
   expect(vi.mocked(apiJson).mock.calls.some(([, opts]) => opts?.method === 'PATCH')).toBe(false)
+  fireEvent.click(screen.getByText('查看AI思考'))
+  expect(await screen.findByText(/当前稿需复核/)).toBeInTheDocument()
+  expect(screen.queryByText('采用这处')).not.toBeInTheDocument()
+  fireEvent.mouseDown(screen.getByRole('tab', { name: '编辑' }), { button: 0 })
   fireEvent.click(screen.getByText('仅复核'))
   await waitFor(() =>
     expect(apiJson).toHaveBeenCalledWith('/api/drafts/7/rework', { method: 'POST', headers: { 'X-Expected-Draft-Revision': 'r5' }, body: '{"review_only":true}' })
@@ -167,8 +188,11 @@ it('keeps old advice read-only after a server conflict and never sends the edito
     }
   )
   workbench('/drafts?id=7')
+  fireEvent.click(await screen.findByText('查看AI思考'))
   fireEvent.click(await screen.findByText('采用这处'))
-  expect(await screen.findByRole('alert')).toHaveTextContent('未覆盖')
+  await waitFor(() => expect(screen.getByRole('region', { name: '记录内容' })).toHaveTextContent('未覆盖'))
+  expect(screen.queryByText('采用这处')).not.toBeInTheDocument()
+  fireEvent.mouseDown(screen.getByRole('tab', { name: '编辑' }), { button: 0 })
   expect(screen.getByTestId('script')).toHaveTextContent('手改正文')
   expect(screen.queryByText('采用这处')).not.toBeInTheDocument()
   expect(screen.queryByText('质量通过')).not.toBeInTheDocument()
@@ -187,9 +211,11 @@ it('protects author edits when a review-edit response arrives late and blocks ex
     () => pending
   )
   workbench('/drafts?id=7')
+  fireEvent.click(await screen.findByText('查看AI思考'))
   const apply = await screen.findByText('采用这处')
   fireEvent.click(apply)
   expect(apply).toBeDisabled()
+  fireEvent.mouseDown(screen.getByRole('tab', { name: '编辑' }), { button: 0 })
   fireEvent.click(screen.getByText('模拟手改'))
   finish({ version_id: 21, version: 4, hash: 'edited', script: '迟到的正文', quality_passed: false })
   expect(await screen.findByText(/保留.*手改/)).toBeInTheDocument()

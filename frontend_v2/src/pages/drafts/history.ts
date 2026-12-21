@@ -85,6 +85,40 @@ export interface DiscussionData {
   notice?: string
 }
 
+export interface QualityData {
+  review_step_index: number | null
+  opening_check: {
+    preview: { text: string; characters: number | null; sample_count: number | null }
+    warnings: { detail: string }[]
+  } | null
+  edit_indices: (0 | 1 | null)[]
+}
+
+export function finalReview(discussion: DiscussionData, quality?: QualityData): GenerationReview | undefined {
+  const index = quality?.review_step_index
+  if (index == null || index < 0 || !Number.isInteger(index)) return
+  const { steps } = discussion
+  if (steps[index]?.kind !== 'review' || steps.slice(index + 1).some((step) => step.kind === 'review')) return
+  return steps[index].review ?? undefined
+}
+
+export function hasReviewQuote(review: GenerationReview, text: string, replacement?: string): boolean {
+  if (!text.trim()) return false
+  if (replacement !== undefined)
+    return !!review.edits?.some((edit) => edit.quote === text && edit.replacement === replacement)
+  const quotes = [
+    review.promise_quote,
+    review.payoff_quote,
+    review.angle_quote,
+    review.experiment_quote,
+    review.answer_quote
+  ]
+  if (quotes.includes(text)) return true
+  return [review.hard_issues, review.issues, review.edits, Object.values(review.watch ?? {})].some((items) =>
+    items?.some((item) => item?.quote === text)
+  )
+}
+
 export interface RevisionData {
   state: 'running' | 'accepted' | 'too_short' | 'needs_input' | 'failed' | 'interrupted' | null
   original_script: string | null
@@ -136,7 +170,10 @@ export type HistoryDetail = {
   draft_id: number
   record: HistoryRecord
 } & (
-  | { view: 'thinking'; data: { basis: BasisData; sources: SourcesData; discussion: DiscussionData } }
+  | {
+      view: 'thinking'
+      data: { basis: BasisData; sources: SourcesData; discussion: DiscussionData; quality?: QualityData }
+    }
   | { view: 'revision'; data: RevisionData }
 )
 

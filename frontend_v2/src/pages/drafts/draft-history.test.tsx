@@ -26,6 +26,8 @@ const draft = {
   id: 3,
   edit_revision: 'r1',
   creator_id: 7,
+  version: 1,
+  status: 'draft',
   title: '今天的选题',
   script: '一段正文',
   quality: {},
@@ -116,6 +118,51 @@ function response(path: string) {
   return []
 }
 
+function reviewedDraft(composition = 'R-284') {
+  const saved = { ...draft, cover_text: '' }
+  const run = {
+    run_id: 9,
+    draft_id: 3,
+    current: true,
+    stage: 'done',
+    status: 'succeeded',
+    attempts: { composition_version: composition },
+    can_apply_edit: true,
+    base_hash: 'hash',
+    base_version: 1
+  }
+  const old = { ...current, record_key: 'generation:8' }
+  const edit = { quote: '一段', replacement: '这段', reason: '指代更清楚' }
+  const write = vi.fn(async (): Promise<unknown> => ({
+    script: '这段正文',
+    version: 2,
+    edit_revision: 'r2',
+    hash: 'v2'
+  }))
+  api.mockImplementation(async (path) => {
+    if (path.endsWith('/generation-runs/latest')) return { ...run }
+    if (path.endsWith('/review-edit')) return write()
+    if (path === '/api/drafts/3') return { ...saved }
+    if (path.endsWith('/history')) return { draft_id: 3, items: [current, old] }
+    if (path.endsWith('?view=thinking')) {
+      const entry = response(path) as { data: object }
+      const previous = decodeURIComponent(path).includes(old.record_key)
+      const review = { executed: true, edits: [previous ? { ...edit, reason: '旧稿建议' } : { ...edit }] }
+      return {
+        ...entry,
+        record: { ...(previous ? old : current), stage: 'done', quality_passed: true },
+        data: {
+          ...entry.data,
+          discussion: { steps: [{ kind: 'review', status: 'completed', review }] },
+          quality: { review_step_index: 0, opening_check: null, edit_indices: [1] }
+        }
+      }
+    }
+    return response(path)
+  })
+  return { saved, run, write, edit, old }
+}
+
 function Editor() {
   const [state, setState] = useState({ ...EMPTY_DRAFT, id: 3, title: draft.title, script: draft.script })
   return (
@@ -162,10 +209,15 @@ describe('R-289 文案抽屉', () => {
     body.setSelectionRange(1, 3)
     await user.click(screen.getByRole('tab', { name: 'AI思考' }))
     expect(await screen.findByText('本次选定讲法')).toBeInTheDocument()
-    const groups = ['创作依据', '联网搜索', 'AI 创作过程'].map((name) => screen.getByRole('button', { name }))
+    const groups = ['创作依据', '联网搜索', 'AI 创作过程', '质量检查'].map((name) =>
+      screen.getByRole('button', { name })
+    )
     expect(groups.every((b) => b.getAttribute('aria-expanded') === 'true')).toBe(true)
     expect(groups[0].compareDocumentPosition(groups[1]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(groups[1].compareDocumentPosition(groups[2]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(groups[2].compareDocumentPosition(groups[3]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(groups[3].parentElement).toHaveTextContent('缺少证据')
+    expect(groups[2].parentElement).not.toHaveTextContent('缺少证据')
     expect(api.mock.calls.filter(([path]) => path.includes('/history/'))).toHaveLength(1)
     await user.click(groups[0])
     expect(groups[0]).toHaveAttribute('aria-expanded', 'false')
@@ -173,7 +225,7 @@ describe('R-289 文案抽屉', () => {
     expect(groups[2]).toHaveAttribute('aria-expanded', 'true')
     await user.click(screen.getByRole('button', { name: /写稿/ }))
     expect(await screen.findByText('当次写出的正文')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: /独立审稿/ }))
+    expect(screen.getByText(/独立审稿/)).toBeInTheDocument()
     expect(screen.getByText(/缺少证据/)).toBeInTheDocument()
     expect(api.mock.calls.some(([path]) => path.includes('view=revision'))).toBe(false)
     await user.click(screen.getByRole('button', { name: /查看补写前后/ }))
@@ -386,10 +438,12 @@ describe('R-289 文案抽屉', () => {
     await user.click(screen.getByRole('button', { name: '创作依据' }))
     await user.click(screen.getByRole('button', { name: /全部候选/ }))
     await user.click(screen.getByRole('button', { name: /帖子甲/ }))
+    await user.click(screen.getByRole('button', { name: '质量检查' }))
     viewport.scrollTop = 93
     await user.selectOptions(screen.getByLabelText('创作记录'), legacy.record_key)
     expect(await screen.findByText('历史讲法')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '创作依据' })).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByRole('button', { name: '质量检查' })).toHaveAttribute('aria-expanded', 'true')
     expect(screen.getByRole('region', { name: '记录内容' }).scrollTop).toBe(0)
     await user.selectOptions(screen.getByLabelText('创作记录'), current.record_key)
     expect(await screen.findByText('帖子乙')).toBeInTheDocument()
@@ -397,6 +451,7 @@ describe('R-289 文案抽屉', () => {
     await user.click(screen.getByRole('tab', { name: '版本' }))
     await user.click(screen.getByRole('tab', { name: 'AI思考' }))
     expect(await screen.findByRole('button', { name: '创作依据' })).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByRole('button', { name: '质量检查' })).toHaveAttribute('aria-expanded', 'false')
     expect(screen.getByRole('button', { name: /全部候选/ })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('button', { name: /帖子甲/ })).toHaveAttribute('aria-expanded', 'true')
     expect(
@@ -404,7 +459,11 @@ describe('R-289 文案抽屉', () => {
     ).toBe(true)
   })
 
-  it('进入活跃任务也从依据开始，查看过程时离底超过 24px 保留位置', async () => {
+  it.each([
+    { start: 375, end: 375, pending: true },
+    { start: 376, end: 500, pending: false },
+    { start: 1000, end: 1000, pending: true }
+  ])('过程末尾 24px 内跟随，阅读依据或质量报告时不跳动 ($start)', async ({ start, end, pending }) => {
     let updated = false
     const running = { ...current, status: 'running', stage: 'writing' }
     api.mockImplementation(async (path) => {
@@ -422,18 +481,102 @@ describe('R-289 文案抽屉', () => {
     const region = await screen.findByRole('region', { name: '记录内容' })
     expect(screen.getByLabelText('创作记录')).toHaveValue(current.record_key)
     expect(region.scrollTop).toBe(0)
-    Object.defineProperties(region, { scrollHeight: { value: 800 }, clientHeight: { value: 400 } })
-    region.scrollTop = 375
-    updated = true
+    Object.defineProperties(region, { scrollHeight: { value: 1400 }, clientHeight: { value: 400 } })
+    const process = screen.getByRole('button', { name: 'AI 创作过程' }).parentElement!
+    Object.defineProperties(process, { offsetTop: { value: 500 }, offsetHeight: { get: () => (updated ? 400 : 300) } })
+    region.scrollTop = start
+    region.scrollTo = vi.fn()
     act(() => {
       region.dispatchEvent(new Event('scroll'))
+      updated = true
       vi.mocked(subscribeEvents).mock.calls.at(-1)?.[0]({
         type: 'task.update',
         data: { id: 4, status: 'running', payload: { draft_id: 3 } }
       })
     })
-    expect(await screen.findByRole('button', { name: /有新消息/ })).toBeInTheDocument()
-    expect(region.scrollTop).toBe(375)
+    await waitFor(() => expect(process).toHaveTextContent('新记录'))
+    expect(region.scrollTop).toBe(end)
+    if (pending) {
+      await user.click(screen.getByRole('button', { name: /有新消息/ }))
+      expect(region.scrollTo).toHaveBeenCalledWith(expect.objectContaining({ top: 500 }))
+    } else expect(screen.queryByRole('button', { name: /有新消息/ })).toBeNull()
+  })
+
+  it('同文多轮只允许最新稿操作，点击定位在编辑页选中原句且不发起写入', async () => {
+    const { old } = reviewedDraft()
+    const user = setup()
+    await user.click(await screen.findByRole('button', { name: '查看AI思考' }))
+    const select = await screen.findByLabelText('创作记录')
+    await user.selectOptions(select, old.record_key)
+    expect(await screen.findByText('旧稿建议')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /采用这处|定位原句|仅替换这句/ })).toBeNull()
+    await user.selectOptions(select, current.record_key)
+    await user.click(await screen.findByRole('button', { name: '定位原句' }))
+    const body = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: '正文' })
+    await waitFor(() => expect([body.selectionStart, body.selectionEnd]).toEqual([0, 2]))
+    expect(api.mock.calls.some(([, init]) => init?.method === 'POST' || init?.method === 'PATCH')).toBe(false)
+  })
+
+  it('定位前重读当前运行与修订标识，更新过的同文稿不能冒用原句', async () => {
+    const { saved, run } = reviewedDraft()
+    const user = setup()
+    await user.click(await screen.findByRole('button', { name: '查看AI思考' }))
+    const locate = await screen.findByRole('button', { name: '定位原句' })
+    saved.edit_revision = 'r2'
+    await user.click(locate)
+    expect(await screen.findByRole('alert')).toHaveTextContent('已变化')
+    saved.edit_revision = 'r1'
+    run.run_id++
+    await user.click(locate)
+    expect(await screen.findByRole('alert')).toHaveTextContent('已变化')
+    expect(screen.getByRole('tab', { name: 'AI思考' })).toHaveAttribute('aria-selected', 'true')
+  })
+
+  it('旧流程只替换唯一原句，保留本地撤销', async () => {
+    const { write } = reviewedDraft('R-283')
+    const user = setup()
+    await user.click(await screen.findByRole('button', { name: '查看AI思考' }))
+    await user.click(await screen.findByRole('button', { name: '仅替换这句' }))
+    expect(await screen.findByLabelText('正文')).toHaveValue('这段正文')
+    await user.click(screen.getByRole('button', { name: '撤销' }))
+    expect(screen.getByLabelText('正文')).toHaveValue('一段正文')
+    expect(write).not.toHaveBeenCalled()
+  })
+
+  it('连点只采用一次，保留原始下标，写后核对失败也不重复提交', async () => {
+    const { write } = reviewedDraft()
+    const user = setup()
+    await user.click(await screen.findByRole('button', { name: '查看AI思考' }))
+    await user.dblClick(await screen.findByRole('button', { name: '采用这处' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('修订已保存')
+    expect(screen.getByLabelText('正文')).toHaveValue('这段正文')
+    expect(write).toHaveBeenCalledTimes(1)
+    const body = api.mock.calls.find(([path]) => path.endsWith('/review-edit'))?.[1]?.body
+    expect(JSON.parse(String(body))).toMatchObject({ edit_index: 1, run_id: 9 })
+    await user.click(screen.getByRole('tab', { name: 'AI思考' }))
+    expect(await screen.findByText('指代更清楚')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /采用这处|仅替换这句/ })).toBeNull()
+  })
+
+  it('采用期间切到历史轮次，迟到的结果只更新编辑页，不抢走选择', async () => {
+    const { write, old } = reviewedDraft()
+    let finish!: (value: unknown) => void
+    write.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
+    )
+    const user = setup()
+    await user.click(await screen.findByRole('button', { name: '查看AI思考' }))
+    await user.click(await screen.findByRole('button', { name: '采用这处' }))
+    await user.selectOptions(screen.getByLabelText('创作记录'), old.record_key)
+    expect(await screen.findByText('旧稿建议')).toBeInTheDocument()
+    await act(async () => finish({ script: '这段正文', version: 2, edit_revision: 'r2', hash: 'new' }))
+    expect(screen.getByLabelText('创作记录')).toHaveValue(old.record_key)
+    expect(screen.getByRole('tab', { name: 'AI思考' })).toHaveAttribute('aria-selected', 'true')
+    await user.click(screen.getByRole('tab', { name: '编辑' }))
+    expect(screen.getByLabelText('正文')).toHaveValue('这段正文')
   })
 
   it('核对原句时博主改变，清除历史详情且不向编辑器写入', async () => {

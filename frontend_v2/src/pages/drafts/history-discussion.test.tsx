@@ -30,7 +30,7 @@ describe('AI 创作过程速览', () => {
   })
   afterEach(() => vi.unstubAllGlobals())
 
-  it('按保存顺序展示时间线，写稿行可见字数和时长，审稿行展开后展示原句和建议', async () => {
+  it('按保存顺序展示时间线，写稿行可见字数和时长，审稿行展开后仅保留时间和摘要', async () => {
     const user = userEvent.setup()
     const data = processData(
       step('pitch', { text: '选定对比演示\n备选讲法 · 先给结论', model_label: '豆包' }),
@@ -40,6 +40,8 @@ describe('AI 创作过程速览', () => {
         review: {
           executed: true,
           logic_passed: false,
+          attraction_score: 4,
+          edits: [{ quote: '原话', replacement: '改后的写法', reason: '简短一点' }],
           issues: [{ quote: '原话', problem: '缺少证据', fix: '补上依据' }]
         }
       })
@@ -56,8 +58,9 @@ describe('AI 创作过程速览', () => {
     expect(screen.queryByText('缺少证据')).toBeNull()
     expect(screen.queryByText(/11:30:25/)).toBeNull()
     await user.click(within(rows[2]).getByRole('button'))
-    expect(screen.getByText('缺少证据')).toBeVisible()
-    expect(screen.getByText(/建议 · 补上依据/)).toBeVisible()
+    expect(rows[2]).toHaveTextContent('实际审稿模型')
+    expect(rows[2]).toHaveTextContent('已完成')
+    expect(rows[2]).not.toHaveTextContent(/原话|缺少证据|补上依据|改后的写法|吸引力/)
     expect(screen.getByText(/11:30:25/)).toBeVisible()
     await user.click(within(rows[1]).getByRole('button'))
     await user.click(screen.getByRole('button', { name: /展开正文/ }))
@@ -124,12 +127,23 @@ describe('AI 创作过程速览', () => {
       step('review', { review: { executed: true, logic_passed: false } }),
       step('review', { review: { executed: true, logic_passed: true } })
     )
-    const { rerender } = render(<HistoryDiscussion data={data} record={record} />)
+    const quality = { review_step_index: 1, opening_check: null, edit_indices: [] }
+    const { rerender } = render(<HistoryDiscussion data={data} record={record} quality={quality} />)
     expect(screen.getAllByRole('listitem')[0]).toHaveTextContent('逻辑与事实未通过')
-    expect(screen.getByText('质量通过')).toBeVisible()
-    rerender(<HistoryDiscussion data={data} record={{ ...record, status: 'needs_review', quality_passed: false }} />)
-    expect(screen.queryByText('质量通过')).toBeNull()
+    expect(screen.getByText('本次审稿通过')).toBeVisible()
+    rerender(
+      <HistoryDiscussion
+        data={data}
+        quality={quality}
+        record={{ ...record, status: 'needs_review', quality_passed: false }}
+      />
+    )
+    expect(screen.queryByText('本次审稿通过')).toBeNull()
     expect(screen.getAllByRole('listitem')[1]).toHaveTextContent('待修改')
+    rerender(<HistoryDiscussion data={data} record={record} quality={{ ...quality, review_step_index: null }} />)
+    expect(screen.queryByText('本次审稿通过')).toBeNull()
+    rerender(<HistoryDiscussion data={data} record={record} />)
+    expect(screen.queryByText('本次审稿通过')).toBeNull()
   })
 
   it('轮询保留展开的早期步骤，新增的运行步骤不自动展开', async () => {
@@ -141,6 +155,14 @@ describe('AI 创作过程速览', () => {
     expect(screen.getByText(/第一段细节/)).toBeVisible()
     expect(screen.getByRole('button', { name: /写稿.*进行中/ })).toHaveAttribute('aria-expanded', 'false')
     expect(screen.queryByText('历史未记录模型')).toBeNull()
+  })
+
+  it('旧版 review 只有逐轮发言时，仍可展开阅读原文', async () => {
+    const user = userEvent.setup()
+    const data = processData(step('review', { round: 2, text: '旧评审发言\n保留这条详细意见' }))
+    render(<HistoryDiscussion data={data} />)
+    await user.click(screen.getByRole('button', { name: /独立审稿/ }))
+    expect(screen.getByText(/保留这条详细意见/)).toBeVisible()
   })
 
   it('旧讨论保留轮次、实际模型和中断状态，缺失步骤时不虚构发言', () => {

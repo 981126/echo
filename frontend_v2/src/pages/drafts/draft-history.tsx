@@ -1,7 +1,7 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { motion, useReducedMotion } from 'framer-motion'
-import { ChevronDown, Globe, Layers, Workflow, type LucideIcon } from 'lucide-react'
+import { ChevronDown, Globe, Layers, ShieldCheck, Workflow, type LucideIcon } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { apiJson } from '@/api/client'
 import { subscribeEvents } from '@/api/sse'
@@ -14,8 +14,12 @@ import { HistoryBasis, BasisStatus } from './history-basis'
 import { ReadingContext, useReadingState, type ReadingPosition } from './history-reading'
 import { HistoryDiscussion, Revision } from './history-discussion'
 import { HistorySources } from './history-sources'
-import { isNearBottom } from './discuss-follow'
+import { HistoryQuality, QualityStatus, type QualityActions } from './history-quality'
+import type { GenerationRun } from './generation-run-panels'
+import { NEAR_BOTTOM_PX } from './discuss-follow'
 import {
+  finalReview,
+  hasReviewQuote,
   isLive,
   recordLabel,
   stageLabels,
@@ -103,6 +107,7 @@ function sourceSummary(data: SourcesData): string {
 }
 
 function Section({
+  sectionRef,
   title,
   summary,
   icon: Icon,
@@ -111,6 +116,7 @@ function Section({
   children,
   afterOpen
 }: {
+  sectionRef?: Ref<HTMLElement>
   title: string
   summary: ReactNode
   icon: LucideIcon
@@ -122,7 +128,7 @@ function Section({
   const id = useId()
   const reduced = useReducedMotion()
   return (
-    <section className="min-w-0 border-b border-border py-2 last:border-b-0">
+    <section ref={sectionRef} className="min-w-0 border-b border-border py-2 last:border-b-0">
       <button
         type="button"
         aria-label={title}
@@ -157,11 +163,22 @@ function Section({
   )
 }
 
+// 报告在时间线之后，新增步骤只跟随到创作过程的末尾。
+function processEnd(node: HTMLElement, section: HTMLElement) {
+  return section.offsetTop + section.offsetHeight - node.clientHeight
+}
+
+function nearProcessEnd(node: HTMLElement, section: HTMLElement) {
+  return Math.abs(processEnd(node, section) - node.scrollTop) <= NEAR_BOTTOM_PX
+}
+
 function ReadingArea({
   record,
   data,
   saved,
   onLocate,
+  actions,
+  notice,
   revision,
   action
 }: {
@@ -169,12 +186,16 @@ function ReadingArea({
   data: Extract<HistoryDetail, { view: 'thinking' }>['data']
   saved: ReadingPosition
   onLocate: (id: string, quote: SourceQuote) => Promise<string>
+  actions?: QualityActions
+  notice?: string
   revision: ReactNode
   action: ReactNode
 }) {
-  const { basis, sources, discussion } = data
+  const { basis, sources, discussion, quality } = data
+  const report = { record, discussion, quality, actions, notice }
   const [closed, setClosed] = useReadingState<string[]>('closed', [])
   const viewport = useRef<HTMLDivElement>(null)
+  const process = useRef<HTMLElement>(null)
   const follow = useRef(false)
   const [pending, setPending] = useState(false)
   const reduced = useReducedMotion()
@@ -184,7 +205,7 @@ function ReadingArea({
   useLayoutEffect(() => {
     const node = viewport.current!
     node.scrollTop = saved.top ?? 0
-    follow.current = node.scrollTop > 0 && isNearBottom(node)
+    follow.current = node.scrollTop > 0 && nearProcessEnd(node, process.current!)
     return () => {
       saved.top = node.scrollTop
     }
@@ -193,8 +214,9 @@ function ReadingArea({
     if (latest.current === discussion.steps) return
     latest.current = discussion.steps
     const node = viewport.current!
-    if (processOpen && follow.current) node.scrollTop = node.scrollHeight
-    else if (!processOpen || !isNearBottom(node)) setPending(true)
+    const end = processEnd(node, process.current!)
+    if (processOpen && follow.current) node.scrollTop = end
+    else if (!processOpen || end > node.scrollTop || end + node.clientHeight < node.scrollTop) setPending(true)
   }, [discussion.steps, processOpen])
 
   function section(name: string) {
@@ -208,7 +230,7 @@ function ReadingArea({
   }
   function showLatest() {
     const node = viewport.current!
-    node.scrollTo({ top: node.scrollHeight, behavior: reduced ? 'auto' : 'smooth' })
+    node.scrollTo({ top: processEnd(node, process.current!), behavior: reduced ? 'auto' : 'smooth' })
     setPending(false)
   }
   const stage = record.stage && stageLabels[record.stage]
@@ -223,9 +245,9 @@ function ReadingArea({
         initial={{ opacity: 0.85, y: reduced ? 0 : 5 }}
         animate={{ opacity: 1, y: 0 }}
         transition={softIn}
-        className="h-full overflow-y-auto overscroll-contain pr-1 outline-none focus-visible:ring-1 focus-visible:ring-accent"
+        className="relative h-full overflow-y-auto overscroll-contain pr-1 outline-none focus-visible:ring-1 focus-visible:ring-accent"
         onScroll={(e) => {
-          follow.current = processOpen && isNearBottom(e.currentTarget)
+          follow.current = processOpen && nearProcessEnd(e.currentTarget, process.current!)
           if (follow.current) setPending(false)
         }}
       >
@@ -242,6 +264,7 @@ function ReadingArea({
         </Section>
         <Section
           {...section('discussion')}
+          sectionRef={process}
           title="AI 创作过程"
           icon={Workflow}
           summary={progress}
@@ -252,8 +275,11 @@ function ReadingArea({
             }
           }}
         >
-          <HistoryDiscussion data={discussion} record={record} revision={revision} />
+          <HistoryDiscussion data={discussion} record={record} revision={revision} quality={quality} />
           {action && <div className="mt-3">{action}</div>}
+        </Section>
+        <Section {...section('quality')} title="质量检查" icon={ShieldCheck} summary={<QualityStatus {...report} />}>
+          <HistoryQuality {...report} />
         </Section>
       </motion.div>
       {pending && (
@@ -284,7 +310,14 @@ interface Props {
   legacyAction?: ReactNode
   onUnavailable: () => void
   onRunning: () => void
-  onLocate: (quote: SourceQuote, saved: Draft) => string
+  onLocate: (quote: SourceQuote, saved: Draft, replacement?: string) => string
+  editor: {
+    run: GenerationRun | null
+    revision?: string
+    blocked?: string
+    busy: boolean
+    apply: (index: number) => void
+  }
   positions: Record<string, ReadingPosition>
 }
 
@@ -322,6 +355,7 @@ function HistoryBody({
   onUnavailable,
   onRunning,
   onLocate,
+  editor,
   legacyAction,
   positions
 }: Props & { owner: number }) {
@@ -369,15 +403,24 @@ function HistoryBody({
     if (denied) onUnavailable()
   }, [denied, onUnavailable])
   const locateRequest = useRef<AbortController | null>(null)
-  useEffect(() => () => locateRequest.current?.abort(), [key])
-  async function locate(id: string, quote: SourceQuote): Promise<string> {
+  useLayoutEffect(() => () => locateRequest.current?.abort(), [key, editor.busy, editor.blocked, editor.revision])
+  const run = editor.run
+  async function locate(id: string | null, quote: SourceQuote, replacement?: string): Promise<string> {
     locateRequest.current?.abort()
     const controller = new AbortController()
     locateRequest.current = controller
     try {
-      const [latest, saved] = await Promise.all([
+      const [latest, saved, freshRun] = await Promise.all([
         detail.refetch({ throwOnError: true }),
-        apiJson<Draft>(`/api/drafts/${draftId}`, { signal: controller.signal })
+        apiJson<Draft>(`/api/drafts/${draftId}`, { signal: controller.signal }),
+        id === null
+          ? apiJson<GenerationRun>(`/api/drafts/${draftId}/generation-runs/latest`, {
+              signal: controller.signal
+            }).catch((error) => {
+              if (error.status === 404) return null
+              throw error
+            })
+          : null
       ])
       if (controller.signal.aborted) return ''
       if (saved.creator_id != null && saved.creator_id !== owner) {
@@ -385,13 +428,34 @@ function HistoryBody({
         return ''
       }
       const result = latest.data
-      if (
-        result?.view !== 'thinking' ||
-        !result.record.current ||
-        result.data.sources.citation_state !== 'confirmed' ||
-        saved.id !== draftId
-      )
-        return '稿件已修改'
+      if (result?.view !== 'thinking' || !result.record.current || saved.id !== draftId) return '稿件已修改'
+      if (id === null) {
+        if (
+          !freshRun?.current ||
+          freshRun.draft_id !== draftId ||
+          freshRun.run_id !== run?.run_id ||
+          key !== `generation:${freshRun.run_id}` ||
+          freshRun.base_version !== run.base_version ||
+          freshRun.base_hash !== run.base_hash ||
+          saved.creator_id !== owner ||
+          saved.version !== run.base_version ||
+          !saved.edit_revision ||
+          saved.edit_revision !== editor.revision ||
+          saved.status === 'archived' ||
+          freshRun.status !== run.status ||
+          freshRun.stage !== 'done' ||
+          result.record.status !== run.status ||
+          saved.debate?.state === 'running' ||
+          freshRun.undo_version_id
+        )
+          return '稿件或审稿记录已变化，请重新核对'
+        const review = finalReview(result.data.discussion, result.data.quality)
+        if (!review?.executed || !hasReviewQuote(review, quote.text, replacement)) return '未能核对原句'
+        if (replacement !== undefined && freshRun.attempts?.composition_version === 'R-284')
+          return '改句建议已变化，请重新核对'
+        return onLocate(quote, saved, replacement)
+      }
+      if (result.data.sources.citation_state !== 'confirmed') return '稿件已修改'
       const source = result.data.sources.items.find((s) => s.id === id && s.cited)
       const found = source?.quotes.find((q) => q.field === quote.field && q.text === quote.text)
       if (found?.location === 'multiple') return '有多处相同原句'
@@ -406,6 +470,44 @@ function HistoryBody({
   if (denied) return null
   if (list.isPending) return <Loading />
   const result = detail.data?.view === 'thinking' ? detail.data : null
+  const report = result?.data
+  const review = report && finalReview(report.discussion, report.quality)
+  const selectedRun =
+    run &&
+    run.draft_id === draftId &&
+    key === `generation:${run.run_id}` &&
+    !items.some((item) => item.kind === 'generation' && Number(item.record_key.split(':')[1]) > run.run_id)
+  let notice: string | undefined
+  let actions: QualityActions | undefined
+  if (result && review?.executed && !isLive(result.record)) {
+    if (!selectedRun) notice = '当时的检查结果，仅供回看'
+    else if (editor.blocked) notice = editor.blocked
+    else if (!run.current || !result.record.current || run.undo_version_id)
+      notice = '当前稿需复核，以下为当时的检查结果'
+    else if (
+      running ||
+      active ||
+      list.isError ||
+      detail.isError ||
+      !editor.revision ||
+      !run.base_hash ||
+      run.base_version == null ||
+      run.stage !== 'done' ||
+      run.status !== result.record.status
+    )
+      notice = '暂时无法核对当前稿，仅供回看'
+    else {
+      const revised = run.attempts?.composition_version === 'R-284'
+      const checkQuote = (text: string, replacement?: string) =>
+        locate(null, { field: 'script', text, location: 'unique' }, replacement)
+      actions = {
+        busy: editor.busy,
+        onLocate: checkQuote,
+        onReplace: revised ? undefined : checkQuote,
+        onApply: revised && run.can_apply_edit ? editor.apply : undefined
+      }
+    }
+  }
   const live = isLive(record)
   const positionKey = `${owner}:${draftId}:${key}`
   const saved = record && (positions[positionKey] ??= { fields: new Map<string, unknown>() })
@@ -438,9 +540,9 @@ function HistoryBody({
             {record?.current === true && <Badge>与保存稿一致</Badge>}
             {record?.current === false && <Badge variant="outline">历史稿</Badge>}
             {record && (
-              <Badge variant={record.quality_passed ? 'success' : live ? 'default' : 'secondary'}>
+              <Badge variant={live ? 'default' : 'secondary'}>
                 {live && <ThinkingDots />}
-                {record.quality_passed ? '已通过' : statusLabels[record.status]}
+                {statusLabels[record.status]}
               </Badge>
             )}
           </div>
@@ -464,6 +566,8 @@ function HistoryBody({
                 record={result.record}
                 data={result.data}
                 onLocate={locate}
+                actions={actions}
+                notice={notice}
                 action={!list.isError && action}
                 revision={
                   result.record.has_revision && (

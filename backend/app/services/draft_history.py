@@ -20,6 +20,7 @@ from .generation_validators import content_hash, draft_hash, json_dict, json_lis
 from .history_basis import basis_view, legacy_basis
 from .history_safety import array, as_dict, number, objects, public_note, safe_text
 from .history_sources import source_view
+from .review_edit import _edits
 from .script_duration import duration
 
 _KEY = re.compile(r"(?:generation|discussion|orphan):[1-9]\d{0,18}|legacy:[1-9]\d{0,18}:(?:[1-9]\d{0,18}|index-\d{1,18}|empty)|snapshot")
@@ -305,6 +306,32 @@ def _review(data: dict) -> dict:
     return out
 
 
+def _has_review_data(report: dict) -> bool:
+    """明确的未执行或未通过也是记录。只有空字段或损坏明细不能视作末审。"""
+    for value in report.values():
+        if isinstance(value, list):
+            if any(text.strip() for row in value for text in row.values()):
+                return True
+        elif isinstance(value, str):
+            if value.strip():
+                return True
+        elif isinstance(value, bool) or value:
+            return True
+    return False
+
+
+def _opening_check(attempts: dict) -> dict | None:
+    opening = as_dict(as_dict(attempts.get("stages")).get("opening_check"))
+    saved = as_dict(opening.get("preview"))
+    preview = {"text": safe_text(saved.get("text")), "characters": number(saved.get("characters")),
+               "sample_count": number(saved.get("sample_count"))}
+    warnings = [{"detail": text} for row in objects(opening.get("warnings"))
+                if (text := public_note(row.get("detail")).strip())]
+    if not warnings and not preview["text"] and preview["characters"] is None and preview["sample_count"] is None:
+        return None
+    return {"preview": preview, "warnings": warnings}
+
+
 def _pitch_text(run: GenerationRun, pitch: dict, stage: dict) -> str:
     source = safe_text(pitch.get("source"))
     label = {"origin": "作者指定讲法", "selected": "选定角度", "fallback": "按题直写", "model": "模型构思"}.get(source)
@@ -321,7 +348,8 @@ def _pitch_text(run: GenerationRun, pitch: dict, stage: dict) -> str:
     return "\n".join(lines)
 
 
-def _generation_steps(record: _Record, run: GenerationRun, parent: str | None, evidence: dict) -> dict:
+def _generation_steps(record: _Record, run: GenerationRun, parent: str | None, evidence: dict,
+                      *, quality: dict | None = None) -> dict:
     attempts, data = json_dict(run.attempts_json), json_dict(run.draft_json)
     trace = json_dict(run.model_trace_json)
     stages = as_dict(attempts.get("stages"))
@@ -330,7 +358,10 @@ def _generation_steps(record: _Record, run: GenerationRun, parent: str | None, e
     reused = inputs.get("review_only") or writing.get("reused_from")
     if "reused_from" in writing and parent != f"generation:{number(writing['reused_from'])}":
         parent = None
-    reviews = objects(json_list(run.reviews_json))
+    raw_reviews = json_list(run.reviews_json)
+    reviews = objects(raw_reviews)
+    if quality is not None:
+        quality["opening_check"] = _opening_check(attempts)
     revision = as_dict(data.get("duration_revision")) if record.summary["has_revision"] else {}
     steps: list[dict] = []
 
@@ -359,7 +390,15 @@ def _generation_steps(record: _Record, run: GenerationRun, parent: str | None, e
         if state in ("failed", "interrupted"):
             steps[-1]["status"] = state
     for review in reviews:
-        add("review", "", "reviewer", review=_review(review))
+        report = _review(review)
+        add("review", "", "reviewer", review=report)
+        # 仅原列表末项能作为末审。损坏的末项不可用上一份可读报告替代。
+        if quality is not None and review is raw_reviews[-1] and _has_review_data(report):
+            quality["review_step_index"] = len(steps) - 1
+            body = data.get("script")
+            eligible = _edits(review, body) if isinstance(body, str) else {}
+            quality["edit_indices"] = [i if i in eligible else None
+                                       for i, item in enumerate(array(review.get("edits"))) if isinstance(item, dict)]
     if not reviews and (attempts.get("review_count") or run.stage == "review"):
         add("review", "", "reviewer")
     elif not reviews and run.status not in _RUNNING:
@@ -444,12 +483,15 @@ def history_detail(db: Session, draft: Draft, key: str, view: str) -> dict:
     elif view == "sources":
         data = _sources(record, parent, evidence)
     else:
-        data = _generation_steps(record, run, parent, evidence) if run else _discussion(record)
+        quality: dict | None = None
         if view == "thinking":
+            quality = {"review_step_index": None, "opening_check": None, "edit_indices": []}
+        data = _generation_steps(record, run, parent, evidence, quality=quality) if run else _discussion(record)
+        if quality is not None:
             basis = basis_view(evidence, json_dict(run.input_context) if run else {},
                                json_dict(run.selected_angle_json) if run else {}, record.legacy,
                                record.summary["notice"] if key == "snapshot" else None)
-            data = {"basis": basis, "sources": _sources(record, parent, evidence), "discussion": data}
+            data = {"basis": basis, "sources": _sources(record, parent, evidence), "discussion": data, "quality": quality}
     return {"draft_id": draft.id, "record": record.summary, "view": view, "data": data}
 
 
@@ -491,14 +533,8 @@ def public_latest(result: dict) -> dict:
     result["attempts"] = {k: attempts[k] for k in (
         "pipeline_version", "composition_version", "watch_version", "write_count", "expand_count",
         "review_count", "revision_count") if type(attempts.get(k)) in (int, str)}
-    opening = as_dict(as_dict(attempts.get("stages")).get("opening_check"))
-    if opening:
-        preview = as_dict(opening.get("preview"))
-        result["attempts"]["stages"] = {"opening_check": {
-            "warnings": [{"detail": safe_text(w.get("detail"))} for w in objects(opening.get("warnings"))],
-            "preview": {"text": safe_text(preview.get("text")), "characters": number(preview.get("characters")),
-                        "sample_count": number(preview.get("sample_count"))},
-        }}
+    if opening := _opening_check(attempts):
+        result["attempts"]["stages"] = {"opening_check": opening}
     result["review"] = _review(as_dict(result.get("review")))
     result["models"] = {
         stage: {k: safe_text(info[k]) for k in ("model", "vendor", "used_slot") if k in info}

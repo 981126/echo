@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { useQueryClient } from '@tanstack/react-query'
 import type { Editor } from '@tiptap/react'
 import { AnimatePresence, motion, MotionConfig } from 'framer-motion'
 import {
@@ -35,7 +36,7 @@ import { scriptDuration, spokenLengthLabel } from '../prompter/prompter-text'
 import { DraftMetaForm } from './draft-meta-form'
 import { SaveStatus } from './draft-save-status'
 import { ErrorBoundary } from '@/components/ui/error-boundary'
-import { GenerationRunPanels, type GenerationRun, type ReviewEdit, type ReworkOptions } from './generation-run-panels'
+import { GenerationRunPanels, type GenerationRun, type ReviewEdit, type ReworkOptions, type ScriptCandidate } from './generation-run-panels'
 import { createAutoSaver, draftFingerprint, type AutoSaveStatus } from './autosave'
 import { createDraftCopies, type LocalDraftCopy } from './local-copy'
 import { DraftConflict } from './draft-conflict'
@@ -151,7 +152,9 @@ export function DraftEditDrawer({
   const editingAtStart = useRef('')
   const editorRef = useRef<Editor | null>(null)
   const [generationRun, setGenerationRun] = useState<GenerationRun | null>(null)
+  const client = useQueryClient()
   const [editing, setEditing] = useState(false)
+  const pendingReview = useRef<number | null>(null)
   const [editConflict, setEditConflict] = useState('')
   const [undo, setUndo] = useState<{ before: DraftEditState; after: DraftEditState } | null>(null)
   const working = generationRun?.draft_id === state.id && generating(generationRun)
@@ -176,6 +179,10 @@ export function DraftEditDrawer({
   // R-278：沉浸写作（新建空白稿默认进，已有草稿由「专注写作」按钮 / ⌘⇧F 进入）
   const [focus, setFocus] = useState(false)
   const [historyKey, setHistoryKey] = useState<string>()
+  const readingKey = useRef<string | undefined>(undefined)
+  useLayoutEffect(() => {
+    readingKey.current = tab === 'thinking' ? historyKey : undefined
+  }, [tab, historyKey])
   const [unavailable, setUnavailable] = useState(false)
   const tabsRef = useRef<HTMLDivElement>(null)
   const tabScroll = useRef<Record<string, number>>({})
@@ -408,10 +415,11 @@ export function DraftEditDrawer({
 
   async function refreshGenerationRun(targetId = id, polling = false, signal?: AbortSignal) {
     if (!targetId) return
+    const opened = session.current
     try {
       const run = await apiJson<GenerationRun>(`/api/drafts/${targetId}/generation-runs/latest`, { signal })
       const current = latestRef.current
-      if (signal?.aborted || current.id !== targetId || run.draft_id !== targetId) return
+      if (signal?.aborted || session.current !== opened || current.id !== targetId || run.draft_id !== targetId) return
       if (generating(run)) sawRunningRef.current = true
       if (!polling || generating(run)) {
         setGenerationRun(previous => previous && previous.run_id > run.run_id ? previous : run)
@@ -450,6 +458,8 @@ export function DraftEditDrawer({
     historyScroll.current = {}
     setDebate(null)
     setGenerationRun(null)
+    pendingReview.current = null
+    setEditing(false)
     setUndo(null)
     setEditConflict('')
     if (!open || !id) {
@@ -732,7 +742,7 @@ export function DraftEditDrawer({
   }
 
   // 来源定位只改选区。跨格式标记时由 ProseMirror 文档计算位置，不使用服务端字符偏移。
-  function locateSource({ field, text }: SourceQuote, saved: Draft): string {
+  function locateSource({ field, text }: SourceQuote, saved: Draft, replacement?: string): string {
     const local = latestRef.current
     if (unsaved || editConflict || local.id !== saved.id || !text ||
         local.title !== saved.title || local.cover_text !== saved.cover_text || local.script !== saved.script) return '稿件已修改'
@@ -746,6 +756,13 @@ export function DraftEditDrawer({
     const at = value.indexOf(text)
     if (at < 0) return '未找到原句'
     if (value.indexOf(text, at + 1) >= 0) return '有多处相同原句'
+    if (replacement !== undefined) {
+      if (field !== 'script' || state !== local || !replacement.trim() || replacement === text ||
+          saved.edit_revision !== autoSaver.revision()) return '改句建议已变化，请重新核对'
+      applyCandidate({ script: value.replace(text, () => replacement) })
+      selectTab('edit')
+      return ''
+    }
     const editor = field === 'script' ? editorRef.current : null
     const input = fieldInput(field)
     let highlight: () => void
@@ -779,48 +796,44 @@ export function DraftEditDrawer({
     return ''
   }
 
-  function locateIssue(quote: string) {
-    setPreview(false)
-    requestAnimationFrame(() => {
-      const editor = editorRef.current
-      if (!editor) return
-      let start = -1
-      editor.state.doc.descendants((node, pos) => {
-        const at = node.text?.indexOf(quote) ?? -1
-        if (at >= 0 && start < 0) start = pos + at
-      })
-      if (start < 0) {
-        toast.warning('未能定位，请在当前稿中核对原句')
-        return
-      }
-      editor.chain().focus().setTextSelection({ from: start, to: start + quote.length }).scrollIntoView().run()
-    })
+  function applyCandidate(change: Partial<ScriptCandidate>) {
+    const after = { ...state, ...change }
+    setUndo({ before: state, after })
+    setState(after)
+    setCheckInfo(null)
+    toast.success('已放入编辑器，请核对后复核当前稿')
   }
 
   async function reviewEdit(action: ReviewEdit) {
     const run = generationRun
     if (!run?.base_hash || run.base_version == null || run.draft_id !== id || editing || reworking || discussing || changed || unsaved || editConflict) return
     if ('edit_index' in action ? !run.current || !run.can_apply_edit : action.undo_version_id !== run.undo_version_id) return
-    setEditing(true)
+    if (pendingReview.current !== null) return
     const opened = session.current
+    const creator = owner.current
+    pendingReview.current = opened
+    setEditing(true)
+    let committed = false
     try {
       const result = await apiJson<{ edit_revision: string; script: string; version: number; hash: string; quality_passed: false }>(`/api/drafts/${id}/review-edit`, {
         method: 'POST', headers: revisionHeaders(autoSaver.revision()),
         body: JSON.stringify({ run_id: run.run_id, base_version: run.base_version, base_hash: run.base_hash, ...action })
       })
+      committed = true
       onSaved()
-      if (opened !== session.current) return
-      if (latestRef.current.id !== id) return
+      void client.invalidateQueries({ queryKey: ['draft-history', creator, id] })
+      if (opened !== session.current || latestRef.current.id !== id) return
       if (latestRef.current !== state) {
         autoSaver.pause()
         reportConflict({status:409})
         setEditConflict('已保留你的手改。服务器另存了修订版本，请核对后再复核。')
         return
       }
-      if (typeof result.script !== 'string') {
+      if (!result.edit_revision || typeof result.script !== 'string') {
         const saved = await apiJson<Draft>(`/api/drafts/${id}`)
         if (session.current !== opened) return
         if (!result.edit_revision || result.edit_revision !== saved.edit_revision || latestRef.current !== state) {
+          setEditConflict('修订已保存，未能确认最新版本。请重新打开草稿核对。')
           return writeError({status:409})
         }
         result.script = saved.script
@@ -831,14 +844,17 @@ export function DraftEditDrawer({
       autoSaver.markSaved(synced, result.edit_revision)
       setState(synced)
       setUndo(null)
+      if ('edit_index' in action && readingKey.current === `generation:${run.run_id}`) selectTab('edit')
       setGenerationRun({ ...run, current: false, quality_passed: false, can_apply_edit: false, undo_version_id: null,
         base_hash: result.hash, base_version: result.version })
       void apiJson<DraftVersion[]>(`/api/drafts/${id}/versions`).then(rows => {
-        if (latestRef.current.id === id) setVersions(rows)
-      }).catch(() => undefined)
+        if (session.current === opened && latestRef.current.id === id) setVersions(rows)
+      }).catch(() => {
+        if (session.current === opened) toast.warning('修订已保存，版本列表暂未更新，请重新打开核对。')
+      })
       const latest = await refreshGenerationRun(id)
-      if (latestRef.current.id !== id) return
-      if (!latest || latest.base_hash !== result.hash || latest.base_version !== result.version) {
+      if (opened !== session.current || latestRef.current.id !== id) return
+      if (!latest || latest.run_id !== run.run_id || latest.base_hash !== result.hash || latest.base_version !== result.version) {
         setEditConflict('修订已保存，未能确认最新版本。请重新打开草稿核对。')
       } else {
         toast.success('edit_index' in action ? '已采用这处，建议仅复核当前稿' : '已撤销修订')
@@ -846,10 +862,16 @@ export function DraftEditDrawer({
     } catch (e) {
       if (opened !== session.current) return
       if (latestRef.current.id !== id) return
-      if ((e as { status?: number }).status === 409) setEditConflict('稿件或建议已有变化，未覆盖编辑器。请重新打开草稿核对。')
+      const status = (e as { status?: number }).status
+      if (status === 403 || status === 404) writeError(e)
+      else if (committed) setEditConflict('修订已保存，未能确认最新版本。请重新打开草稿核对。')
+      else if (status === 409) setEditConflict('稿件或建议已有变化，未覆盖编辑器。请重新打开草稿核对。')
       else toast.error((e as Error).message)
     } finally {
-      setEditing(false)
+      if (pendingReview.current === opened) {
+        pendingReview.current = null
+        setEditing(false)
+      }
     }
   }
 
@@ -1272,14 +1294,7 @@ export function DraftEditDrawer({
                 onReviewEdit={action => void reviewEdit(action)}
                 onAngle={(angleId) => void rework(angleId)}
                 onRequest={(options) => void rework('', options)}
-                onLocate={locateIssue}
-                onApply={(change) => {
-                  const after = { ...state, ...change }
-                  setUndo({ before: state, after })
-                  setState(after)
-                  setCheckInfo(null)
-                  toast.success('已放入编辑器，请核对后复核当前稿')
-                }}
+                onApply={applyCandidate}
                 reworking={reworking || discussing || !!editConflict}
               />
             )}
@@ -1310,6 +1325,14 @@ export function DraftEditDrawer({
                 onUnavailable={() => { historyScroll.current = {}; autoSaver.reset(); setUnavailable(true) }}
                 onRunning={() => { void refreshDebate(id); void refreshGenerationRun(id) }}
                 onLocate={locateSource}
+                editor={{
+                  run: generationRun,
+                  revision: autoSaver.revision(),
+                  blocked: editConflict || (changed || unsaved ? '当前稿需复核，请先核对并保存改动' :
+                    draft?.status === 'archived' ? '已归档，仅供回看' : undefined),
+                  busy: editing || reworking,
+                  apply: index => void reviewEdit({ edit_index: index })
+                }}
                 legacyAction={!modern && canDiscuss && (
                   <Button variant="secondary" size="sm" disabled={unsaved || reworking} onClick={startDiscussion}>
                     {info || debate?.state === 'failed' ? '重新讨论' : '讨论'}

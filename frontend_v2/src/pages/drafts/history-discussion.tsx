@@ -7,16 +7,17 @@ import { ThinkingDots } from '@/components/ui/thinking-dots'
 import { softIn } from '@/lib/motion'
 import { cn } from '@/lib/utils'
 import {
+  finalReview,
   historyTime,
   stageLabels,
   type DiscussionData,
   type HistoryRecord,
   type HistoryStep,
+  type QualityData,
   type RevisionData
 } from './history'
 import { useReadingState } from './history-reading'
 import type { ScriptDuration } from '../prompter/prompter-text'
-import type { GenerationReview } from './generation-run-panels'
 
 const stepStates = {
   completed: '已完成',
@@ -25,12 +26,6 @@ const stepStates = {
   interrupted: '中断',
   reused: '沿用',
   unknown: '状态未记录'
-}
-const reviewDimensions: Record<string, string> = {
-  first5: '五秒留人',
-  hold: '中段推进',
-  follow: '关注理由',
-  response: '讨论或共鸣'
 }
 const revisionStates = {
   running: '正在补写',
@@ -78,62 +73,6 @@ function StepText({ text, stateKey }: { text: string; stateKey: string }) {
   )
 }
 
-function Review({ review }: { review: GenerationReview }) {
-  if (review.executed === false) return <p>未审稿</p>
-  return (
-    <div className="space-y-2">
-      <div className="flex flex-wrap gap-x-3">
-        {review.logic_passed != null && <b>逻辑与事实{review.logic_passed ? '通过' : '未通过'}</b>}
-        {review.attraction_score != null && <span>吸引力 {review.attraction_score}/5</span>}
-        {review.author_score != null && <span>作者感 {review.author_score}/5</span>}
-      </div>
-      {(
-        [
-          ['开场承诺', review.promise_quote],
-          ['后文兑现', review.payoff_quote],
-          ['切入点', review.angle_quote],
-          ['待验证改动', review.experiment_quote],
-          ['回应原句', review.answer_quote]
-        ] as const
-      ).map(
-        ([label, quote]) =>
-          quote && (
-            <p key={label}>
-              {label} · 「{quote}」
-            </p>
-          )
-      )}
-      {Object.entries(review.watch ?? {}).map(([key, item]) => (
-        <div key={key}>
-          <b>
-            {reviewDimensions[key] || key}
-            {item.score != null && ` · ${item.score}/5`}
-          </b>
-          {item.quote && <p>「{item.quote}」</p>}
-          {item.reason && <p>{item.reason}</p>}
-        </div>
-      ))}
-      {[...(review.hard_issues ?? []), ...(review.issues ?? [])].map((issue, i) => (
-        <div key={i} className="space-y-1 border-l-2 border-warning/50 pl-2">
-          {'dimension' in issue && typeof issue.dimension === 'string' && (
-            <b>{reviewDimensions[issue.dimension] || issue.dimension}</b>
-          )}
-          {issue.quote && <p>「{issue.quote}」</p>}
-          {issue.problem && <p>{issue.problem}</p>}
-          {issue.fix && <p>建议 · {issue.fix}</p>}
-        </div>
-      ))}
-      {review.edits?.map((edit, i) => (
-        <div key={i} className="space-y-1 border-l-2 border-accent/50 pl-2">
-          {edit.quote && <p>「{edit.quote}」</p>}
-          {edit.replacement && <p>建议改为「{edit.replacement}」</p>}
-          {edit.reason && <p>{edit.reason}</p>}
-        </div>
-      ))}
-    </div>
-  )
-}
-
 export function Revision({ data }: { data: RevisionData }) {
   return (
     <div className="space-y-3 border-l-2 border-border pl-3">
@@ -165,19 +104,15 @@ function outcome(step: HistoryStep, duration?: ScriptDuration | null, lastReview
   if (step.kind === 'writing' && duration?.chars != null && duration.seconds != null) {
     return duration.chars + ' 字 · 预计 ' + duration.seconds + ' 秒'
   }
-  if (step.kind === 'review') {
+  if (step.kind === 'review' && (step.review || !step.text)) {
     const review = step.review
     if (review?.executed === false) return '未审稿'
     if (step.status !== 'completed') return ''
-    if (
-      review?.executed &&
-      review.logic_passed !== false &&
-      lastReview?.status === 'succeeded' &&
-      lastReview.quality_passed
-    ) {
-      return '质量通过'
+    if (review?.executed !== true) return review ? '执行状态未记录' : '未记录审稿结论'
+    if (review.logic_passed !== false && lastReview?.status === 'succeeded' && lastReview.quality_passed === true) {
+      return '本次审稿通过'
     }
-    if (review?.executed && lastReview?.status === 'needs_review') return '待修改'
+    if (lastReview?.status === 'needs_review') return '待修改'
     if (review?.logic_passed != null) return review.logic_passed ? '逻辑与事实通过' : '逻辑与事实未通过'
     return '未记录审稿结论'
   }
@@ -264,10 +199,9 @@ function ProcessStep({
             {actor && <>{actor} · </>}
             <time>{historyTime(step.created_at)}</time>
           </p>
-          {step.text && step.text !== summary && <StepText stateKey={stateKey} text={step.text} />}
+          {!step.review && step.text && step.text !== summary && <StepText stateKey={stateKey} text={step.text} />}
           {step.kind === 'writing' && duration && <Duration value={duration} />}
           {step.kind === 'writing' && !step.text && revision && <p>可在补写记录中查看初稿。</p>}
-          {step.review && step.review.executed !== false && <Review review={step.review} />}
           {step.kind === 'expand' && revision}
         </motion.div>
       )}
@@ -278,15 +212,17 @@ function ProcessStep({
 export function HistoryDiscussion({
   data,
   record,
+  quality,
   revision
 }: {
   data: DiscussionData
   record?: HistoryRecord
+  quality?: QualityData
   revision?: ReactNode
 }) {
   const { configured, steps } = data
   const hasExpansion = steps.some((step) => step.kind === 'expand')
-  const lastReview = steps.map((step) => step.kind).lastIndexOf('review')
+  const lastReview = finalReview(data, quality) ? quality?.review_step_index : null
   return (
     <div className="space-y-2 text-sm leading-relaxed [overflow-wrap:anywhere]">
       {(configured?.gen || configured?.critic) && (

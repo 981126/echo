@@ -1,7 +1,6 @@
 import { useState } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
-import { CircleAlert, FileText, Lightbulb, LoaderCircle, ShieldCheck } from 'lucide-react'
-import { Badge } from '@/components/ui/badge'
+import { FileText, Lightbulb, LoaderCircle } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { softIn } from '@/lib/motion'
 import type { TopicEvidenceData } from '../topic-evidence'
@@ -47,7 +46,6 @@ export interface GenerationAsset {
   score?: number
 }
 
-const WATCH_LABELS = { first5: '五秒留人', hold: '中段推进', follow: '关注理由', response: '讨论或共鸣' }
 const PITCH_LABELS = { model: '本次构思', selected: '已选角度', origin: '指定讲法', fallback: '按题直写' }
 
 export interface GenerationReview {
@@ -61,8 +59,8 @@ export interface GenerationReview {
   edits?: { quote: string; replacement: string; reason: string }[]
   attraction_score?: number
   author_score?: number
-  watch?: Partial<Record<keyof typeof WATCH_LABELS, { score: number; quote: string; reason: string }>>
-  hard_issues?: { quote?: string; problem?: string; fix?: string }[]
+  watch?: Partial<Record<'first5' | 'hold' | 'follow' | 'response', { score: number; quote?: string; reason?: string }>>
+  hard_issues?: { dimension?: string; quote?: string; problem?: string; fix?: string }[]
   issues?: { dimension?: string; quote?: string; problem?: string; fix?: string }[]
 }
 
@@ -156,7 +154,7 @@ function Section({ title, icon, children }: { title: string; icon: React.ReactNo
   )
 }
 
-export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onApply, onReviewEdit, editing, unsaved, onLocate, script, changed }: {
+export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onApply, onReviewEdit, editing, unsaved, script, changed }: {
   run: GenerationRun
   onAngle: (angleId: string) => void
   reworking: boolean
@@ -165,30 +163,24 @@ export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onAppl
   onReviewEdit?: (action: ReviewEdit) => void
   editing?: boolean
   unsaved?: boolean
-  onLocate?: (quote: string) => void
   script?: string
   changed?: boolean
 }) {
   const [supplement, setSupplement] = useState('')
   const [adding, setAdding] = useState(false)
-  const current = !changed && run.current !== false
   const running = run.status === 'running' || run.status === 'queued'
   const busy = reworking || running || editing
   const revised = run.attempts?.composition_version === 'R-284'
   const awaitingReview = revised && !!run.undo_version_id
   const versioned = revised && onReviewEdit && run.base_hash && run.base_version != null && !changed && !unsaved
   const undoId = versioned && run.undo_version_id
-  const canApply = versioned && !undoId && run.current && run.can_apply_edit
   const reviewFailed = run.status === 'failed' && run.stage === 'review'
   const pitch = run.evidence?.pitch
-  const { warnings = [], preview } = run.attempts?.stages?.opening_check ?? {}
   const openings = run.blueprint?.hook?.alternatives
   const selected = run.selected_angle?.angle_id
   const alternatives = (run.angles || []).filter((angle) =>
     angle.angle_id && angle.angle_id !== selected && !angle.reject_reasons?.length && (angle.total_score ?? 0) >= 65
   )
-  const review = run.review || { executed: false }
-  const watch = review.watch
   return (
     <div className="space-y-2" data-testid="generation-run-panels">
       {run.legacy_unverified && (
@@ -271,62 +263,6 @@ export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onAppl
           </div>
         )}
       </Section>}
-      <Section title="质量检查" icon={<ShieldCheck className="h-3.5 w-3.5 text-accent" />}>
-        <div className="flex flex-wrap items-center gap-2">
-          {!current && review.executed ? <Badge variant="warning">稿件已变更，以下为上次审稿结果</Badge> : running ? <Badge variant="secondary">进行中</Badge> : run.status === 'succeeded' && review.executed && run.quality_passed ? <Badge variant="success">质量通过</Badge> : <Badge variant="secondary">未通过</Badge>}
-          {current && review.executed && review.logic_passed != null && <Badge variant={review.logic_passed ? 'success' : 'destructive'}>逻辑与事实{review.logic_passed ? '通过' : '未通过'}</Badge>}
-          {!running && !review.executed && <Badge variant="secondary">评审未执行</Badge>}
-          {review.executed && review.attraction_score != null && <span>吸引力 {review.attraction_score}/5</span>}
-          {review.executed && review.author_score != null && <span>作者感 {review.author_score}/5</span>}
-        </div>
-        {(run.models?.pitch?.model || run.models?.writing?.model || run.models?.review?.model) && (
-          <p className="text-muted-foreground">
-            {run.models.pitch?.model && <span>构思 · {run.models.pitch.model} </span>}
-            {run.models.writing?.model && <span>写稿 · {run.models.writing.model} </span>}
-            {run.models.review?.model && <span>审稿 · {run.models.review.model}</span>}
-          </p>
-        )}
-        {current && preview?.text && <div>
-          <p className="text-muted-foreground">前 5 秒估读 · 约 {preview.characters} 字 · {preview.sample_count ? `按 ${preview.sample_count} 条本人口播的语速估算` : '粗估'}</p>
-          <blockquote className="mt-1 whitespace-pre-line border-l-2 border-accent/40 pl-2">{preview.text}</blockquote>
-        </div>}
-        {watch && Object.keys(watch).length > 0 && <div className="space-y-2">
-          <p className="text-muted-foreground">编辑判断 · 仅供改稿参考，不代表平台预测</p>
-          {(Object.keys(WATCH_LABELS) as (keyof typeof WATCH_LABELS)[]).map(key => {
-            const item = watch[key]
-            return item && <div key={key}>
-              <b>{WATCH_LABELS[key]} · {item.score}/5</b>
-              <p>{item.reason}</p>
-              {item.quote && <button type="button" disabled={busy || !current || !onLocate || !script?.includes(item.quote)}
-                className="text-left underline disabled:opacity-60" onClick={() => onLocate?.(item.quote)}>定位原句 · {item.quote}</button>}
-            </div>
-          })}
-        </div>}
-        {review.promise_quote && <p>开头承诺 · {formatValue(review.promise_quote)}</p>}
-        {review.payoff_quote && <p>正文兑现 · {formatValue(review.payoff_quote)}</p>}
-        {revised && current && review.executed && <>
-          {review.angle_quote && script?.includes(review.angle_quote) && <p>指定讲法 · {review.angle_quote}</p>}
-          {review.experiment_quote && script?.includes(review.experiment_quote) && <p>复盘实验 · {review.experiment_quote}</p>}
-          {review.answer_quote && script?.includes(review.answer_quote) && <p>回应追问 · {review.answer_quote}</p>}
-        </>}
-        {warnings.map(({ detail }) => <p key={detail} className="text-muted-foreground">提示 · {detail}</p>)}
-        {review.edits?.map((edit, i) => (
-          <div key={i} className="space-y-1 rounded-md border p-2">
-            <p className="text-muted-foreground">{edit.reason}</p>
-            <p><del>{edit.quote}</del></p>
-            <p>{edit.replacement}</p>
-            {canApply && edit.quote?.trim() && edit.replacement?.trim() && script?.includes(edit.quote) && script.indexOf(edit.quote) === script.lastIndexOf(edit.quote) &&
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => onReviewEdit?.({ edit_index: i })}>采用这处</Button>}
-            {!revised && onApply && <Button size="sm" variant="outline" disabled={busy || !current || script?.split(edit.quote).length !== 2}
-              onClick={() => onApply({ script: script?.replace(edit.quote, () => edit.replacement) })}>仅替换这句</Button>}
-          </div>
-        ))}
-        {!!review.hard_issues?.length && <ul className="list-inside list-disc text-destructive">{review.hard_issues.map((issue, index) => <li key={index}>{formatValue(issue.problem)}{issue.quote && <button type="button" disabled={busy} className="ml-1 underline" onClick={() => onLocate?.(issue.quote!)}>定位原句 · {formatValue(issue.quote)}</button>}</li>)}</ul>}
-        {!!review.issues?.length && (
-          <ul className="space-y-1">{review.issues.map((issue, index) => <li key={index}><b>{formatValue(issue.dimension || '问题')}：</b>{formatValue(issue.problem)}{issue.fix ? `；建议：${formatValue(issue.fix)}` : ''}{issue.quote && <button type="button" disabled={busy} className="ml-1 underline" onClick={() => onLocate?.(issue.quote!)}>定位原句 · {formatValue(issue.quote)}</button>}</li>)}</ul>
-        )}
-        {!running && !review.executed && <p className="flex items-center gap-1 text-muted-foreground"><CircleAlert className="h-3 w-3" />未执行评审不能显示质量通过。</p>}
-      </Section>
     </div>
   )
 }

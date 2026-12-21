@@ -1,7 +1,9 @@
 # 里程碑与进度
 
 > 状态图例：✅ 已完成 / 🔨 进行中 / 🔲 待排期
-> 最后更新于 2026-12-22。M290（R-289）已实现「AI思考」第一版「重点速览」。创作依据置顶，联网搜索和创作过程跟随同一条记录，沿用系统主题与抽屉交互。
+> 最后更新于 2026-12-22。M291（R-290）已将质量检查移至「AI思考」最后，四个区域按同一条创作记录展示。
+>
+> M290（R-289）已实现「AI思考」第一版「重点速览」。创作依据置顶，联网搜索和创作过程跟随同一条记录，沿用系统主题与抽屉交互。
 >
 > M289（R-288）分支验收时已在 `feat/r288` 实现防重、归属保护、任务恢复和读路径优化。13 页和 180 个原有接口均未达到 100 倍。当时按作者要求只交付分支，不合并、不部署，不操作真实数据。
 > [逐字段核对、多窗口与外呼验证](R-288-verification.md)均基于合成数据。
@@ -19,6 +21,7 @@
 ## 总览
 | 阶段 | 主题 | 状态 |
 |---|---|---|
+| M291 | [R-290](../requirements/R-290-draft-thinking-quality.md) 「AI思考」末尾展示质量检查，历史报告只读，当前稿保留定位和采用建议 | ✅ 已完成 · [开发设计](../development-design/R-290-draft-thinking-quality.md) |
 | M290 | [R-289](../requirements/R-289-draft-ai-thinking.md) 脚本工作台抽屉整合「AI思考」，创作依据置顶，联网搜索与创作过程跟随同一条记录 | ✅ 已完成 · [开发设计](../development-design/R-289-draft-ai-thinking.md) |
 | M289 | [R-288](../requirements/R-288-performance-and-idempotency.md) 全站性能优化、数据幂等与功能缺陷修复，每个核心页面和接口分别验收耗时降至原来的 1% | 🔨 [开发设计](../development-design/R-288-performance-and-idempotency.md) · [实测与差距](R-288-verification.md) |
 | M288 | [R-287](../requirements/R-287-draft-discussion-and-sources.md) 文案抽屉固定展示模型讨论和联网来源，按次回看讨论、核对引用和定位原句 | ✅ [已完成](../development-design/R-287-draft-discussion-and-sources.md) |

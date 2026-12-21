@@ -15,6 +15,7 @@ from ..models.task import BackgroundTask
 from . import draft_status
 from .creator_service import current_creator_id
 from .generation_validators import draft_hash, extract_numbers, json_dict, json_list, script_hash
+from .history_safety import safe_text
 
 
 def _busy(db: Session, draft_id: int) -> bool:
@@ -27,12 +28,15 @@ def _busy(db: Session, draft_id: int) -> bool:
     return any(json_dict(payload).get("draft_id") == draft_id for (payload,) in active)
 
 
-def _edits(review: dict[str, Any], script: str) -> dict[int, str]:
+def _edits(review: dict[str, Any], script: str, *, for_undo: bool = False) -> dict[int, str]:
     edits = review.get("edits")
+    fields = ("quote", "replacement", "reason")
     results = {}
     for index, item in enumerate(edits[:2] if isinstance(edits, list) else []):
-        if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item[k].strip()
-                                               for k in ("quote", "replacement", "reason")):
+        if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item[k].strip() for k in fields):
+            continue
+        # 屏蔽后的展示内容与原建议不同，不能采用。已产生的旧版本仍可按原规则撤销。
+        if not for_undo and any(safe_text(item[k]) != item[k] for k in fields):
             continue
         quote, replacement = item["quote"], item["replacement"]
         if (quote == replacement or quote not in script or script.find(quote) != script.rfind(quote)
@@ -61,7 +65,7 @@ def _resolve(db: Session, run: GenerationRun, draft: Draft) -> tuple[dict[str, A
             or review.get("content_hash") != quality.get("content_hash") or _busy(db, draft.id)
             or db.query(GenerationRun.id).filter(GenerationRun.draft_id == draft.id, GenerationRun.id > run.id).first()):
         return disabled
-    edits = _edits(review, body)
+    edits = _edits(review, body, for_undo=edited)
     if not edited:
         if (state["base_hash"] != review.get("content_hash") or body != draft.script
                 or json_dict(run.input_context).get("base_version") != draft.version):
