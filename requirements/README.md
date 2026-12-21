@@ -7,6 +7,7 @@
 ## 索引
 | 编号 | 日期 | 摘要 | 状态 | 排期 | 关联 |
 |------|------|------|------|------|------|
+| R-287 | 2026-12-22 | 脚本工作台文案抽屉固定展示模型讨论和联网来源，按次查看新旧稿记录与引用原句 | 已完成 | M288 | [需求](R-287-draft-discussion-and-sources.md) · [开发设计](../development-design/R-287-draft-discussion-and-sources.md) |
 | R-286 | 2026-12-22 | 灵感与选题生成口播正文至少 240 字，短稿自动补写一次，再审最终稿 | 已完成 | M287 | [需求](R-286-one-minute-scripts.md) · [开发设计](../development-design/R-286-one-minute-scripts.md) |
 | R-285 | 2026-12-22 | 素材卡片、博主和平台账号逻辑删除，按原身份复用历史数据，恢复后刷新最新 7 条 | 已完成 | M286 | [需求](R-285-soft-delete-and-reuse.md) · [开发设计](../development-design/R-285-soft-delete-and-reuse.md) |
 | R-282 | 2026-12-17 | 视频复盘按秒核对留存、台词和同类曲线，可回看片段并按需分析音画 | 已完成开发 | M283 | [需求](R-282-video-review-evidence.md) · [开发设计](../development-design/R-282-video-review-evidence.md) |

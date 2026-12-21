@@ -15,7 +15,7 @@ from ..models.author_generation import GenerationRun
 from ..models.draft import Draft
 from ..models.draft_version import DraftVersion
 from ..schemas.draft import DraftCreate, DraftOut, DraftPublishIn, DraftUpdate
-from ..services import draft_flow, draft_status
+from ..services import draft_flow, draft_history, draft_status
 from ..services.llm import LLMError
 from ..services.creator_service import current_creator_id
 from ..services.draft_meta_suggest import suggest_meta_task
@@ -190,14 +190,10 @@ def draft_check(draft_id: int, db: Session = Depends(get_db)):
 @router.post("/{draft_id}/rework", response_model=dict)
 def draft_rework(draft_id: int, payload: ReworkIn | None = None, db: Session = Depends(get_db)):
     """按原选题重跑，或从最近运行的备选角度重建；覆盖前先保存版本。"""
-    draft = db.get(Draft, draft_id)
-    if draft is None:
-        raise HTTPException(status_code=404, detail="草稿不存在")
-    if draft.creator_id != current_creator_id(db):
-        raise HTTPException(status_code=403, detail="无权访问该草稿")
+    draft = draft_history.visible_draft(db, draft_id)
     running_id = find_running_task("generate_draft", {"draft_id": draft_id})
     if running_id:
-        latest = db.query(GenerationRun).filter(GenerationRun.draft_id == draft_id).order_by(GenerationRun.id.desc()).first()
+        latest = db.query(GenerationRun).filter(GenerationRun.draft_id == draft_id, GenerationRun.creator_id == draft.creator_id).order_by(GenerationRun.id.desc()).first()
         raise HTTPException(
             status_code=409,
             detail={"message": "这篇草稿正在生成", "task_id": running_id, "run_id": latest.id if latest else None},
@@ -220,31 +216,39 @@ def review_edit(draft_id: int, payload: ReviewEditIn, db: Session = Depends(get_
 
 @router.get("/{draft_id}/generation-runs/latest", response_model=dict)
 def latest_generation_run(draft_id: int, db: Session = Depends(get_db)):
-    draft = db.get(Draft, draft_id)
-    if draft is None:
-        raise HTTPException(status_code=404, detail="草稿不存在")
-    if draft.creator_id != current_creator_id(db):
-        raise HTTPException(status_code=403, detail="无权访问该草稿")
+    draft = draft_history.visible_draft(db, draft_id)
     run = (
         db.query(GenerationRun)
-        .filter(GenerationRun.draft_id == draft_id)
+        .filter(GenerationRun.draft_id == draft_id, GenerationRun.creator_id == draft.creator_id)
         .order_by(GenerationRun.id.desc())
         .first()
     )
     if run is None:
         raise HTTPException(status_code=404, detail="暂无创作过程")
-    return generation_run_payload(run, draft)
+    return draft_history.public_latest(generation_run_payload(run, draft))
+
+
+@router.get("/{draft_id}/history", response_model=dict)
+def history(draft_id: int, db: Session = Depends(get_db)) -> dict:
+    return draft_history.list_history(db, draft_history.visible_draft(db, draft_id))
+
+
+@router.get("/{draft_id}/history/{record_key}", response_model=dict)
+def history_record(
+    draft_id: int, record_key: str, view: Literal["discussion", "sources", "revision"] = "discussion",
+    db: Session = Depends(get_db),
+) -> dict:
+    draft = draft_history.visible_draft(db, draft_id)
+    return draft_history.history_detail(db, draft, record_key, view)
 
 
 @router.post("/{draft_id}/discuss", response_model=dict)
 def draft_discuss(draft_id: int, db: Session = Depends(get_db)):
     """仅为洗稿和历史原文讨论保留；新普通生成使用重新生成。"""
-    draft = db.get(Draft, draft_id)
-    if draft is None:
-        raise HTTPException(status_code=404, detail="草稿不存在")
+    draft = draft_history.visible_draft(db, draft_id)
     latest = (
         db.query(GenerationRun)
-        .filter(GenerationRun.draft_id == draft_id, GenerationRun.status != "legacy")
+        .filter(GenerationRun.draft_id == draft_id, GenerationRun.creator_id == draft.creator_id, GenerationRun.status != "legacy")
         .order_by(GenerationRun.id.desc())
         .first()
     )
@@ -265,7 +269,8 @@ def debate_status(draft_id: int, db: Session = Depends(get_db)):
     新增结构化字段 `state`（`running`/`failed`/`null`）+ `note/actor/phase/round/rounds/kind`，
     新前端据此画「模型名 + 三点跳动 + 第 x/y 轮」并在 `state != running` 时收尾。
     """
-    state = draft_status.read(db, draft_id) or {}
+    draft_history.visible_draft(db, draft_id)
+    state = draft_history.public_state(draft_status.read(db, draft_id)) or {}
     return {
         "status": state.get("note") or None,  # 兼容老前端：无任务时 null
         "state": state.get("state"),
@@ -286,30 +291,8 @@ def list_discussions(draft_id: int, db: Session = Depends(get_db)):
     如 `DeepSeek · deepseek-flash`）；历史行没记过模型 → `model_label` 为空，前端显示「未记录模型（历史）」。
     `kind='run'` 是某一次讨论的运行头（content 为 JSON：当时配置的生成方/评审方 + 轮次 + 是否降级）。
     """
-    from ..models.discussion import DraftDiscussion
-    from ..services.discussion_service import model_label
-
-    rows = (
-        db.query(DraftDiscussion)
-        .filter(DraftDiscussion.draft_id == draft_id)
-        .order_by(DraftDiscussion.id)
-        .all()
-    )
-    return [
-        {
-            "id": r.id,
-            "round": r.round,
-            "actor": r.actor,
-            "kind": r.kind,
-            "content": r.content,
-            "used_slot": r.used_slot or "",
-            "vendor": r.vendor or "",
-            "model_id": r.model_id or "",
-            "model_label": model_label(r.vendor or "", r.model_id or ""),
-            "created_at": r.created_at.isoformat(),
-        }
-        for r in rows
-    ]
+    draft = draft_history.visible_draft(db, draft_id)
+    return draft_history.public_discussions(db, draft)
 
 
 @router.post("/{draft_id}/feedback", response_model=dict)
@@ -359,8 +342,9 @@ def list_drafts(
     旧行为下它们占响应约 79% 字节；需要排查时传 include_deleted=true 或 status=deleted。"""
     q = db.query(Draft)
     cid = current_creator_id(db)
-    if cid:
-        q = q.filter(Draft.creator_id == cid)
+    if not cid:
+        return []
+    q = q.filter(Draft.creator_id == cid)
     if status:
         q = q.filter(Draft.status == status)
     elif not include_deleted:
@@ -376,7 +360,8 @@ def list_drafts(
     out = []
     for r in rows:
         item = DraftOut.model_validate(r)
-        item.debate = states.get(r.id)
+        item.quality = draft_history.public_quality(item.quality)
+        item.debate = draft_history.public_state(states.get(r.id))
         item.pure_manual = pm.get(r.id, False)
         item.feedback_comment = comments.get(r.id, "")
         out.append(item)
@@ -495,11 +480,10 @@ def get_publish(draft_id: int, refresh: bool = False, db: Session = Depends(get_
 
 @router.get("/{draft_id}", response_model=DraftOut)
 def get_draft(draft_id: int, db: Session = Depends(get_db)):
-    draft = db.get(Draft, draft_id)
-    if draft is None:
-        raise HTTPException(status_code=404, detail="草稿不存在")
+    draft = draft_history.visible_draft(db, draft_id)
     item = DraftOut.model_validate(draft)
-    item.debate = draft_status.read(db, draft_id)  # R-173：抽屉刷新正文时也能拿到状态
+    item.quality = draft_history.public_quality(item.quality)
+    item.debate = draft_history.public_state(draft_status.read(db, draft_id))
     item.pure_manual = pure_manual_map(db, [draft]).get(draft.id, False)  # R-210
     item.feedback_comment = latest_comment_map(db, [draft.id]).get(draft.id, "")  # R-211
     return item
@@ -507,9 +491,7 @@ def get_draft(draft_id: int, db: Session = Depends(get_db)):
 
 @router.patch("/{draft_id}", response_model=DraftOut)
 def update_draft(draft_id: int, payload: DraftUpdate, db: Session = Depends(get_db)):
-    draft = db.get(Draft, draft_id, with_for_update=True, populate_existing=True)
-    if draft is None:
-        raise HTTPException(status_code=404, detail="草稿不存在")
+    draft = draft_history.visible_draft(db, draft_id, lock=True)
     before = draft_hash(draft)
     data = payload.model_dump(exclude_unset=True)
     if "platform_shells" in data:
@@ -533,7 +515,9 @@ def update_draft(draft_id: int, payload: DraftUpdate, db: Session = Depends(get_
         from ..services.generation_feedback import generation_feedback_task
 
         start_task("generation_feedback", {"draft_id": draft.id}, generation_feedback_task)
-    return draft
+    item = DraftOut.model_validate(draft)
+    item.quality = draft_history.public_quality(item.quality)
+    return item
 
 
 class FinalizeIn(BaseModel):
@@ -580,8 +564,7 @@ def draft_performance(draft_id: int, db: Session = Depends(get_db)):
 @router.get("/{draft_id}/versions", response_model=list[dict])
 def draft_versions(draft_id: int, db: Session = Depends(get_db)):
     """R-156：草稿的定稿版本留痕（时间正序，含正文供前端本地做两版 diff）。"""
-    if db.get(Draft, draft_id) is None:
-        raise HTTPException(status_code=404, detail="草稿不存在")
+    draft_history.visible_draft(db, draft_id)
     return [version_payload(v) for v in list_versions(db, draft_id)]
 
 

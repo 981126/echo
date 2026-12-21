@@ -182,7 +182,7 @@ def _client(db):
 
 
 def test_api_returns_model_fields_and_legacy_rows(db):
-    d = Draft(title="t", script="s")
+    d = Draft(title="t", script="s", creator_id=_owner(db).id)
     db.add(d)
     db.commit()
     # 老留痕：只有槽位名（历史数据），不该被伪造

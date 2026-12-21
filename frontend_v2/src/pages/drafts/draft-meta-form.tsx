@@ -33,7 +33,7 @@ export function DraftMetaForm({
   return (
     <div className="space-y-3">
       <div className={cn('grid grid-cols-1 gap-3', !compact && 'md:grid-cols-2')}>
-        <div>
+        <div data-draft-field="title">
           <label className="mb-1.5 block text-xs font-medium text-muted-foreground">标题</label>
           <CreatableSelect
             value={state.title}
@@ -42,7 +42,7 @@ export function DraftMetaForm({
             placeholder="视频标题"
           />
         </div>
-        <div>
+        <div data-draft-field="cover_text">
           <label className="mb-1.5 block text-xs font-medium text-muted-foreground">封面字（3-8 字）</label>
           <CreatableSelect
             value={state.cover_text}

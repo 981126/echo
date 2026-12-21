@@ -41,8 +41,10 @@ def _client(db):
 
 
 def _draft(db):
-    db.add(Creator(kind="owner", name="我", is_current=True))
-    d = Draft(title="标题", script="正文")
+    owner = Creator(kind="owner", name="我", is_current=True)
+    db.add(owner)
+    db.flush()
+    d = Draft(creator_id=owner.id, title="标题", script="正文")
     db.add(d)
     db.commit()
     return d

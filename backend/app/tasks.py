@@ -221,7 +221,9 @@ def _run_worker(task_id: int, kind: str, payload: dict, fn) -> None:
         task.progress = 5
         db.commit()
         _emit("running", task.progress, task.note or "")
-        if kind == "platform_sync" and payload.get("reason") == "restore":
+        if kind in ("benchmark_rewrite", "draft_discuss") or (
+            kind == "platform_sync" and payload.get("reason") == "restore"
+        ):
             payload = {**payload, "task_id": task_id}
         params = inspect.signature(fn).parameters
         if len(params) >= 3:
@@ -308,6 +310,9 @@ def mark_interrupted_tasks_on_startup() -> int:
             db.query(VideoReview).filter(VideoReview.task_id.in_(interrupted), VideoReview.status == "running").update(
                 {"status":"failed", "error":"服务重启，任务中断"}
             )
+        from .services.discussion_service import interrupt_discussions
+
+        interrupt_discussions(db, rows)
         from .models.author_generation import GenerationRun
 
         interrupted_runs = db.query(GenerationRun).filter(GenerationRun.status.in_(["queued", "running"])).all()

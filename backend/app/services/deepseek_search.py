@@ -21,9 +21,12 @@ import time
 from datetime import date, timedelta
 from urllib.parse import urlsplit
 
+import httpx
+
 from ..config import get_settings
 from ..core.http import get_client
 from ..core.log import get_logger
+from .search_record import SearchItems
 
 log = get_logger("deepseek_search")
 
@@ -88,12 +91,16 @@ def _post(path: str, body: dict, timeout: float) -> dict | None:
                     _api_url(path), headers=headers, json=body, timeout=max(5.0, timeout)
                 )
         except Exception as exc:  # noqa: BLE001 联网失败静默（生成不因此失败）
+            if path.endswith("/search") and isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                return {"_timeout": True}
             log.warning("DeepSeek %s 请求失败：%s", path, str(exc)[:160])
             return None
         if resp.status_code in (408, 429) or resp.status_code >= 500:
             if attempt == 0:
                 time.sleep(0.5)
                 continue
+        if path.endswith("/search") and resp.status_code in (408, 504):
+            return {"_timeout": True}
         if resp.status_code >= 400:
             log.warning("DeepSeek %s HTTP %s：%s", path, resp.status_code, (resp.text or "")[:200])
             return None
@@ -139,6 +146,7 @@ def _normalize(item: dict) -> dict | None:
         "title": title,
         "url": url,
         "snippet": str(item.get("snippet") or "").strip(),
+        "_public_summary": str(item.get("summary") or item.get("snippet") or "").strip(),
         "summary": str(item.get("summary") or "").strip(),
         "content": str(item.get("content") or "").strip(),
         "site": str(item.get("site_name") or "").strip() or urlsplit(url).netloc,
@@ -152,7 +160,7 @@ def search(query: str, count: int | None = None, time_range: str = "") -> list[d
     """搜索网页：返回归一化结果（含 `content` 正文）；不可用/失败返回 []。"""
     query = (query or "").strip()
     if not query or not enabled():
-        return []
+        return SearchItems(state="disabled")
     settings = get_settings()
     n = max(1, min(50, int(count or settings.deepseek_search_count or 5)))
     effective_query = _with_time_range(query, time_range)
@@ -164,7 +172,7 @@ def search(query: str, count: int | None = None, time_range: str = "") -> list[d
         with _CACHE_LOCK:
             hit = _CACHE.get(cache_key)
             if hit and now - hit[0] < ttl:
-                return [dict(x) for x in hit[1]]
+                return SearchItems([dict(x) for x in hit[1]], cached=True)
 
     data = _post(
         "/v1/tools/search",
@@ -176,11 +184,11 @@ def search(query: str, count: int | None = None, time_range: str = "") -> list[d
         },
         timeout=float(settings.online_search_timeout_seconds or 20),
     )
-    if not data:
-        return []
+    if not data or data.get("_timeout"):
+        return SearchItems(state="timeout" if data else "failed")
     raw = data.get("results")
     if not isinstance(raw, list):
-        return []
+        return SearchItems(state="failed")
     results: list[dict] = []
     for item in raw:
         if isinstance(item, dict):
@@ -193,7 +201,7 @@ def search(query: str, count: int | None = None, time_range: str = "") -> list[d
             if len(_CACHE) > 200:
                 _CACHE.clear()
             _CACHE[cache_key] = (now, [dict(x) for x in results])
-    return results
+    return SearchItems(results, raw_count=len(raw))
 
 
 def fetch(url: str) -> str:

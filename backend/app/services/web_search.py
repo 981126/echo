@@ -10,9 +10,12 @@ from __future__ import annotations
 import threading
 import time
 
+import httpx
+
 from ..config import get_settings
 from ..core.http import get_client
 from ..core.log import get_logger
+from .search_record import SearchItems
 
 log = get_logger("web_search")
 
@@ -61,6 +64,7 @@ def _normalize(item: dict) -> dict:
         "title": _pick(item, "Title", "title"),
         "url": url,
         "snippet": _pick(item, "Snippet", "snippet"),
+        "_public_summary": _pick(item, "Summary", "summary", "Snippet", "snippet"),
         "summary": _pick(item, "Summary", "summary", "Snippet", "snippet", "Content"),
         # R-233：豆包 Content 通常与 Summary 等长（600~900 字），仍作为正文候补；
         # `date/rank/authority` 供双源合并排序与界面展示。
@@ -84,7 +88,7 @@ def search(
     """
     query = (query or "").strip()
     if not query or not enabled():
-        return []
+        return SearchItems(state="disabled")
     settings = get_settings()
     n = int(count or settings.web_search_count or 5)
     n = max(1, min(50, n))
@@ -95,7 +99,7 @@ def search(
         with _CACHE_LOCK:
             hit = _CACHE.get(cache_key)
             if hit and now - hit[0] < ttl:
-                return [dict(x) for x in hit[1]]
+                return SearchItems([dict(x) for x in hit[1]], cached=True)
 
     body: dict = {"Query": query, "SearchType": "web", "Count": n, "NeedSummary": True}
     if time_range:
@@ -117,13 +121,15 @@ def search(
         )
         if resp.status_code >= 400:
             log.warning("豆包搜索 HTTP %s：%s", resp.status_code, (resp.text or "")[:200])
-            return []
+            return SearchItems(state="timeout" if resp.status_code in (408, 504) else "failed")
         data = resp.json()
         err = ((data or {}).get("ResponseMetadata") or {}).get("Error")
         if err:
             log.warning("豆包搜索返回错误：%s", str(err)[:200])
-            return []
-        raw = (data.get("Result") or {}).get("WebResults") or []
+            return SearchItems(state="failed")
+        raw = (data.get("Result") or {}).get("WebResults")
+        if not isinstance(raw, list):
+            return SearchItems(state="failed")
         for item in raw:
             if isinstance(item, dict):
                 norm = _normalize(item)
@@ -131,11 +137,11 @@ def search(
                     results.append(norm)
     except Exception as exc:  # noqa: BLE001 联网失败静默（生成不因此失败）
         log.warning("豆包搜索调用失败：%s", str(exc)[:200])
-        return []
+        return SearchItems(state="timeout" if isinstance(exc, (TimeoutError, httpx.TimeoutException)) else "failed")
 
     if ttl and results:
         with _CACHE_LOCK:
             if len(_CACHE) > 200:
                 _CACHE.clear()
             _CACHE[cache_key] = (now, [dict(x) for x in results])
-    return results
+    return SearchItems(results, raw_count=len(raw))

@@ -890,12 +890,17 @@ def rewrite_worker(db: Session, payload: dict, update=None) -> dict:
         update(10, "启动双模型讨论…")
     try:
         res = run_rewrite_debate(db, payload)
-    except Exception as exc:  # noqa: BLE001 标记后原样抛出，交给任务运行器记 failed + 通知
+    except Exception:  # 标记后原样抛出，交给任务运行器记 failed + 通知
         try:
+            from .discussion_service import DiscussionRun
+
+            db.rollback()
+            DiscussionRun(db, "rewrite", payload.get("owner_id"), payload.get("task_id"),
+                          int(payload.get("draft_id") or 0)).check()
             draft_status.set_failed(
                 db,
                 int(payload.get("draft_id") or 0),
-                f"洗稿中断：{str(exc)[:150]}",
+                "洗稿中断，请重试",
                 kind="rewrite",
             )
         except Exception:  # noqa: BLE001 标记失败不能掩盖原始错误

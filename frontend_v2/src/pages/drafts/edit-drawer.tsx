@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import type { Editor } from '@tiptap/react'
-import { AnimatePresence, motion } from 'framer-motion'
+import { AnimatePresence, motion, MotionConfig } from 'framer-motion'
 import {
   Save,
   BadgeCheck,
@@ -11,9 +11,7 @@ import {
   Recycle,
   Eye,
   Pencil,
-  MessageSquare,
   RotateCcw,
-  Cpu,
   CloudOff,
   Captions,
   Sparkles,
@@ -30,7 +28,6 @@ import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { Badge } from '@/components/ui/badge'
 import { Select, SelectValue, SelectTrigger, SelectContent, SelectItem } from '@/components/ui/select'
-import { ScrollArea } from '@/components/ui/scroll-area'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { toast } from '@/components/ui/toaster'
 import { ScriptEditor } from './script-editor'
@@ -39,48 +36,25 @@ import { scriptDuration, spokenLengthLabel } from '../prompter/prompter-text'
 import { DraftMetaForm } from './draft-meta-form'
 import { SaveStatus } from './draft-save-status'
 import { ErrorBoundary } from '@/components/ui/error-boundary'
-import { DraftAiStatus } from './draft-ai-status'
 import { GenerationRunPanels, type GenerationRun, type ReviewEdit, type ReworkOptions } from './generation-run-panels'
 import { createAutoSaver, draftFingerprint, type AutoSaveStatus } from './autosave'
 import { clearLocalCopy, readLocalCopy, type LocalDraftCopy } from './local-copy'
-import { countNewRows, isNearBottom, maxRowId } from './discuss-follow'
+import { DraftHistory } from './draft-history'
+import type { SourceQuote } from './history'
 import { buildDiff } from './diff'
-import { itemVariants, listVariants, softIn } from '@/lib/motion'
+import { softIn } from '@/lib/motion'
 import {
   VERSION_SOURCE,
   aiKindLabel,
   discussionModelInfo,
-  discussModelLabel,
-  discussRoleLabel,
-  isRunRow,
-  latestRun,
   type DebateState,
   type Draft,
   type DraftVersion,
-  type VideoOpt,
-  type Discussion
+  type VideoOpt
 } from './types'
 import { ThinkingDots } from '@/components/ui/thinking-dots'
 
 const md = new MarkdownIt({ html: false, linkify: true })
-
-/** R-178：只有「模型真的说过话」的留痕才挂模型标签（note/run 是系统行） */
-const TALK_KINDS = new Set(['draft', 'critique', 'revise'])
-
-/** R-178：模型标签（`DeepSeek · deepseek-flash`），生成方/评审方用不同底色区分 */
-export function ModelChip({ label, tone }: { label: string; tone: 'gen' | 'critic' }) {
-  return (
-    <span
-      data-testid={`model-chip-${tone}`}
-      className={cn(
-        'rounded px-1 py-0.5 text-xs md:text-[10px] font-medium',
-        tone === 'gen' ? 'bg-accent-soft text-accent' : 'bg-muted text-foreground'
-      )}
-    >
-      {label}
-    </span>
-  )
-}
 
 // R-243：类型/空稿常量已抽到 `./edit-state`（列表页只依赖该文件，不再静态拉起本编辑器）；
 // 这里 re-export 保持既有 import 兼容（autosave/local-copy/测试等）。
@@ -166,14 +140,12 @@ export function DraftEditDrawer({
   const [preview, setPreview] = useState(false)
   const [checkInfo, setCheckInfo] = useState<CheckInfo | null>(null)
   const [reworking, setReworking] = useState(false)
-  const [discussions, setDiscussions] = useState<Discussion[]>([])
   // R-173：讨论状态来自服务端（谁都能发起：抽屉里的【讨论】、素材库洗稿、回炉、AI 生成）
   const [debate, setDebate] = useState<DebateState | null>(null)
   const sawRunningRef = useRef(false) // 轮询里确认过 running（用于收尾判定，避免启动瞬间的空状态误判完成）
   const startedAtRef = useRef(0) // 自己点【讨论】的时间（乐观 running 的兜底）
-  // R-227：讨论进行中实时刷新的草稿 quality（证据/论点先落库，不必等跑完）
-  const [liveQuality, setLiveQuality] = useState<Draft['quality'] | null>(null)
   const reviewedText = useRef('')
+  const editingAtStart = useRef('')
   const editorRef = useRef<Editor | null>(null)
   const [generationRun, setGenerationRun] = useState<GenerationRun | null>(null)
   const [editing, setEditing] = useState(false)
@@ -197,14 +169,23 @@ export function DraftEditDrawer({
   const [tagOptions, setTagOptions] = useState<string[]>([])
   const [suggesting, setSuggesting] = useState(false)
   const [suggestTaskId, setSuggestTaskId] = useState<number | null>(null)
-  // R-206：tab 受控——切进「讨论」tab 时才能把最新留痕滚进视野（Radix 切 tab 会重挂 Content）
   const [tab, setTab] = useState('edit')
   // R-278：沉浸写作（新建空白稿默认进，已有草稿由「专注写作」按钮 / ⌘⇧F 进入）
   const [focus, setFocus] = useState(false)
-  const viewportRef = useRef<HTMLDivElement>(null) // 讨论留痕的滚动视口（ScrollArea 的 Viewport）
-  const atBottomRef = useRef(true) // 是否贴着最新（翻看历史时不抢滚动条）
-  const lastSeenIdRef = useRef(0) // 已看到的留痕 id 游标
-  const [pendingNew, setPendingNew] = useState(0) // 未看到的新留痕条数（浮出「N 条新留痕 ↓」）
+  const [historyKey, setHistoryKey] = useState<string>()
+  const [unavailable, setUnavailable] = useState(false)
+  const tabsRef = useRef<HTMLDivElement>(null)
+  const tabScroll = useRef<Record<string, number>>({})
+  const historyScroll = useRef<Record<string, { top?: number }>>({})
+  function selectTab(next: string) {
+    const body = tabsRef.current?.parentElement
+    if (body) tabScroll.current[tab] = body.scrollTop
+    setTab(next)
+  }
+  useLayoutEffect(() => {
+    const body = tabsRef.current?.parentElement
+    if (body) body.scrollTop = tabScroll.current[tab] ?? 0
+  }, [tab])
 
   // R-212/R-224：新建与已有草稿都在有改动时实时保存
   const [autoStatus, setAutoStatus] = useState<AutoSaveStatus>('idle')
@@ -263,12 +244,8 @@ export function DraftEditDrawer({
   // 与服务器内容一致的是「无用副本」（上次自动保存没跑完留下的），直接丢弃，别每次都弹提示。
   useEffect(() => {
     if (!open) return
-    // R-227：AI（讨论/生成/洗稿）正在写这篇草稿时，服务端内容为准——本地副本一律不提示，避免误报
-    if (discussing) {
-      clearLocalCopy()
-      setLocalCopy(null)
-      return
-    }
+    // 运行期间不重新判断本地副本，避免清掉尚未同步的修改。
+    if (discussing) return
     const copy = readLocalCopy()
     const mine = !!copy && (copy.id ? copy.id === state.id : draft === null)
     const same = mine && draftFingerprint(copy.state) === draftFingerprint(state)
@@ -291,14 +268,14 @@ export function DraftEditDrawer({
     if (!open) return
     // R-227：AI（讨论/生成/洗稿）正在写这篇草稿时不自动保存——否则会把后端正在生成的内容 PATCH 回去，
     // 保存失败还会在该草稿上留下误报的「本地未同步内容」。等讨论完成后由轮询回填 + markSaved 落库。
-    if (discussing) return
+    if (discussing || unavailable) return
     // 本轮打开若存在未同步副本，跳过这次「打开触发」的保存，别把它覆盖掉（下一次真实改动再保存）
     if (skipOpenScheduleRef.current) {
       skipOpenScheduleRef.current = false
       return
     }
     autoSaver.schedule()
-  }, [open, state, autoSaver, discussing])
+  }, [open, state, autoSaver, discussing, unavailable])
 
   /** R-212：关抽屉（遮罩 / X / Esc /【关闭】）时立刻补一次保存——防抖窗口里最后几个字也不丢 */
   function handleClose() {
@@ -348,21 +325,12 @@ export function DraftEditDrawer({
   const changed = reviewedText.current !== JSON.stringify([state.title, state.cover_text, state.script])
   const unsaved = !!(saving || finalizing || rollingBack || localCopy || !['idle', 'saved'].includes(autoStatus))
 
-  /** R-206：滚到最新。`auto` 用于切进 tab（不能慢悠悠地滚，否则新留痕的入场动画又跑掉了） */
-  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
-    const vp = viewportRef.current
-    if (!vp) return
-    vp.scrollTo({ top: vp.scrollHeight, behavior })
-    atBottomRef.current = true
-    setPendingNew(0)
-  }, [])
-
   /** R-173：取一次服务端 AI 状态（打开抽屉、回炉后都用它同步） */
-  async function refreshDebate(targetId = id) {
+  async function refreshDebate(targetId = id, signal?: AbortSignal) {
     if (!targetId) return
     try {
-      const row = await apiJson<DebateStatusRow>(`/api/drafts/${targetId}/debate-status`)
-      if (latestRef.current.id !== targetId) return
+      const row = await apiJson<DebateStatusRow>(`/api/drafts/${targetId}/debate-status`, { signal })
+      if (signal?.aborted || latestRef.current.id !== targetId) return
       if (row.state === 'running') sawRunningRef.current = true
       else if (startedAtRef.current || sawRunningRef.current) return
       setDebate(toDebateState(row))
@@ -371,12 +339,12 @@ export function DraftEditDrawer({
     }
   }
 
-  async function refreshGenerationRun(targetId = id, polling = false) {
+  async function refreshGenerationRun(targetId = id, polling = false, signal?: AbortSignal) {
     if (!targetId) return
     try {
-      const run = await apiJson<GenerationRun>(`/api/drafts/${targetId}/generation-runs/latest`)
+      const run = await apiJson<GenerationRun>(`/api/drafts/${targetId}/generation-runs/latest`, { signal })
       const current = latestRef.current
-      if (current.id !== targetId || run.draft_id !== targetId) return
+      if (signal?.aborted || current.id !== targetId || run.draft_id !== targetId) return
       if (generating(run)) sawRunningRef.current = true
       if (!polling || generating(run)) {
         setGenerationRun(previous => previous && previous.run_id > run.run_id ? previous : run)
@@ -409,75 +377,74 @@ export function DraftEditDrawer({
     if (!open) setTab('edit')
     sawRunningRef.current = false
     startedAtRef.current = 0
-    // R-206：换草稿要清掉「跟随最新」的游标，否则新稿的历史留痕会被当成新消息
-    lastSeenIdRef.current = 0
-    atBottomRef.current = true
-    setPendingNew(0)
-    setLiveQuality(null)
+    setHistoryKey(undefined)
+    if (open) setUnavailable(false)
+    tabScroll.current = {}
+    historyScroll.current = {}
+    setDebate(null)
     setGenerationRun(null)
     setUndo(null)
     setEditConflict('')
     if (!open || !id) {
-      setDiscussions([])
       setVersions([])
       setCheckInfo(null)
       setDebate(null)
       return
     }
+    const controller = new AbortController()
+    const { signal } = controller
+    editingAtStart.current = draftFingerprint(state)
     // R-278：新建稿（draft=null，自动保存刚建出 id）还没有生成记录，避免打一个必然 404 的预取
+    reviewedText.current = JSON.stringify([state.title, state.cover_text, state.script])
     if (draft) {
-      reviewedText.current = JSON.stringify([state.title, state.cover_text, state.script])
       if (draft.debate?.state === 'running') {
         sawRunningRef.current = true
         setDebate(draft.debate)
       }
-      void refreshGenerationRun(id)
+      void refreshGenerationRun(id, false, signal)
     }
-    apiJson<Discussion[]>(`/api/drafts/${id}/discussions`).then(setDiscussions).catch(() => setDiscussions([]))
-    apiJson<DraftVersion[]>(`/api/drafts/${id}/versions`).then((vs) => {
+    apiJson<DraftVersion[]>(`/api/drafts/${id}/versions`, { signal }).then((vs) => {
+      if (signal.aborted) return
       setVersions(vs)
       if (vs.length >= 2 && !cmpLeft) {
         setCmpLeft(String(vs[vs.length - 2].id))
         setCmpRight(String(vs[vs.length - 1].id))
       }
-    }).catch(() => setVersions([]))
-    apiJson<CheckInfo>(`/api/drafts/${id}/check`).then(setCheckInfo).catch(() => setCheckInfo(null))
+    }).catch(() => { if (!signal.aborted) setVersions([]) })
+    apiJson<CheckInfo>(`/api/drafts/${id}/check`, { signal }).then(info => {
+      if (!signal.aborted) setCheckInfo(info)
+    }).catch(() => { if (!signal.aborted) setCheckInfo(null) })
     // R-173：打开抽屉时先取一次 AI 状态——别人（素材库洗稿/回炉/生成）发起的任务也能看到进度
-    void refreshDebate(id)
+    void refreshDebate(id, signal)
+    return () => controller.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, id])
 
   // 讨论轮询（R-173：以服务端 state 为准；不再等 done/idle/failed 三个永远不出现的值）
   useEffect(() => {
-    if (!discussing || !id) return
+    if (!open || unavailable || !discussing || !id) return
+    const controller = new AbortController()
+    const { signal } = controller
+    let busy = false
     const timer = setInterval(async () => {
+      if (busy) return
+      busy = true
       try {
         const [row, run] = await Promise.all([
-          apiJson<DebateStatusRow>(`/api/drafts/${id}/debate-status`),
-          refreshGenerationRun(id, true)
+          apiJson<DebateStatusRow>(`/api/drafts/${id}/debate-status`, { signal }),
+          refreshGenerationRun(id, true, signal)
         ])
-        if (latestRef.current.id !== id || (!run && working)) return
-        if (!run || run.status === 'legacy') {
-          setDiscussions(await apiJson<Discussion[]>(`/api/drafts/${id}/discussions`))
-        }
+        if (signal.aborted || latestRef.current.id !== id || (!run && working)) return
         if (row.state === 'running' || generating(run)) {
           sawRunningRef.current = true
           setDebate(toDebateState(row))
-          if (generating(run)) return
-          // R-227：讨论进行中就把「豆包搜索词 / 论点 / 引用来源」拉出来展示
-          try {
-            const dq = await apiJson<Draft>(`/api/drafts/${id}`)
-            setLiveQuality(dq.quality ?? null)
-          } catch {
-            /* 抖动继续 */
-          }
           return
         }
         // 状态已消失/失败：还没确认「跑起来过」时容忍刚入队的空窗，避免误判完成
         const graceOver = startedAtRef.current > 0 && Date.now() - startedAtRef.current > 6000
         if (!sawRunningRef.current && !graceOver) return
-        const d = await apiJson<Draft>(`/api/drafts/${id}`)
-        if (latestRef.current.id !== id) return
+        const d = await apiJson<Draft>(`/api/drafts/${id}`, { signal })
+        if (signal.aborted || latestRef.current.id !== id) return
         const next = toDebateState(row)
         if (run) setGenerationRun(run)
         setDebate(next)
@@ -486,7 +453,9 @@ export function DraftEditDrawer({
         else if (!run || run.status === 'legacy') toast.success('讨论完成，正文已更新')
         else if (run.status === 'succeeded') toast.success('本次审稿已完成')
         onSaved()
-        setLiveQuality(d.quality ?? null)
+        void apiJson<DraftVersion[]>(`/api/drafts/${id}/versions`).then(rows => {
+          if (latestRef.current.id === id) setVersions(rows)
+        }).catch(() => {})
         const synced: DraftEditState = {
           id: d.id,
           title: d.title,
@@ -499,26 +468,33 @@ export function DraftEditDrawer({
           published_at: d.published_at || ''
         }
         const local = latestRef.current
-        if (run && reviewedText.current !== JSON.stringify([local.title, local.cover_text, local.script])) {
-          if (synced.script && synced.script !== local.script) {
+        if (editingAtStart.current !== draftFingerprint(local)) {
+          if (run && synced.script && synced.script !== local.script) {
             setGenerationRun({ ...run, current: false, candidate: run.candidate ?? synced })
           }
           return
         }
+        editingAtStart.current = draftFingerprint(synced)
         reviewedText.current = JSON.stringify([synced.title, synced.cover_text, synced.script])
         setState(synced)
         // R-212：这是服务端刚写回来的内容，标记已落库，别让自动保存再重复 PATCH 一遍
         autoSaver.markSaved(synced)
-      } catch {
-        /* 抖动继续 */
+      } catch (error) {
+        if (!signal.aborted && [403, 404].includes((error as { status: number }).status)) {
+          autoSaver.reset()
+          setUnavailable(true)
+        }
+      } finally {
+        busy = false
       }
     }, 3000)
-    return () => clearInterval(timer)
+    return () => {
+      controller.abort()
+      clearInterval(timer)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [discussing, working, id, onSaved, setState, autoSaver])
+  }, [open, unavailable, discussing, working, id, onSaved, setState, autoSaver])
 
-  // R-178：最近一次讨论的运行头（配置的生成方/评审方）——必须在 early return 之前，遵守 hooks 规则
-  const currentRun = useMemo(() => latestRun(discussions), [discussions])
   const versionsDesc = useMemo(() => [...versions].sort((a, b) => b.id - a.id), [versions])
   const bodyDiff = useMemo(() => {
     const l = versions.find((v) => String(v.id) === cmpLeft)
@@ -526,48 +502,6 @@ export function DraftEditDrawer({
     if (!l || !r) return null
     return buildDiff(l.script || '', r.script || '')
   }, [cmpLeft, cmpRight, versions])
-
-  // R-206：讨论留痕是「只往下长」的直播式列表——贴底时自动跟随最新，翻看历史时只累加提示。
-  useEffect(() => {
-    const maxId = maxRowId(discussions)
-    if (!maxId) return
-    const firstLoad = lastSeenIdRef.current === 0
-    const added = countNewRows(discussions, lastSeenIdRef.current)
-    lastSeenIdRef.current = maxId
-    if (firstLoad) {
-      // 首次加载：讨论在跑就直接贴底（最新在最下面）；已结束则从头看
-      if (discussing) scrollToBottom('auto')
-      return
-    }
-    if (!added) return
-    if (atBottomRef.current) scrollToBottom()
-    else setPendingNew((n) => n + added)
-  }, [discussions, discussing, scrollToBottom])
-
-  // R-206：「是否贴底」必须在**滚动视口挂载的那一刻**接管。实测 Radix 的 TabsContent 比这一层
-  // 晚一个 commit 才把内容挂上（`[tab]` 的 effect 里 ref 与 DOM 都还是 null），所以用回调 ref。
-  const detachScrollRef = useRef<(() => void) | null>(null)
-  const attachViewport = useCallback((el: HTMLDivElement | null) => {
-    detachScrollRef.current?.()
-    detachScrollRef.current = null
-    viewportRef.current = el
-    if (!el) return
-    const onScroll = () => {
-      const near = isNearBottom(el)
-      atBottomRef.current = near
-      if (near) setPendingNew(0)
-    }
-    onScroll()
-    el.addEventListener('scroll', onScroll, { passive: true })
-    detachScrollRef.current = () => el.removeEventListener('scroll', onScroll)
-  }, [])
-
-  // R-206：切进「讨论」tab 时若讨论正在跑，直接落到底部——否则新留痕的入场动画又播在屏幕外
-  useEffect(() => {
-    if (tab !== 'discuss' || !discussing) return
-    const raf = requestAnimationFrame(() => scrollToBottom('auto'))
-    return () => cancelAnimationFrame(raf)
-  }, [tab, discussing, scrollToBottom])
 
   const canDiscuss = !!(state.script.trim() || draft?.original_script?.trim())
 
@@ -738,6 +672,54 @@ export function DraftEditDrawer({
     }
   }
 
+  // 来源定位只改选区。跨格式标记时由 ProseMirror 文档计算位置，不使用服务端字符偏移。
+  function locateSource({ field, text }: SourceQuote, saved: Draft): string {
+    const local = latestRef.current
+    if (unsaved || editConflict || local.id !== saved.id || !text ||
+        local.title !== saved.title || local.cover_text !== saved.cover_text || local.script !== saved.script) return '稿件已修改'
+    const body = tabsRef.current?.parentElement
+    const fieldInput = (name: string) => body?.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+      `[data-draft-field="${name}"] :is(input,textarea)`
+    )
+    // 标题和封面字输入框在确认候选前还可能有尚未写入 state 的输入。
+    if (fieldInput('title')?.value !== local.title || fieldInput('cover_text')?.value !== local.cover_text) return '稿件已修改'
+    const value = local[field]
+    const at = value.indexOf(text)
+    if (at < 0) return '未找到原句'
+    if (value.indexOf(text, at + 1) >= 0) return '有多处相同原句'
+    const editor = field === 'script' ? editorRef.current : null
+    const input = fieldInput(field)
+    let highlight: () => void
+    if (editor && !editor.isDestroyed) {
+      let plain = ''
+      const offsets: number[] = []
+      editor.state.doc.descendants((node, pos) => {
+        if (node.isTextblock && plain) plain += '\n'
+        if (!node.text) return
+        for (let i = 0; i < node.text.length; i++) offsets[plain.length + i] = pos + i
+        plain += node.text
+      })
+      const start = plain.indexOf(text)
+      if (start < 0 || offsets[start] == null || offsets[start + text.length - 1] == null) return '未找到原句'
+      if (plain.indexOf(text, start + 1) >= 0) return '有多处相同原句'
+      highlight = () => {
+        if (!editor.isDestroyed) editor.chain().focus().setTextSelection({
+          from: offsets[start], to: offsets[start + text.length - 1] + 1
+        }).scrollIntoView().run()
+      }
+    } else if (input && input.value === value) {
+      highlight = () => {
+        input.focus()
+        input.setSelectionRange(at, at + text.length)
+        input.scrollIntoView?.({ block: 'center' })
+      }
+    } else return '未能定位，请在当前稿中核对原句'
+    if (field === 'script') setPreview(false)
+    selectTab('edit')
+    requestAnimationFrame(() => { if (latestRef.current === local) highlight() })
+    return ''
+  }
+
   function locateIssue(quote: string) {
     setPreview(false)
     requestAnimationFrame(() => {
@@ -811,6 +793,7 @@ export function DraftEditDrawer({
       const reviewing = options && ('review_only' in options || ('retry' in options && generationRun?.stage === 'review'))
       toast.success(reviewing ? '已提交审稿' : '已提交重新生成')
       reviewedText.current = JSON.stringify([state.title, state.cover_text, state.script])
+      editingAtStart.current = draftFingerprint(state)
       setUndo(null)
       sawRunningRef.current = false
       startedAtRef.current = Date.now()
@@ -830,9 +813,11 @@ export function DraftEditDrawer({
     if (!id) return
     try {
       await apiJson(`/api/drafts/${id}/discuss`, { method: 'POST', body: '{}' })
+      editingAtStart.current = draftFingerprint(state)
       // R-173：乐观进入 running（后端 worker 接手后会写入真实步骤）
       sawRunningRef.current = false
       startedAtRef.current = Date.now()
+      setHistoryKey(undefined)
       setDebate({ state: 'running', kind: 'discuss', note: '讨论已入队，正在准备…', actor: '', phase: 'queued', round: null, rounds: null })
     } catch (e) {
       toast.error((e as Error).message)
@@ -853,11 +838,24 @@ export function DraftEditDrawer({
     }
   }
 
-  // R-178：本篇生成模型优先用「最近一次讨论的运行头」（切模型后仍显示当时那次），quality 兜底
-  const info = draft ? discussionModelInfo(discussions, draft) : ''
+  const info = draft ? discussionModelInfo([], draft) : ''
   const q = draft?.quality || {}
-  // R-227：优先用讨论中实时拉到的 quality（证据先落库），否则用打开时的草稿
-  const evi = liveQuality ?? draft?.quality
+  const modern = generationRun && generationRun.status !== 'legacy'
+  const linkedKey = modern ? `generation:${generationRun.run_id}`
+    : typeof q.discussion_header_id === 'number' ? `discussion:${q.discussion_header_id}` : ''
+  function openRecord(next: string) {
+    setHistoryKey(linkedKey)
+    selectTab(next)
+  }
+
+  if (unavailable) return (
+    <Drawer open={open} onOpenChange={v => { if (!v) onClose() }}>
+      <DrawerBody>
+        <p role="alert" className="my-4 text-sm">当前稿件已不可见。</p>
+        <Button onClick={onClose}>返回工作台</Button>
+      </DrawerBody>
+    </Drawer>
+  )
 
   return (
     <Drawer
@@ -935,28 +933,30 @@ export function DraftEditDrawer({
             </motion.div>
           )}
         </AnimatePresence>
-        <DraftMetaForm
-          state={state}
-          setState={setState}
-          videos={videos}
-          titleOptions={titleOptions}
-          coverTextOptions={coverTextOptions}
-          tagOptions={tagOptions}
-          draft={draft}
-          onSaved={onSaved}
-        />
+        <MotionConfig reducedMotion="user">
+        <Tabs ref={tabsRef} value={tab} onValueChange={selectTab} className="min-w-0">
+          <div className="overflow-x-auto">
+            <TabsList className="max-md:flex-nowrap max-md:[&>button]:px-2">
+              <TabsTrigger value="edit">编辑</TabsTrigger>
+              <TabsTrigger value="discuss">模型讨论</TabsTrigger>
+              <TabsTrigger value="sources">联网来源</TabsTrigger>
+              <TabsTrigger value="compare">正文对比</TabsTrigger>
+              <TabsTrigger value="versions">版本{versions.length ? ` (${versions.length})` : ''}</TabsTrigger>
+            </TabsList>
+          </div>
 
-        {/* R-206：受控 Tabs —— 切进讨论 tab 时要能把最新留痕滚进视野 */}
-        <Tabs value={tab} onValueChange={setTab} className="mt-4">
-          <TabsList>
-            <TabsTrigger value="edit">编辑</TabsTrigger>
-            {(!generationRun || generationRun.status === 'legacy') && <TabsTrigger value="discuss">讨论（双模型留痕）</TabsTrigger>}
-            <TabsTrigger value="compare">正文对比</TabsTrigger>
-            <TabsTrigger value="versions">版本{versions.length ? ` (${versions.length})` : ''}</TabsTrigger>
-          </TabsList>
-
-          {/* 编辑 */}
-          <TabsContent value="edit" className="space-y-3">
+          {/* 保留编辑器实例，回看记录时不丢光标与撤销栈。 */}
+          <TabsContent value="edit" forceMount hidden={tab !== 'edit'} className="space-y-3">
+            <DraftMetaForm
+              state={state}
+              setState={setState}
+              videos={videos}
+              titleOptions={titleOptions}
+              coverTextOptions={coverTextOptions}
+              tagOptions={tagOptions}
+              draft={draft}
+              onSaved={onSaved}
+            />
             <div className="flex flex-wrap items-center gap-2">
               <label className="text-xs font-medium text-muted-foreground">口播脚本（Markdown，可插图）</label>
               <span className="flex-1" />
@@ -1016,12 +1016,13 @@ export function DraftEditDrawer({
             {/* R-173/R-227：AI 讨论/生成进行中，正文置灰只读，中间浮出「哪个模型在干嘛」动画 */}
             <div className="relative">
               <div className={cn(discussing && 'pointer-events-none select-none opacity-50')}>
-                {preview ? (
+                {preview && (
                   <div
                     className="prose-echo min-h-72 rounded-lg border border-border px-4 py-3 text-sm"
                     dangerouslySetInnerHTML={{ __html: md.render(state.script || '') }}
                   />
-                ) : (
+                )}
+                <div hidden={preview} data-draft-field="script">
                   <ErrorBoundary
                     fallback={
                       <div className="space-y-2">
@@ -1037,7 +1038,7 @@ export function DraftEditDrawer({
                   >
                     <ScriptEditor editorRef={editorRef} value={state.script} onChange={(v) => setState({ ...state, script: v })} />
                   </ErrorBoundary>
-                )}
+                </div>
               </div>
               <AnimatePresence>
                 {discussing && (
@@ -1104,6 +1105,55 @@ export function DraftEditDrawer({
             )}
 
             {editConflict && <p role="alert" className="text-xs text-warning">{editConflict}</p>}
+            {(generationRun || info || q.sources || q.online_sources || q.discussion_header_id != null) && (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button size="sm" variant="outline" onClick={() => openRecord('discuss')}>查看模型讨论</Button>
+                <Button size="sm" variant="outline" onClick={() => openRecord('sources')}>查看联网来源</Button>
+              </div>
+            )}
+            {!modern && !!(q.outline || q.outlines?.length || q.station) && (
+              <EvidencePanel outlines={q.outlines} outline={q.outline} station={q.station} outlineDrift={!!q.outline_drift} />
+            )}
+            {/* R-207：生成自检（红线=硬问题；口癖/高频词覆盖率/AI 腔词=只诊断、不触发重写） */}
+            {!!draft?.quality?.diagnostics && (
+              <div className="rounded-lg border border-border p-2.5">
+                <div className="flex flex-wrap items-center gap-1.5 text-xs md:text-[11px]">
+                  <Stethoscope className="h-3.5 w-3.5 shrink-0 text-accent" />
+                  <span className="font-medium">生成自检</span>
+                  {draft.quality.passed === false ? (
+                    <Badge variant="destructive" className="text-xs md:text-[10px]">踩红线</Badge>
+                  ) : (
+                    <Badge variant="success" className="text-xs md:text-[10px]">无红线</Badge>
+                  )}
+                  <span className="tnum text-muted-foreground">
+                    像作者 {Math.round((draft.quality.diagnostics.style_coverage ?? 0) * 100)}%
+                  </span>
+                  <span className="text-muted-foreground/70">（口癖/高频词覆盖率仅诊断，不作为重写依据）</span>
+                </div>
+                {!!draft.quality.issues?.length && (
+                  <ul className="mt-1 list-inside list-disc text-xs md:text-[11px] text-destructive">
+                    {draft.quality.issues.map((iss, i) => (
+                      <li key={i}>{iss}</li>
+                    ))}
+                  </ul>
+                )}
+                {!!(draft.quality.diagnostics.style_matched?.length || draft.quality.diagnostics.style_missing?.length) && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                    {(draft.quality.diagnostics.style_matched || []).map((w) => (
+                      <Badge key={w} variant="success" className="text-xs md:text-[10px]">{w}</Badge>
+                    ))}
+                    {(draft.quality.diagnostics.style_missing || []).map((w) => (
+                      <span key={w} className="rounded-full bg-muted px-1.5 py-0.5 text-xs md:text-[10px] text-muted-foreground">{w}</span>
+                    ))}
+                  </div>
+                )}
+                {!!draft.quality.diagnostics.ai_cliche?.length && (
+                  <p className="mt-1 text-xs md:text-[11px] text-warning">
+                    AI 腔词：{draft.quality.diagnostics.ai_cliche.join('、')}
+                  </p>
+                )}
+              </div>
+            )}
             {generationRun && (
               <GenerationRunPanels
                 key={generationRun.run_id}
@@ -1145,179 +1195,22 @@ export function DraftEditDrawer({
             )}
           </TabsContent>
 
-          {/* 讨论 */}
-          <TabsContent value="discuss">
-            {!id ? (
-              <div className="flex h-40 items-center justify-center text-sm text-muted-foreground">先保存草稿，再让双模型基于原文讨论</div>
-            ) : (
-              <div className="space-y-3">
-                {/* R-173：顶部状态条——正在思考的模型 + 三点跳动 + 第 x/y 轮；中断时给出标记 */}
-                {/* R-206：key 只跟 state（running↔failed）。原先 key 含 note，讨论每换一步就整条重挂：
-                    三点动画被打断重来、状态区先空一下、下面的留痕列表被顶上顶下 */}
-                {/* R-206：**不能**给这层 `initial={false}`——它会让子组件的 `initial` 变成 false，
-                    三点跳动的关键帧动画（`opacity:[…]`/`y:[…]` 循环）会停在第一帧不再跑（生产包实测：98 帧里
-                    `opacity` 恒 0.25、`transform` 恒 none、零个 WAAPI 动画）。草稿页卡片的同一组件没有这层就没问题。 */}
-                <AnimatePresence>
-                  {!!debate && <DraftAiStatus key={debate.state} debate={debate} />}
-                </AnimatePresence>
-                {!discussions.length && !discussing && (
-                  <div className="flex h-32 flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
-                    <MessageSquare className="h-5 w-5" />
-                    暂无讨论记录
-                    <Button size="sm" disabled={!canDiscuss} onClick={startDiscussion}>讨论</Button>
-                    {!canDiscuss && <span className="text-xs">这篇草稿没有可讨论的原文或正文</span>}
-                  </div>
+          {(tab === 'discuss' || tab === 'sources') && open && (
+            <TabsContent value={tab}>
+              <DraftHistory key={id} draftId={id} view={tab === 'discuss' ? 'discussion' : 'sources'}
+                selected={historyKey} select={setHistoryKey} positions={historyScroll.current}
+                running={discussing} debate={debate}
+                onUnavailable={() => { autoSaver.reset(); setUnavailable(true) }}
+                onRunning={() => { void refreshDebate(id); void refreshGenerationRun(id) }}
+                onLocate={locateSource}
+                legacyAction={!modern && canDiscuss && (
+                  <Button variant="secondary" size="sm" disabled={unsaved || reworking} onClick={startDiscussion}>
+                    {info || debate?.state === 'failed' ? '重新讨论' : '讨论'}
+                  </Button>
                 )}
-                {/* R-178：本次讨论用的是哪两个模型（最近一次运行头，切模型后仍显示历史那次） */}
-                {!!currentRun && (
-                  <motion.div
-                    initial={{ opacity: 0.85, y: 8 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={softIn}
-                    className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2.5 py-2 text-xs md:text-[11px]"
-                  >
-                    <Cpu className="h-3.5 w-3.5 shrink-0 text-accent" />
-                    <span className="text-muted-foreground">本次讨论：</span>
-                    <ModelChip label={currentRun.gen} tone="gen" />
-                    <span className="text-muted-foreground">×</span>
-                    <ModelChip label={currentRun.critic} tone="critic" />
-                    {!!currentRun.rounds && (
-                      <span className="text-muted-foreground">
-                        · 讨论 {currentRun.rounds_done ?? currentRun.rounds}/{currentRun.rounds} 轮
-                      </span>
-                    )}
-                    {currentRun.degraded === true && <Badge variant="warning">存在降级</Badge>}
-                  </motion.div>
-                )}
-                {/* R-207：生成自检（红线=硬问题；口癖/高频词覆盖率/AI 腔词=只诊断、不触发重写） */}
-                {!!draft?.quality?.diagnostics && (
-                  <div className="rounded-lg border border-border p-2.5">
-                    <div className="flex flex-wrap items-center gap-1.5 text-xs md:text-[11px]">
-                      <Stethoscope className="h-3.5 w-3.5 shrink-0 text-accent" />
-                      <span className="font-medium">生成自检</span>
-                      {draft.quality.passed === false ? (
-                        <Badge variant="destructive" className="text-xs md:text-[10px]">踩红线</Badge>
-                      ) : (
-                        <Badge variant="success" className="text-xs md:text-[10px]">无红线</Badge>
-                      )}
-                      <span className="tnum text-muted-foreground">
-                        像作者 {Math.round((draft.quality.diagnostics.style_coverage ?? 0) * 100)}%
-                      </span>
-                      <span className="text-muted-foreground/70">（口癖/高频词覆盖率仅诊断，不作为重写依据）</span>
-                    </div>
-                    {!!draft.quality.issues?.length && (
-                      <ul className="mt-1 list-inside list-disc text-xs md:text-[11px] text-destructive">
-                        {draft.quality.issues.map((iss, i) => (
-                          <li key={i}>{iss}</li>
-                        ))}
-                      </ul>
-                    )}
-                    {!!(draft.quality.diagnostics.style_matched?.length || draft.quality.diagnostics.style_missing?.length) && (
-                      <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                        {(draft.quality.diagnostics.style_matched || []).map((w) => (
-                          <Badge key={w} variant="success" className="text-xs md:text-[10px]">{w}</Badge>
-                        ))}
-                        {(draft.quality.diagnostics.style_missing || []).map((w) => (
-                          <span key={w} className="rounded-full bg-muted px-1.5 py-0.5 text-xs md:text-[10px] text-muted-foreground">{w}</span>
-                        ))}
-                      </div>
-                    )}
-                    {!!draft.quality.diagnostics.ai_cliche?.length && (
-                      <p className="mt-1 text-xs md:text-[11px] text-warning">
-                        AI 腔词：{draft.quality.diagnostics.ai_cliche.join('、')}
-                      </p>
-                    )}
-                  </div>
-                )}
-                {/* R-227：本篇论点 + 联网引用来源（可切换标签、右侧可收起） */}
-                <EvidencePanel
-                  outlines={evi?.outlines}
-                  outline={evi?.outline}
-                  sources={evi?.sources}
-                  onlineSources={evi?.online_sources}
-                  references={evi?.references}
-                  queries={evi?.search_queries}
-                  station={evi?.station}
-                  outlineDrift={!!evi?.outline_drift}
-                />
-                <div className="relative">
-                  <ScrollArea className="max-h-[52vh]" viewportRef={attachViewport}>
-                    {/* R-206：用标准列表入场（`listVariants` + `itemVariants`，与草稿页卡片墙同一套观感）。
-                        原先外层 `initial={false}` 把「切进 tab 时已经在的这批留痕」的入场动画整个吃掉（实测 110 帧 0 帧在动），
-                        后来改成单条 `softIn`（0.85→1 + y10）又太轻——作者反馈「手动切到讨论 tab 没有动画」，逐帧截图确认肉眼分辨不出。
-                        注意：这里**不能**再用 `initial={false}`，否则又变回「一进 tab 就全在」。 */}
-                    <motion.div variants={listVariants} initial="initial" animate="animate" className="space-y-2.5 pr-2">
-                      <AnimatePresence>
-                        {discussions.filter((m) => !isRunRow(m)).map((m) => (
-                          <motion.div
-                            key={m.id}
-                            variants={itemVariants}
-                            className={cn(
-                              'rounded-lg border px-3 py-2.5',
-                              m.kind === 'critique' ? 'border-accent/30 bg-accent-soft/40' : 'border-border bg-muted/40'
-                            )}
-                          >
-                            <div className="mb-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
-                              <b>{discussRoleLabel(m)}</b>
-                              {/* R-178：显示真实模型 + 版本，不再显示 model1/model2（系统说明行没有模型，不挂标签） */}
-                              {TALK_KINDS.has(m.kind) && (
-                                <motion.span
-                                  initial={{ opacity: 0.85 }}
-                                  animate={{ opacity: 1 }}
-                                  transition={softIn}
-                                  className={cn(
-                                    'rounded px-1 py-0.5 text-xs md:text-[10px]',
-                                    m.model_label ? 'bg-accent-soft text-accent' : 'bg-muted text-muted-foreground'
-                                  )}
-                                  title={m.model_id ? `${m.vendor}/${m.model_id}` : '这条留痕产生时还没有记录模型版本'}
-                                >
-                                  {discussModelLabel(m)}
-                                </motion.span>
-                              )}
-                              <span className="text-muted-foreground">
-                                {{ draft: '初稿', critique: '评审', revise: '修订', note: '说明' }[m.kind as string] || m.kind} · 第{m.round}轮
-                              </span>
-                              {!!m.created_at && (
-                                <span className="text-muted-foreground/70">{fmtDate(m.created_at)}</span>
-                              )}
-                            </div>
-                            <p className="whitespace-pre-wrap text-xs leading-relaxed">{m.content}</p>
-                          </motion.div>
-                        ))}
-                      </AnimatePresence>
-                    </motion.div>
-                  </ScrollArea>
-                  {/* R-206：作者向上翻看历史时不抢滚动条，改成可点的「N 条新留痕 ↓」。
-                      钉在滚动区**右上角**（不是底部）：DrawerBody 本身可滚，tab 内容比可视区高
-                      （标题/封面上方那半屏表单 + 列表 52vh），底部的浮层会被 body 裁掉一半；
-                      顶端则始终在视野内，且作者翻历史时正好在看这一带。用实底 `bg-card` 才压得住正文。 */}
-                  <div className="pointer-events-none absolute right-2 top-2 z-10">
-                    <AnimatePresence initial={false}>
-                      {pendingNew > 0 && (
-                        <motion.button
-                          key="pending-new"
-                          data-testid="discuss-new-badge"
-                          initial={{ opacity: 0.85, y: -6 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          exit={{ opacity: 0, y: -6, transition: { duration: 0.15 } }}
-                          transition={softIn}
-                          onClick={() => scrollToBottom()}
-                          className="pointer-events-auto cursor-pointer rounded-full border border-accent/40 bg-card px-3 py-1 text-xs md:text-[11px] font-medium text-accent shadow-[var(--shadow-card)]"
-                        >
-                          {pendingNew} 条新留痕 ↓
-                        </motion.button>
-                      )}
-                    </AnimatePresence>
-                  </div>
-                </div>
-                {!discussing && (!!discussions.length || debate?.state === 'failed') && (
-                  <div className="pt-1 text-center">
-                    <Button variant="secondary" size="sm" disabled={!canDiscuss} onClick={startDiscussion}>重新讨论</Button>
-                  </div>
-                )}
-              </div>
-            )}
-          </TabsContent>
+              />
+            </TabsContent>
+          )}
 
           {/* 正文对比 */}
           <TabsContent value="compare">
@@ -1395,6 +1288,7 @@ export function DraftEditDrawer({
             )}
           </TabsContent>
         </Tabs>
+        </MotionConfig>
       </DrawerBody>
 
       <DrawerFooter>

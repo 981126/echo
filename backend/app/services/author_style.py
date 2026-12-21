@@ -23,6 +23,8 @@ def _creator_filter(db: Session):
     """归属过滤：存在当前主博主时只学习该博主数据（多主博主隔离，D-028）。"""
     from .creator_service import get_current_creator
 
+    if db.info.get("discussion_creator_id"):
+        return db.info["discussion_creator_id"]
     creator = get_current_creator(db)
     return creator.id if creator else None
 
@@ -30,14 +32,12 @@ def _creator_filter(db: Session):
 def benchmark_context_lines(db: Session) -> str:
     """当前主博主挂的对标博主风格参考（R-030⑤：仅参考，不污染主博主语料）。"""
     from ..models.platform import Creator
-    from .creator_service import get_current_creator
-
-    creator = get_current_creator(db)
-    if creator is None:
+    creator_id = _creator_filter(db)
+    if creator_id is None:
         return ""
     rows = (
         db.query(Creator)
-        .filter(Creator.kind == "benchmark", Creator.parent_id == creator.id, Creator.deleted_at.is_(None), Creator.note != "")
+        .filter(Creator.kind == "benchmark", Creator.parent_id == creator_id, Creator.deleted_at.is_(None), Creator.note != "")
         .all()
     )
     return "\n".join(f"- 对标「{c.name}」：{c.note}" for c in rows)
@@ -277,7 +277,11 @@ def _style_anchor_samples(db: Session, limit: int = 5) -> list[str]:
         return []
     from ..models.video import Video
 
-    by_id = {v.id: v for v in db.query(Video).filter(Video.id.in_(ids)).all()}
+    videos = db.query(Video).filter(Video.id.in_(ids))
+    creator_id = _creator_filter(db)
+    if creator_id:
+        videos = videos.filter(Video.creator_id == creator_id)
+    by_id = {v.id: v for v in videos}
     out: list[str] = []
     for vid in ids:
         v = by_id.get(vid)

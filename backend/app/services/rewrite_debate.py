@@ -17,13 +17,8 @@ from . import budget_settings, draft_status, llm_router
 from .author_style import _persona_context, _style_profile_lines, _style_samples, author_style_context
 from .llm import LLMError
 from .prompt_service import get_prompt
-from .discussion_service import (
-    add_discussion as _add,
-    add_note as _note,
-    finish_run_header as _finish_run_header,
-    slot_meta as _slot_meta,
-    start_run_header as _run_header,
-)
+from .discussion_service import DiscussionRun, recording, slot_meta as _slot_meta
+from .search_record import preserve_unassigned, search_record
 
 log = get_logger("rewrite_debate")
 
@@ -94,6 +89,7 @@ def _evidence_and_station(
     creator_id: int | None,
     persona: str,
     picker,
+    history: DiscussionRun | None = None,
 ) -> tuple[dict, dict, dict]:
     """R-241：联网证据与站内证据**并发**获取。
 
@@ -114,7 +110,10 @@ def _evidence_and_station(
             creator_id=creator_id,
             persona=persona,
             picker=picker,
+            on_search=history.save_search if history else None,
         )
+        if history:
+            history.save_search(ev.get("search") or search_record("unknown"))
         station, station_meta = station_future.result()
     finally:
         station_exec.shutdown(wait=False, cancel_futures=True)
@@ -126,6 +125,7 @@ def _status(
     draft_id: int,
     text: str,
     *,
+    history: DiscussionRun,
     kind: str = "debate",
     actor: str = "",
     phase: str = "",
@@ -136,6 +136,7 @@ def _status(
 
     卡片与讨论 tab 都读它；`actor/phase/round/rounds` 让前端不必解析文案就能画状态条。
     """
+    history.update(phase=phase)
     draft_status.set_running(
         db,
         draft_id,
@@ -242,10 +243,17 @@ def run_source_discussion(
     settings=None,
     source_text: str = "",
     source_title: str = "",
+    task_id: int | None = None,
 ) -> dict:
     """基于洗稿素材或历史原文执行讨论，不接受普通选题生成。"""
     if not source_text.strip():
         raise ValueError("普通生成请使用 generation_pipeline")
+    with recording(db, "discuss", draft.creator_id, task_id, draft.id) as history:
+        return _source_discussion(db, draft, topic, history, source_text, source_title, settings)
+
+
+def _source_discussion(db: Session, draft: Draft, topic: str, history: DiscussionRun,
+                       source_text: str, source_title: str, settings=None) -> dict:
     from .author_style import _self_check, style_diagnostics
 
     settings = settings or get_settings()
@@ -257,7 +265,7 @@ def run_source_discussion(
     critic_llm = _side_llm(route, critic)
     rounds_total = debate_rounds(db, settings)
     # R-178：先落「本次讨论的运行头」——记录当时配置的生成方/评审方（切模型后仍可回溯），结束时回填结果
-    run_header_id = _run_header(db, draft.id, gen_slot, critic_slot, rounds_total)
+    history.start(draft.id, gen_slot, critic_slot, rounds_total)
     gen_label = _slot_meta(gen_slot)["label"]
     critic_label = _slot_meta(critic_slot)["label"]
 
@@ -277,6 +285,7 @@ def run_source_discussion(
         db,
         draft.id,
         "正在联网检索参考（豆包 + DeepSeek），随后由生成方按人设选文…",
+        history=history,
         actor=gen,
         phase="evidence",
         rounds=rounds_total,
@@ -289,13 +298,16 @@ def run_source_discussion(
         creator_id=draft.creator_id,
         persona=_persona_brief(ctx),
         picker=gen_llm,
+        history=history,
     )
     evidence_block = "\n\n".join(x for x in (ev.get("block") or "", station.get("block") or "") if x)
     # R-227：证据先落库——讨论进行中前端「论点/引用来源」即时可见（不必等跑完）
     _merge_quality(
         db,
         draft,
+        history,
         {
+            "discussion_header_id": history.header_id,
             "search_queries": ev.get("queries") or [],
             "online_sources": public_items(ev.get("sources") or []),
             "references": public_items(ev.get("selected") or [], 5),
@@ -305,8 +317,9 @@ def run_source_discussion(
 
     # 1) 初稿：优先生成方，失败自动换评审方（降级留痕）
     initial = None
-    if db.query(DraftDiscussion).filter(DraftDiscussion.draft_id == draft.id).count() > 0:
-        _note(db, draft.id, 0, "—— 重新讨论（基于原文）——")
+    if db.query(DraftDiscussion.id).filter(DraftDiscussion.draft_id == draft.id,
+                                            DraftDiscussion.id != history.header_id).first():
+        history.note(0, "—— 重新讨论（基于原文）——")
     initial_system = get_prompt("rewrite_from_source", db)
     initial_user = (
         f"{author_style_context(db)}\n\n"
@@ -320,6 +333,7 @@ def run_source_discussion(
             db,
             draft.id,
             f"{gen_label or name} 正在起草初稿…（生成方）",
+            history=history,
             actor=name,
             phase="draft",
             rounds=rounds_total,
@@ -344,11 +358,11 @@ def run_source_discussion(
                 "shells": data.get("shells") if isinstance(data.get("shells"), dict) else {},
                 "tags": [str(t).strip() for t in (data.get("tags") or []) if str(t).strip()] if source_text else [],
                 "outlines": _parse_outlines(data),
-                "sources_raw": data.get("sources") if isinstance(data.get("sources"), list) else [],
+                "sources_raw": data.get("sources") if isinstance(data.get("sources"), list) else None,
             }
             break
-        except Exception as exc:  # noqa: BLE001
-            _note(db, draft.id, 0, f"{name} 初稿失败：{str(exc)[:200]}；切换下一位")
+        except Exception:  # noqa: BLE001
+            history.note(0, f"{name} 初稿失败：模型请求异常；切换下一位")
     if not initial:
         raise LLMError("生成方与评审方初稿生成均失败")
 
@@ -360,18 +374,20 @@ def run_source_discussion(
     if source_text:
         draft.original_script = source_text  # R-155：原文对照展示「原文 vs 讨论后」
         draft.tags = merge_tags(draft.tags, initial["tags"])  # R-155：标签合并去重
-    db.commit()
     # R-227：初稿一出来就把论点/引用来源落库（讨论中即可核对）
     _merge_quality(
         db,
         draft,
+        history,
         {
             "outline": initial["outlines"][0]["claim"] if initial.get("outlines") else "",
             "outlines": initial.get("outlines") or [],
             "sources": public_items(resolve_used(ev.get("selected") or [], initial.get("sources_raw") or [])),
         },
     )
-    _add(db, draft.id, 0, initial["model"], "draft", draft.script, llm=initial.get("llm"))
+    history.message(0, initial["model"], "draft", draft.script, llm=initial.get("llm"),
+                    cited=resolve_used(ev.get("selected") or [], initial["sources_raw"])
+                    if initial["sources_raw"] is not None else None)
 
     # 2) N 轮讨论：评审方挑刺 → 生成方修订
     # R-228：证据块（联网+站内）拼进 system，每轮调用都可见；R-254：放开为可扩写素材、不再禁编造。
@@ -397,6 +413,7 @@ def run_source_discussion(
             db,
             draft.id,
             f"{critic_label or critic} 正在评审第 {r}/{rounds_total} 轮…",
+            history=history,
             actor=critic,
             phase="critique",
             round_no=r,
@@ -410,15 +427,16 @@ def run_source_discussion(
                 0.4,
                 budget_settings.budget_for(db, "debate_critique"),
             )
-        except Exception as exc:  # noqa: BLE001
-            break_reason = f"第 {r}/{rounds_total} 轮评审失败（{str(exc)[:120]}），已按当前稿定稿，可重新讨论"
-            _note(db, draft.id, r, f"评审方({critic})失败：{str(exc)[:200]}，以当前稿定稿")
+        except Exception:  # noqa: BLE001
+            break_reason = f"第 {r}/{rounds_total} 轮评审失败（模型请求异常），已按当前稿定稿，可重新讨论"
+            history.note(r, f"评审方({critic})失败：模型请求异常，以当前稿定稿")
             break
-        _add(db, draft.id, r, critic, "critique", critique, llm=critic_llm)
+        history.message(r, critic, "critique", critique, llm=critic_llm)
         _status(
             db,
             draft.id,
             f"{gen_label or gen} 正在按评审修订第 {r}/{rounds_total} 轮…",
+            history=history,
             actor=gen,
             phase="revise",
             round_no=r,
@@ -432,14 +450,13 @@ def run_source_discussion(
                 0.7,
                 budget_settings.budget_for(db, "debate_revise"),
             )
-        except Exception as exc:  # noqa: BLE001
-            break_reason = f"第 {r}/{rounds_total} 轮修订失败（{str(exc)[:120]}），保留上一稿，可重新讨论"
-            _note(db, draft.id, r, f"修订方({gen})失败：{str(exc)[:200]}，保留上一稿")
+        except Exception:  # noqa: BLE001
+            break_reason = f"第 {r}/{rounds_total} 轮修订失败（模型请求异常），保留上一稿，可重新讨论"
+            history.note(r, f"修订方({gen})失败：模型请求异常，保留上一稿")
             break
         latest = revised
         draft.script = latest
-        db.commit()
-        _add(db, draft.id, r, gen, "revise", latest, llm=gen_llm)
+        history.message(r, gen, "revise", latest, llm=gen_llm)
         rounds_done = r
 
     # 3) 生成后自检（R-207）：**只有红线**才触发一次收口重写；
@@ -450,6 +467,7 @@ def run_source_discussion(
             db,
             draft.id,
             f"{gen_label or gen} 正在做最后一次收口修订…",
+            history=history,
             actor=gen,
             phase="selfcheck",
             rounds=rounds_total,
@@ -465,19 +483,21 @@ def run_source_discussion(
             )
             latest = fixed
             draft.script = latest
-            db.commit()
-            _add(db, draft.id, rounds_total + 1, gen, "revise", latest, llm=gen_llm)
+            history.message(rounds_total + 1, gen, "revise", latest, llm=gen_llm)
             issues, coverage = _self_check(db, draft.script)
-        except Exception as exc:  # noqa: BLE001 收口失败保留原稿
-            _note(db, draft.id, rounds_total + 1, f"自检收口修订失败：{str(exc)[:200]}，保留当前稿")
+        except LLMError:  # 收口失败保留原稿
+            history.note(rounds_total + 1, "自检收口修订失败：模型请求异常，保留当前稿")
 
     diagnostics = style_diagnostics(db, draft.script)
     degraded = bool(gen_llm.degraded or critic_llm.degraded or initial["model"] != gen)
     # R-227：论点 / 引用来源 / 联网留痕 落库（引用编号越界=疑似编造来源，剔除）
     outlines = initial.get("outlines") or []
     used_sources = resolve_used(ev.get("selected") or [], initial.get("sources_raw") or [])
+    history.check(lock=True)
     draft.quality = json.dumps(
         {
+            **preserve_unassigned(draft.quality),
+            "discussion_header_id": history.header_id,
             "models": {"gen": f"{gen}({gen_slot['vendor']}/{gen_slot['model']})", "critic": f"{critic}({critic_slot['vendor']}/{critic_slot['model']})"},
             "used": {"gen": gen_llm.routing()["used"], "critic": critic_llm.routing()["used"]},
             "fallback": degraded,
@@ -510,7 +530,8 @@ def run_source_discussion(
     else:
         _clear_status(db, draft.id)
     # R-178：回填运行头（实际跑完几轮 / 是否降级）
-    _finish_run_header(db, run_header_id, rounds_done=rounds_done, degraded=degraded)
+    history.update(rounds_done=rounds_done, degraded=degraded, phase="done",
+                   status="interrupted" if break_reason else "succeeded")
     return {
         "draft_id": draft.id,
         "title": draft.title,
@@ -522,7 +543,7 @@ def run_source_discussion(
     }
 
 
-def _merge_quality(db: Session, draft: Draft, patch: dict) -> None:
+def _merge_quality(db: Session, draft: Draft, history: DiscussionRun, patch: dict) -> None:
     """R-227：把证据/论点**增量**写进 `Draft.quality` 并提交，让讨论进行中前端就能看到。"""
     try:
         cur = json.loads(draft.quality or "{}")
@@ -530,9 +551,15 @@ def _merge_quality(db: Session, draft: Draft, patch: dict) -> None:
             cur = {}
     except (TypeError, ValueError):
         cur = {}
+    history.check(lock=True)
+    if "discussion_header_id" in patch:
+        cur.update(preserve_unassigned(draft.quality))
+        for field in ("sources", "outline", "outlines", "outline_drift"):
+            cur.pop(field, None)
     cur.update(patch)
     draft.quality = json.dumps(cur, ensure_ascii=False)
-    db.commit()
+    if "discussion_header_id" in patch:
+        db.commit()  # 初稿的质量、正文及其消息由紧随其后的 message 一并提交。
 
 
 def _parse_outlines(data: dict) -> list[dict]:
@@ -597,11 +624,12 @@ def run_rewrite_debate(db: Session, payload: dict) -> dict:
     初稿先由生成方按原文改写，随后评审方/生成方交替多轮打磨；
     每轮写 draft_discussions 留痕，最终稿落 drafts（含 original_script / source_ref）。
     """
-    from ..models.platform import Creator
+    owner_id = int(payload.get("owner_id") or 0)
+    with recording(db, "rewrite", owner_id, payload.get("task_id")) as history:
+        return _rewrite(db, payload, owner_id, history)
 
-    owner = db.get(Creator, int(payload.get("owner_id") or 0))
-    if owner is None:
-        raise LLMError("主博主不存在")
+
+def _rewrite(db: Session, payload: dict, owner_id: int, history: DiscussionRun) -> dict:
     source_title = str(payload.get("title") or "").strip() or "对标洗稿"
     source_text = str(payload.get("text") or "")
     if not source_text.strip():
@@ -634,7 +662,7 @@ def run_rewrite_debate(db: Session, payload: dict) -> dict:
     from .persona_profile import current_persona_version
 
     draft = Draft(
-        creator_id=owner.id,
+        creator_id=owner_id,
         title="",
         cover_text="",
         script="",
@@ -643,7 +671,7 @@ def run_rewrite_debate(db: Session, payload: dict) -> dict:
         status="draft",
         source_ref=json.dumps(source_ref, ensure_ascii=False),
         tags=json.dumps(source_tags, ensure_ascii=False),
-        persona_version=current_persona_version(db, owner.id),  # R-130：人设变化可控
+        persona_version=current_persona_version(db, owner_id),  # R-130：人设变化可控
     )
     db.add(draft)
     db.commit()
@@ -656,10 +684,12 @@ def run_rewrite_debate(db: Session, payload: dict) -> dict:
     from .evidence import mark_logs_used, public_items, resolve_used
 
     rewrite_rounds = debate_rounds(db, settings)
+    history.start(draft.id, gen_slot, critic_slot, rewrite_rounds)
     _status(
         db,
         draft.id,
         "正在联网检索参考（豆包 + DeepSeek），随后由生成方按人设选文…",
+        history=history,
         kind="rewrite",
         actor=gen,
         phase="evidence",
@@ -670,24 +700,25 @@ def run_rewrite_debate(db: Session, payload: dict) -> dict:
         topic=source_title,
         material=source_text,
         draft_id=draft.id,
-        creator_id=owner.id,
+        creator_id=owner_id,
         persona=_persona_brief(_persona_context(db), profile=author_ctx),
         picker=gen_llm,
+        history=history,
     )
     evidence_block = "\n\n".join(x for x in (ev.get("block") or "", station.get("block") or "") if x)
     # R-227：证据先落库——讨论进行中前端「论点/引用来源」即时可见
     _merge_quality(
         db,
         draft,
+        history,
         {
+            "discussion_header_id": history.header_id,
             "search_queries": ev.get("queries") or [],
             "online_sources": public_items(ev.get("sources") or []),
             "references": public_items(ev.get("selected") or [], 5),
             "station": station_meta,
         },
     )
-    # R-178：洗稿同样留运行头 + 每次调用记实际模型
-    run_header_id = _run_header(db, draft.id, gen_slot, critic_slot, rewrite_rounds)
     gen_label = _slot_meta(gen_slot)["label"]
     critic_label = _slot_meta(critic_slot)["label"]
 
@@ -713,12 +744,13 @@ def run_rewrite_debate(db: Session, payload: dict) -> dict:
     latest = None
     draft_llm = None
     initial_outlines: list[dict] = []
-    initial_sources_raw: list = []
+    initial_sources_raw: list | None = None
     for name, llm in ((gen, gen_llm), (critic, critic_llm)):
         _status(
             db,
             draft.id,
             f"{gen_label or name.upper()} 正在初稿洗稿…",
+            history=history,
             kind="rewrite",
             actor=name,
             phase="draft",
@@ -736,10 +768,10 @@ def run_rewrite_debate(db: Session, payload: dict) -> dict:
             draft.cover_text = str(data.get("cover_text", "")).strip()
             initial_outlines = _parse_outlines(data)
             raw_sources = data.get("sources")
-            initial_sources_raw = raw_sources if isinstance(raw_sources, list) else []
+            initial_sources_raw = raw_sources if isinstance(raw_sources, list) else None
             break
-        except Exception as exc:  # noqa: BLE001
-            _note(db, draft.id, 0, f"{name} 初稿失败：{str(exc)[:200]}；切换下一位")
+        except Exception:  # noqa: BLE001
+            history.note(0, f"{name} 初稿失败：模型请求异常；切换下一位")
     if not latest:
         draft_status.set_failed(db, draft.id, "洗稿初稿生成失败（生成方与评审方都失败）", kind="rewrite")
         raise LLMError("生成方与评审方洗稿初稿均失败")
@@ -748,18 +780,20 @@ def run_rewrite_debate(db: Session, payload: dict) -> dict:
     if not draft.title or draft.title.strip() == source_title.strip():
         draft.title = (source_title[:30] + "·口播稿") if source_title else "对标洗稿"
     draft.script = latest
-    db.commit()
     # R-227：初稿的论点/引用来源先落库（讨论中即可核对）
     _merge_quality(
         db,
         draft,
+        history,
         {
             "outline": initial_outlines[0]["claim"] if initial_outlines else "",
             "outlines": initial_outlines,
             "sources": public_items(resolve_used(ev.get("selected") or [], initial_sources_raw)),
         },
     )
-    _add(db, draft.id, 0, gen, "draft", latest, llm=draft_llm)
+    history.message(0, gen, "draft", latest, llm=draft_llm,
+                    cited=resolve_used(ev.get("selected") or [], initial_sources_raw)
+                    if initial_sources_raw is not None else None)
 
     critic_system = (
         get_prompt("rewrite_critic", db)
@@ -782,6 +816,7 @@ def run_rewrite_debate(db: Session, payload: dict) -> dict:
             db,
             draft.id,
             f"{critic_label or critic.upper()} 正在评审第 {r}/{rounds} 轮…",
+            history=history,
             kind="rewrite",
             actor=critic,
             phase="critique",
@@ -796,15 +831,16 @@ def run_rewrite_debate(db: Session, payload: dict) -> dict:
                 0.4,
                 budget_settings.budget_for(db, "debate_critique"),
             )
-        except Exception as exc:  # noqa: BLE001
-            break_reason = f"第 {r}/{rounds} 轮评审失败（{str(exc)[:120]}），已按当前稿定稿，可重新讨论"
-            _note(db, draft.id, r, f"评审方({critic})失败：{str(exc)[:200]}，以当前稿定稿")
+        except Exception:  # noqa: BLE001
+            break_reason = f"第 {r}/{rounds} 轮评审失败（模型请求异常），已按当前稿定稿，可重新讨论"
+            history.note(r, f"评审方({critic})失败：模型请求异常，以当前稿定稿")
             break
-        _add(db, draft.id, r, critic, "critique", critique, llm=critic_llm)
+        history.message(r, critic, "critique", critique, llm=critic_llm)
         _status(
             db,
             draft.id,
             f"{gen_label or gen.upper()} 正在按评审修订第 {r}/{rounds} 轮…",
+            history=history,
             kind="rewrite",
             actor=gen,
             phase="revise",
@@ -819,14 +855,13 @@ def run_rewrite_debate(db: Session, payload: dict) -> dict:
                 0.7,
                 budget_settings.budget_for(db, "debate_revise"),
             )
-        except Exception as exc:  # noqa: BLE001
-            break_reason = f"第 {r}/{rounds} 轮修订失败（{str(exc)[:120]}），保留上一稿，可重新讨论"
-            _note(db, draft.id, r, f"修订方({gen})失败：{str(exc)[:200]}，保留上一稿")
+        except Exception:  # noqa: BLE001
+            break_reason = f"第 {r}/{rounds} 轮修订失败（模型请求异常），保留上一稿，可重新讨论"
+            history.note(r, f"修订方({gen})失败：模型请求异常，保留上一稿")
             break
         latest = revised
         draft.script = latest
-        db.commit()
-        _add(db, draft.id, r, gen, "revise", latest, llm=gen_llm)
+        history.message(r, gen, "revise", latest, llm=gen_llm)
 
     # R-173：真正跑满才清状态；中途失败（R-118 允许以当前稿定稿）留下「中断」标记，
     # 免得作者以为「只讨论了一轮」是正常结果。
@@ -834,19 +869,15 @@ def run_rewrite_debate(db: Session, payload: dict) -> dict:
         draft_status.set_failed(db, draft.id, break_reason, kind="rewrite")
     else:
         _clear_status(db, draft.id)
-    # R-178：回填运行头（实际跑完几轮）
-    _finish_run_header(
-        db,
-        run_header_id,
-        rounds_done=rounds if not break_reason else 0,
-        degraded=bool(gen_llm.degraded or critic_llm.degraded),
-    )
     # R-157：洗稿完成后记第二版
     finalize_version(db, draft, source="ai_rewrite", note="洗稿后")
     # R-227：论点 + 引用来源落库（引用编号越界=疑似编造来源，剔除）；并回写留痕的 used
     used_sources = resolve_used(ev.get("selected") or [], initial_sources_raw)
+    history.check(lock=True)
     draft.quality = json.dumps(
         {
+            **preserve_unassigned(draft.quality),
+            "discussion_header_id": history.header_id,
             "outline": initial_outlines[0]["claim"] if initial_outlines else "",
             "outlines": initial_outlines,
             "sources": public_items(used_sources, 10),
@@ -861,6 +892,8 @@ def run_rewrite_debate(db: Session, payload: dict) -> dict:
     )
     db.commit()
     mark_logs_used(db, ev.get("log_ids") or [], public_items(used_sources, 10))
+    history.update(status="interrupted" if break_reason else "succeeded", phase="done",
+                   degraded=bool(gen_llm.degraded or critic_llm.degraded or draft_llm is critic_llm))
     return {
         "draft_id": draft.id,
         "title": draft.title,

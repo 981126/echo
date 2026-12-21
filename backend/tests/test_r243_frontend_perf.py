@@ -43,8 +43,11 @@ def test_gzip_compresses_large_json() -> None:
     _eng, S = _session_factory()
     s = S()
     try:
+        owner = Creator(kind="owner", name="我", is_current=True)
+        s.add(owner)
+        s.flush()
         for i in range(8):
-            s.add(Draft(title=f"标题 {i}", script="正文内容 " * 400, status="draft"))
+            s.add(Draft(creator_id=owner.id, title=f"标题 {i}", script="正文内容 " * 400, status="draft"))
         s.commit()
     finally:
         s.close()
@@ -88,11 +91,15 @@ def test_drafts_list_excludes_deleted_by_default() -> None:
     _eng, S = _session_factory()
     s = S()
     try:
+        owner = Creator(kind="owner", name="我", is_current=True)
+        s.add(owner)
+        s.flush()
         s.add_all(
             [
-                Draft(title="草稿", script="a", status="draft"),
-                Draft(title="完成", script="b", status="done"),
-                Draft(title="已删", script="c", status="deleted"),
+                Draft(creator_id=owner.id, title="草稿", script="a", status="draft"),
+                Draft(creator_id=owner.id, title="完成", script="b", status="done"),
+                Draft(creator_id=owner.id, title="已删", script="c", status="deleted"),
+                Draft(title="未归属", script="d", status="draft"),
             ]
         )
         s.commit()

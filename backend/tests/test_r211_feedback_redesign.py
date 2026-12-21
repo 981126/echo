@@ -65,8 +65,8 @@ def _patch_tasks(monkeypatch, captured: list):
 
 
 def test_done_triggers_analysis(db, monkeypatch):
-    _owner(db)
-    d = Draft(title="t", script="正文", source="ai")
+    owner = _owner(db)
+    d = Draft(creator_id=owner.id, title="t", script="正文", source="ai")
     db.add(d)
     db.commit()
     captured: list = []
@@ -83,8 +83,8 @@ def test_done_triggers_analysis(db, monkeypatch):
 
 
 def test_archived_triggers_for_ai_touched_draft(db, monkeypatch):
-    _owner(db)
-    d = Draft(title="t", script="正文", source="manual")
+    owner = _owner(db)
+    d = Draft(creator_id=owner.id, title="t", script="正文", source="manual")
     db.add(d)
     db.commit()
     db.add(DraftDiscussion(draft_id=d.id, round=0, actor="model1", kind="draft", content="讨论过"))
@@ -99,8 +99,8 @@ def test_archived_triggers_for_ai_touched_draft(db, monkeypatch):
 
 def test_archived_pure_manual_exempt(db, monkeypatch):
     """纯手写稿点不采用不触发（作者放弃 ≠ 稿子差，不进负向学习）。"""
-    _owner(db)
-    d = Draft(title="手写", script="自己写的", source="manual")
+    owner = _owner(db)
+    d = Draft(creator_id=owner.id, title="手写", script="自己写的", source="manual")
     db.add(d)
     db.commit()
     captured: list = []
@@ -112,8 +112,8 @@ def test_archived_pure_manual_exempt(db, monkeypatch):
 
 
 def test_other_status_transitions_no_trigger(db, monkeypatch):
-    _owner(db)
-    d = Draft(title="t", script="正文", source="ai")
+    owner = _owner(db)
+    d = Draft(creator_id=owner.id, title="t", script="正文", source="ai")
     db.add(d)
     db.commit()
     captured: list = []

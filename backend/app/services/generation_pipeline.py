@@ -25,6 +25,9 @@ from .script_duration import duration
 from .author_style import _avoid_words, _style_anchor_ids
 from .creator_voice import adopted_videos, build_task, choose_pitch, matching_edit, select_voice, writing_message
 from .review_edit import edit_state
+from .creator_service import get_visible_creator
+from .history_safety import as_dict, objects, safe_text, safe_url
+from .search_record import preserve_unassigned, reused_search, search_record
 from .generation_validators import (
     GenerationValidationError,
     compute_quality_passed,
@@ -311,6 +314,7 @@ def _sync_draft(db: Session, draft: Draft, run: GenerationRun, data: dict[str, A
     opening = stages.get("opening_check") or {}
     draft.quality = json.dumps(
         {
+            **preserve_unassigned(draft.quality),
             "run_id": run.id,
             "content_hash": draft_hash(draft),
             **({"duration": data["duration"]} if data.get("duration") else {}),
@@ -347,14 +351,15 @@ def _verified_writer(db: Session, run: GenerationRun) -> GenerationRun | None:
     current = run
     while True:
         attempts = _attempts(current)
-        stage = attempts["stages"].get("writing", {})
+        stage = as_dict(as_dict(attempts["stages"]).get("writing"))
         if stage.get("status") != "completed" or not current.final_script_hash:
             return None
         if attempts.get("composition_version") not in ("R-283", "R-284") and (
             not json_dict(current.blueprint_json) or not json_dict(current.selected_angle_json)
         ):
             return None
-        if script_hash(json_dict(current.draft_json).get("script", "")) != current.final_script_hash:
+        script = json_dict(current.draft_json).get("script")
+        if not isinstance(script, str) or script_hash(script) != current.final_script_hash:
             return None
         if attempts["write_count"] and json_dict(current.model_trace_json).get("writing"):
             return current
@@ -368,11 +373,18 @@ def _verified_writer(db: Session, run: GenerationRun) -> GenerationRun | None:
         current = parent
 
 
+def generation_target(db: Session, run: GenerationRun, draft: Draft) -> bool:
+    if not run.creator_id or run.creator_id != draft.creator_id or run.draft_id != draft.id or draft.status == "deleted":
+        return False
+    owner = get_visible_creator(db, run.creator_id)
+    return bool(owner and owner.kind == "owner")
+
+
 def run_generation_pipeline(
     db: Session, run: GenerationRun, draft: Draft, *, selected_angle_id: str = "",
     update: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
-    if not run.creator_id or run.creator_id != draft.creator_id or run.draft_id != draft.id:
+    if not generation_target(db, run, draft):
         raise ValueError("生成任务与当前草稿不匹配")
     def set_stage(stage: str, note: str, progress: int) -> None:
         run.status, run.stage = "running", stage
@@ -438,16 +450,30 @@ def run_generation_pipeline(
         if match:
             dimensions.append({"label": label, "source_id": f"asset:{match['id']}",
                                "quote": match["evidence_refs"][0]["quote"], "purpose": "已核对原文"})
-    online = old.get("online_sources", []) if selected or inputs.get("review_only") or inputs.get("retry") else []
-    if not online and requires_external_facts(query, inputs.get("query_source", "")) and not reuse:
+    online = objects(old.get("online_sources")) if selected or inputs.get("review_only") or inputs.get("retry") else []
+    needs_online = requires_external_facts(query, inputs.get("query_source", ""))
+    evidence = {**context, "author_assets": assets, "online_sources": online}
+
+    def save_search(snapshot: dict) -> None:
+        evidence["search"] = snapshot
+        run.evidence_json = _dump(evidence)
+        db.commit()
+
+    if not online and needs_online and not reuse:
         raw = gather_online_cached(db, run.topic, material=query, draft_id=draft.id,
-                                   creator_id=run.creator_id, persona=_dump(persona["tags"]))
+                                   creator_id=run.creator_id, persona=_dump(persona["tags"]),
+                                   on_search=save_search)
         online = _online_sources(raw)
+        evidence["online_sources"] = online
+        save_search(raw.get("search") or search_record("unknown"))
         if raw.get("log_ids"):
             mark_logs_used(db, raw["log_ids"], online)
-    if not online and requires_external_facts(query, inputs.get("query_source", "")):
+    elif prior and (online or reuse):
+        save_search(reused_search(old, prior.id))
+    else:
+        save_search(search_record("not_needed"))
+    if not online and needs_online:
         context["limitations"].append("缺少可核验外部资料，不引用实时数字或确定性结论")
-    evidence = {**context, "author_assets": assets, "online_sources": online}
     run.evidence_json = _dump(evidence)
     # 评分和坐标保留给工作台查证。写稿只看可引用原话、条件和来源类型。
     sources = [{"id": a["id"], "kind": a["kind"], "context": a["context"],
@@ -473,9 +499,10 @@ def run_generation_pipeline(
 
     def changed_since_start() -> bool:
         db.refresh(draft, with_for_update=True)
+        if not generation_target(db, run, draft):
+            raise ValueError("原草稿不可用")
         newest = db.query(GenerationRun.id).filter(GenerationRun.draft_id == draft.id).order_by(GenerationRun.id.desc()).first()
-        return (draft.status == "deleted" or draft.creator_id != run.creator_id
-                or inputs.get("base_hash", draft_hash(draft)) != draft_hash(draft)
+        return (inputs.get("base_hash", draft_hash(draft)) != draft_hash(draft)
                 or inputs.get("base_version", draft.version) != draft.version or bool(newest and newest[0] != run.id))
 
     def finish(status: str, error: str = "") -> dict[str, Any]:
@@ -759,10 +786,14 @@ def generate_author_draft(db: Session, topic: str, *, query_source: str = "") ->
         run.status = "failed"
         run.quality_passed = False
         run.error = str(exc)[:1000]
+        if not generation_target(db, run, draft):
+            db.commit()
+            raise
         if (draft.script or "") == GENERATION_PLACEHOLDER:
             draft.script = ""
         draft.quality = json.dumps(
-            {"run_id": run.id, "passed": False, "review_executed": False, "error": run.error},
+            {**preserve_unassigned(draft.quality), "run_id": run.id, "passed": False,
+             "review_executed": False, "error": run.error},
             ensure_ascii=False,
         )
         db.commit()
@@ -782,16 +813,31 @@ def generate_author_draft(db: Session, topic: str, *, query_source: str = "") ->
     return draft
 
 
+def _visible_online(evidence: dict) -> list[dict]:
+    # 旧 online_sources.summary 可能由网页正文截出，只返回明确记录的公开摘要。
+    search = as_dict(evidence.get("search"))
+    candidates = {v["id"]: v for v in objects(search.get("candidates")) if type(v.get("id")) is int}
+    summaries = {s["evidence_id"]: safe_text(candidates[s["id"]].get("summary"))[:200]
+                 for s in objects(search.get("selected")) if isinstance(s.get("evidence_id"), str)
+                 and type(s.get("id")) is int and s["id"] in candidates}
+    return [{**{k: safe_text(item[k]) for k in ("id", "title", "site", "date", "provider", "reason") if k in item},
+             "url": safe_url(item.get("url")), "summary": summaries.get(str(item.get("id")), "")}
+            for item in objects(evidence.get("online_sources"))]
+
+
 def generation_run_payload(run: GenerationRun, draft: Draft | None = None) -> dict[str, Any]:
     db = object_session(run)
     reviews = json_list(run.reviews_json)
+    if reviews and not isinstance(reviews[-1], dict):
+        reviews = []
     evidence = json_dict(run.evidence_json)
     current = bool(draft and reviews and reviews[-1].get("content_hash") == draft_hash(draft))
     data = json_dict(run.draft_json)
     if not reviews and draft and data.get("script") and _attempts(run).get("watch_version"):
         current = content_hash(data.get("title"), data.get("cover_text"), data["script"]) == draft_hash(draft)
-    revision = data.pop("duration_revision", None) or {}
-    candidate = (data if draft and data.get("script") and run.status in ("failed", "needs_review", "needs_input")
+    revision = as_dict(data.get("duration_revision"))
+    candidate = (data if draft and isinstance(data.get("script"), str) and data["script"]
+                 and run.status in ("failed", "needs_review", "needs_input")
                  and content_hash(data.get("title"), data.get("cover_text"), data["script"]) != draft_hash(draft) else None)
     edit = edit_state(db, run, draft) if db and draft else {}
     if edit.pop("edited", False):
@@ -799,7 +845,8 @@ def generation_run_payload(run: GenerationRun, draft: Draft | None = None) -> di
     return {
         **edit,
         "origin": json_dict(run.input_context).get("origin"),
-        "candidate": candidate,
+        "candidate": ({k: candidate[k] for k in ("title", "cover_text", "script", "shells") if k in candidate}
+                      if candidate else None),
         "current": current,
         "duration": data.get("duration"),
         "duration_required": bool(json_dict(run.input_context).get("duration_rule")),
@@ -820,7 +867,7 @@ def generation_run_payload(run: GenerationRun, draft: Draft | None = None) -> di
             "voice": evidence.get("voice") or {},
             "pitch": evidence.get("pitch") or {},
             "author_assets": evidence.get("author_assets") or [],
-            "online_sources": evidence.get("online_sources") or [],
+            "online_sources": _visible_online(evidence),
             "questions": evidence.get("questions") or [],
             "samples": evidence.get("samples") or [],
             "references": evidence.get("references") or [],

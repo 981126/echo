@@ -17,11 +17,14 @@ from ..models.draft_version import DraftVersion
 from ..tasks import start_task
 from . import draft_status
 from .creator_service import current_creator_id
+from .discussion_service import DiscussionRun
+from .search_record import preserve_unassigned
 from .rewrite_debate import run_source_discussion
 from .generation_pipeline import (
     GENERATION_PLACEHOLDER,
     _verified_writer,
     create_generation_run,
+    generation_target,
     run_generation_pipeline,
 )
 from .generation_validators import json_dict, json_list
@@ -56,14 +59,17 @@ def generation_task(db: Session, payload: dict, update: Callable[[int, str], Non
         run.status = "failed"
         run.quality_passed = False
         run.error = str(exc)[:1000]
-        if db.query(GenerationRun.id).filter(GenerationRun.draft_id == draft_id, GenerationRun.id > run_id).first():
+        if not generation_target(db, run, draft) or db.query(GenerationRun.id).filter(
+            GenerationRun.draft_id == draft_id, GenerationRun.id > run_id
+        ).first():
             db.commit()
             raise
         if (draft.script or "") == GENERATION_PLACEHOLDER:
             draft.script = ""
         if not draft.script:
             draft.quality = json.dumps(
-                {"run_id": run.id, "passed": False, "review_executed": False, "error": run.error},
+                {**preserve_unassigned(draft.quality), "run_id": run.id, "passed": False,
+                 "review_executed": False, "error": run.error},
                 ensure_ascii=False,
             )
         db.commit()
@@ -195,7 +201,8 @@ def start_rework(db: Session, draft_id: int, angle_id: str = "", *, supplement: 
         raise ValueError("草稿不存在")
     latest = (
         db.query(GenerationRun)
-        .filter(GenerationRun.draft_id == draft.id, GenerationRun.status != "legacy")
+        .filter(GenerationRun.draft_id == draft.id, GenerationRun.creator_id == draft.creator_id,
+                GenerationRun.status != "legacy")
         .order_by(GenerationRun.id.desc())
         .first()
     )
@@ -288,28 +295,33 @@ def discussion_task(db: Session, payload: dict) -> dict:
     draft = db.get(Draft, draft_id)
     if draft is None:
         raise ValueError("草稿不存在")
-    if draft.creator_id is None:
-        draft.creator_id = current_creator_id(db)
+    creator_id = payload.get("creator_id", draft.creator_id)
+    record = DiscussionRun(db, "discuss", creator_id, payload.get("task_id"), draft_id)
+    record.check()
     if not list_versions(db, draft.id):
         finalize_version(db, draft, source="ai_discuss", note="讨论前")
     source_text = str(payload.get("source_text") or "")
     source_title = str(payload.get("source_title") or "")
     topic = (draft.title or "").strip() or source_title or "重新讨论"
     try:
-        result = run_source_discussion(db, draft, topic, source_text=source_text, source_title=source_title)
-    except Exception as exc:
+        result = run_source_discussion(db, draft, topic, source_text=source_text, source_title=source_title,
+                                       task_id=payload.get("task_id"))
+    except Exception:
         try:
-            draft_status.set_failed(db, draft_id, f"讨论中断：{str(exc)[:150]}", kind="discuss")
+            db.rollback()
+            record.check()
+            draft_status.set_failed(db, draft_id, "讨论中断，请重试", kind="discuss")
         except Exception:  # noqa: BLE001 标记失败不能掩盖原始错误
             db.rollback()
         raise
+    record.check()
     finalize_version(db, draft, source="ai_discuss", note="讨论后")
     return result
 
 
 def start_discussion(db: Session, draft_id: int) -> int:
     draft = db.get(Draft, draft_id)
-    if draft is None:
+    if not draft or draft.status == "deleted" or not draft.creator_id or draft.creator_id != current_creator_id(db):
         raise ValueError("草稿不存在")
     source_text, source_title = resolve_discussion_source(db, draft)
     if not source_text:
@@ -317,7 +329,7 @@ def start_discussion(db: Session, draft_id: int) -> int:
     draft_status.set_running(db, draft.id, "正在准备讨论…", kind="discuss", phase="queued")
     return start_task(
         "draft_discuss",
-        {"draft_id": draft.id, "source_text": source_text, "source_title": source_title},
+        {"draft_id": draft.id, "creator_id": draft.creator_id, "source_text": source_text, "source_title": source_title},
         discussion_task,
     )
 

@@ -194,8 +194,8 @@ def test_rewrite_examples_uses_version_chain(db):
 
 
 def test_finalize_updates_and_snapshots(db, monkeypatch):
-    _owner(db)
-    d = Draft(title="旧", script="旧正文", source="ai")
+    owner = _owner(db)
+    d = Draft(creator_id=owner.id, title="旧", script="旧正文", source="ai")
     db.add(d)
     db.commit()
     snapshot_version(db, d, source="ai_generate")  # AI 生成的第一版（如 AI 生成草稿落库时留的）
@@ -235,8 +235,8 @@ def test_finalize_pure_manual_never_triggers_diff(db, monkeypatch):
 
 
 def test_finalize_rejects_blank(db):
-    _owner(db)
-    d = Draft(title="x", script="x")
+    owner = _owner(db)
+    d = Draft(creator_id=owner.id, title="x", script="x")
     db.add(d)
     db.commit()
     r = _client(db).post(f"/api/drafts/{d.id}/finalize", json={"title": " ", "script": ""})

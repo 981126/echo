@@ -19,6 +19,8 @@ import json
 import re
 import threading
 import time
+from collections.abc import Callable
+from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeout
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -30,6 +32,8 @@ from ..core.log import get_logger
 from ..models.web_search import WebSearchLog
 from . import deepseek_search, web_search
 from .prompt_service import get_prompt
+from .history_safety import safe_text
+from .search_record import SearchItems, candidates_record, provider_record, search_record
 
 log = get_logger("evidence")
 
@@ -196,7 +200,7 @@ def _marketing_reason(item: dict, blacklist: list[str]) -> str:
 
 def _merge_item(into: dict, extra: dict) -> None:
     """同篇合并：保留更长的正文/摘要，补齐站点/日期/权威度，并记录双 provider。"""
-    for key in ("content", "summary", "snippet", "site", "date", "url"):
+    for key in ("content", "summary", "snippet", "_public_summary", "site", "date", "url"):
         if len(str(extra.get(key) or "")) > len(str(into.get(key) or "")):
             into[key] = extra.get(key)
     try:
@@ -543,6 +547,7 @@ def gather_online(
     time_range: str = "",
     persona: str = "",
     picker=None,
+    on_search: Callable[[dict], None] | None = None,
 ) -> dict:
     """双源检索 → 去重/过滤 → 补正文 → 生成方选文；返回可注入 prompt 的清单与留痕 id。
 
@@ -554,17 +559,21 @@ def gather_online(
         return {"sources": [], "queries": [], "block": ""}
 
     settings = get_settings()
-    want = int(count or settings.web_search_count or 5)
+    want = max(1, min(50, int(count or settings.web_search_count or 5)))
     jobs: dict[str, tuple[int, float]] = {}
     if web_search.enabled():
         jobs["doubao"] = (want, float(settings.web_search_timeout_seconds or 15))
     if deepseek_search.enabled():
         jobs["deepseek"] = (
-            int(settings.deepseek_search_count or want),
+            max(1, min(50, int(settings.deepseek_search_count or want))),
             float(settings.online_search_timeout_seconds or 20),
         )
+    providers = {name: provider_record(name, "running" if name in jobs else "disabled", query)
+                 for name in ("doubao", "deepseek")}
     if not jobs:
         return {"sources": [], "queries": [], "block": ""}
+    if on_search:
+        on_search(search_record("searching", list(providers.values())))
 
     started = time.monotonic()
     raw: dict[str, dict] = {}
@@ -584,14 +593,26 @@ def gather_online(
                 items = future.result()
             except Exception as exc:  # noqa: BLE001 单路失败不影响另一路
                 log.warning("%s 搜索失败：%s", provider, str(exc)[:160])
-                items = []
+                items = SearchItems(state="timeout" if isinstance(exc, TimeoutError) else "failed")
             raw[provider] = {
+                "state": getattr(items, "state", "ok" if items else "empty"),
+                "cached": getattr(items, "cached", False),
+                "raw_count": getattr(items, "raw_count", len(items or [])),
                 "items": [dict(x) for x in (items or []) if isinstance(x, dict)],
                 "count": n,
                 "elapsed_ms": int((time.monotonic() - submitted) * 1000),
             }
+            if on_search and len(raw) < len(jobs):
+                info = raw[provider]
+                providers[provider] = provider_record(
+                    provider, info["state"], query, cached=info["cached"],
+                    raw_count=info["raw_count"] if info["state"] in ("ok", "empty") else None,
+                )
+                on_search(search_record("searching", list(providers.values())))
     except FuturesTimeout:
         log.warning("双源搜索超出预算，用已完成的结果继续")
+        for name in jobs.keys() - raw.keys():
+            providers[name] = provider_record(name, "timeout", query)
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
 
@@ -630,6 +651,11 @@ def gather_online(
                 )
             else:
                 kept_p.append(item)
+        success = info["state"] in ("ok", "empty")
+        providers[provider] = provider_record(
+            provider, info["state"], query, cached=info["cached"],
+            raw_count=info["raw_count"] if success else None, kept_count=len(kept_p) if success else None,
+        )
         by_provider[provider] = {"kept": kept_p, "rejected": rejected_p}
         kept.extend(kept_p)
         rejected.extend(rejected_p)
@@ -649,6 +675,9 @@ def gather_online(
     for item in kept:
         item["providers"] = item.get("providers") or [item.get("provider")]
     kept.sort(key=lambda item: _score(item, qgrams), reverse=True)
+    search = candidates_record(kept, list(providers.values()))
+    if on_search:
+        on_search(dict(search))
 
     if kept:
         elapsed = time.monotonic() - started
@@ -671,6 +700,10 @@ def gather_online(
         else:
             selected = _auto_pick(kept, int(settings.online_ref_pick_max or 3))
 
+    search["selected"] = [
+        {"id": item["_candidate_id"], "evidence_id": f"online:{i}", "reason": safe_text(item.get("reason"))}
+        for i, item in enumerate(selected, 1)
+    ]
     log_ids = _write_logs(
         db,
         draft_id=draft_id,
@@ -680,6 +713,7 @@ def gather_online(
         by_provider=by_provider,
     )
     return {
+        "search": search,
         "sources": kept,
         "selected": selected,
         "queries": queries,
@@ -717,15 +751,8 @@ def _evidence_cache_key(
 
 
 def _copy_evidence(ev: dict) -> dict:
-    """返回证据字典的浅层深拷贝（列表/字典元素复制，防止调用方原地修改污染缓存）。"""
-    return {
-        "sources": [dict(x) for x in (ev.get("sources") or []) if isinstance(x, dict)],
-        "selected": [dict(x) for x in (ev.get("selected") or []) if isinstance(x, dict)],
-        "queries": [dict(x) for x in (ev.get("queries") or []) if isinstance(x, dict)],
-        "block": ev.get("block") or "",
-        "log_ids": list(ev.get("log_ids") or []),
-        "rejected": [dict(x) for x in (ev.get("rejected") or []) if isinstance(x, dict)],
-    }
+    """渠道、候选和选用关系均是嵌套对象，不能复用上一稿的可变对象。"""
+    return deepcopy(ev)
 
 
 def _reset_evidence_cache() -> None:
@@ -745,6 +772,7 @@ def gather_online_cached(
     time_range: str = "",
     persona: str = "",
     picker=None,
+    on_search: Callable[[dict], None] | None = None,
 ) -> dict:
     """R-241：`gather_online` 的进程内 TTL 缓存版本（生成/洗稿专用）。
 
@@ -764,6 +792,11 @@ def gather_online_cached(
             # R-241 复核：命中时不返回上次的 log_ids —— 否则本次生成会 mark_logs_used 覆盖
             # 旧 draft 的留痕归属；本次不写新日志，故返回空列表（可见结果/引用完全不变）。
             cached["log_ids"] = []
+            if "search" in cached:
+                cached["search"]["mode"] = "cache"
+                for provider in cached["search"]["providers"]:
+                    if provider["state"] in ("ok", "empty"):
+                        provider["cached"] = True
             return cached
     ev = gather_online(
         db,
@@ -775,7 +808,12 @@ def gather_online_cached(
         time_range=time_range,
         persona=persona,
         picker=picker,
+        **({"on_search": on_search} if on_search else {}),
     )
+    if "search" not in ev and not ev.get("sources"):
+        names = ("doubao", "deepseek")
+        ev["search"] = (search_record("disabled", [provider_record(n, "disabled", "") for n in names])
+                        if build_search_query(topic, material) else search_record("not_needed"))
     if ev.get("selected") and ev.get("log_ids"):
         with _EVIDENCE_CACHE_LOCK:
             if len(_EVIDENCE_CACHE) >= _EVIDENCE_CACHE_MAX:
@@ -809,9 +847,11 @@ def resolve_used(sources: list[dict], used_indices) -> list[dict]:
     """把模型声明的引用编号（[1,3]）解析为真实来源，过滤越界编号（防编造来源）。"""
     out: list[dict] = []
     for raw in used_indices or []:
+        if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+            continue
         try:
             idx = int(raw)
-        except (TypeError, ValueError):
+        except ValueError:
             continue
         if 1 <= idx <= len(sources):
             src = sources[idx - 1]

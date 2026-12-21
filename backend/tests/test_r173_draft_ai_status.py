@@ -148,6 +148,7 @@ def test_list_drafts_carries_debate_state(db):
 
 
 def test_debate_status_endpoint_shape(db):
+    _owner(db)
     draft = _draft(db)
     client = _client(db)
     idle = client.get(f"/api/drafts/{draft.id}/debate-status").json()
@@ -168,7 +169,8 @@ def test_debate_status_endpoint_shape(db):
     assert row["actor"] == "model2" and row["round"] == 2 and row["rounds"] == 3
     draft_status.set_failed(db, draft.id, "讨论中断：boom", kind="debate")
     failed = client.get(f"/api/drafts/{draft.id}/debate-status").json()
-    assert failed["state"] == "failed" and "boom" in failed["note"]
+    assert failed["state"] == "failed" and "讨论中断" in failed["note"]
+    assert "boom" not in failed["note"]  # R-287 不返回上游原始异常
 
 
 # ---------- 讨论中途失败要留标记（不是静默「只讨论了一轮」） ----------

@@ -91,6 +91,8 @@ R-284 保留无法确认原因的 archived。按篇提取成功后，只有失�
 
 ## `generation_runs`
 
+R-287 在 `evidence_json.search` 按运行保留检索状态、渠道、候选摘要、入选编号和缓存或复用来源。普通稿的引用由同次事实核验完成的 `draft_json.claims` 对照原稿和入选资料计算。没有可信对应关系的旧稿资料单列展示。
+
 R-286 在灵感与选题整稿的 `input_context.duration_rule` 保存入口、来源编号和每秒 4 字、至少 240 字的规则。`draft_json.duration` 对应本次选定正文的有效字数、秒数、门槛、缺口和达标标志。仅触发补写时，`duration_revision` 保留初稿、补写稿及执行状态，`attempts_json.expand_count` 在调用前占用一次机会，`model_trace_json.expand` 记录实际补写模型。对应已落稿的 `drafts.quality.duration` 仅保留时长统计，手改后移除。沿用已有 JSON 列，旧数据不回填。
 
 R-284 复用 evidence_json.voice、edit_pair 和 pitch 保存分维度原话、手改对照和本题讲法。attempts_json.composition_version 区分口播版本，stages.pitch.candidates 记录筛选分项和淘汰原因。reviews_json 中的建议只能应用于对应版本和摘要。应用、撤销均以 ai_rewrite 留痕，drafts.quality.changed 表示需要重新复核。发布对照在 drafts.performance.metrics 保存千播涨粉和千播评论。
@@ -340,6 +342,8 @@ R-285 用 `deleted_at` 记录博主本人被删除的时间。恢复时清空，
 ---
 
 ## `draft_discussions`
+
+R-287 将洗稿及原文讨论的 `kind=run` 行作为每次讨论的起点。`content` 中记录入口、主博主、任务、所属消息编号、进度、实际轮数和检索快照。旧消息仍按原运行头边界读取。草稿质量摘要中的 `discussion_header_id` 指向对应运行，`unassigned_search` 保留无法确认轮次的旧来源，均不改动表结构。
 
 双模型讨论留痕（R-023）：围绕草稿的每轮讨论消息（模型/轮次/内容）。
 R-178 起每条**实际出结果**的模型也落库（`used_slot/vendor/model_id`，降级/兜底后以事实为准），

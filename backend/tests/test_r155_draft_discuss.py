@@ -171,8 +171,8 @@ def test_discuss_endpoint_404(db):
 
 
 def test_discuss_endpoint_400_when_no_source(db):
-    _owner(db)
-    d = Draft(title="", script="", original_script="")
+    owner = _owner(db)
+    d = Draft(creator_id=owner.id, title="", script="", original_script="")
     db.add(d)
     db.commit()
     r = _client(db).post(f"/api/drafts/{d.id}/discuss")
@@ -181,8 +181,8 @@ def test_discuss_endpoint_400_when_no_source(db):
 
 
 def test_discuss_endpoint_starts_task(db, monkeypatch):
-    _owner(db)
-    d = Draft(title="标题", script="正文", original_script="素材 ASR 原文")
+    owner = _owner(db)
+    d = Draft(creator_id=owner.id, title="标题", script="正文", original_script="素材 ASR 原文")
     db.add(d)
     db.commit()
     captured: dict = {}
@@ -201,8 +201,8 @@ def test_discuss_endpoint_starts_task(db, monkeypatch):
 
 
 def test_discuss_endpoint_uses_script_for_manual_draft(db, monkeypatch):
-    _owner(db)
-    d = Draft(title="我的标题", script="我的正文", original_script="")
+    owner = _owner(db)
+    d = Draft(creator_id=owner.id, title="我的标题", script="我的正文", original_script="")
     db.add(d)
     db.commit()
     captured: dict = {}

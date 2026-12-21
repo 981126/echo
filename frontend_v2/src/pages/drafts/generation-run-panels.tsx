@@ -4,6 +4,7 @@ import { CircleAlert, ExternalLink, FileText, Lightbulb, LoaderCircle, ShieldChe
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { softIn } from '@/lib/motion'
+import { safeSourceUrl } from './history'
 import { TopicEvidence, type TopicEvidenceData } from '../topic-evidence'
 import { Textarea } from '@/components/ui/textarea'
 import { spokenLengthLabel, type ScriptDuration } from '../prompter/prompter-text'
@@ -359,11 +360,14 @@ export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onAppl
         {!!run.evidence?.online_sources?.length && (
           <div className="space-y-1 border-t border-border/60 pt-2">
             <span className="text-muted-foreground">外部来源</span>
-            {run.evidence.online_sources.map((source) => (
-              <a key={source.id} href={source.url} target="_blank" rel="noreferrer" className="flex items-center gap-1 text-accent hover:underline">
-                <ExternalLink className="h-3 w-3" />{source.title || source.site || source.url}
-              </a>
-            ))}
+            {run.evidence.online_sources.map((source) => {
+              const href = safeSourceUrl(source.url)
+              return href ? (
+                <a key={source.id} href={href} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1 text-accent hover:underline">
+                  <ExternalLink className="h-3 w-3" />{source.title || source.site || href}
+                </a>
+              ) : <p key={source.id}>{source.title || source.site}（未记录可打开的原文链接）</p>
+            })}
           </div>
         )}
       </Section>
