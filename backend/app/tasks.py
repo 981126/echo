@@ -33,7 +33,7 @@ def _notify(db, *, kind: str, payload: dict, status: str, result=None, error: st
         if not created:
             return
     if status == "done" and result_status in {"needs_input", "needs_review"}:
-        title = f"{label}待补信息" if result_status == "needs_input" else f"{label}待作者修改"
+        title = f"{label}待补充" if result_status == "needs_input" else f"{label}待作者修改"
         message = str(result.get("message") or title)[:240]
     elif status == "done":
         title = f"{label}完成"
@@ -233,13 +233,15 @@ def _run_worker(task_id: int, kind: str, payload: dict, fn) -> None:
             task.status = "done"
             task.progress = 100
             task.note = "完成"
+            if kind == "generate_draft" and isinstance(result, dict):
+                task.note = {"needs_input": "待补充", "needs_review": "待作者修改"}.get(str(result.get("status")), "完成")
             if result is not None:
                 try:
                     task.result = json.dumps(result, ensure_ascii=False)
                 except (TypeError, ValueError):
                     task.result = str(result)
             db.commit()
-            _emit("done", 100, "完成")
+            _emit("done", 100, task.note)
         _notify(db, kind=kind, payload=payload, status="done", result=result)
         if kind == "import_video":
             _maybe_extract_author_assets(payload)
@@ -313,6 +315,15 @@ def mark_interrupted_tasks_on_startup() -> int:
             run.status = "failed"
             run.quality_passed = False
             run.error = "服务重启，任务中断"
+            if run.stage == "expand":
+                from .services.generation_validators import json_dict
+
+                data = json_dict(run.draft_json)
+                revision = data.get("duration_revision")
+                if isinstance(revision, dict) and revision.get("state") == "running":
+                    revision["state"] = "interrupted"
+                    run.draft_json = json.dumps(data, ensure_ascii=False)
+                    run.error = "服务重启，补写中断，初稿已保留"
         db.commit()
         n = len(rows)
         if n:

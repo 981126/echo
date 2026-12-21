@@ -232,11 +232,7 @@ function DraftTile({
       )}
 
       {/* R-173：AI 长任务进行中/中断的状态条 */}
-      {!!d.debate?.state && (
-        <div className="mt-2" onClick={(e) => e.stopPropagation()}>
-          <DraftAiStatus debate={d.debate} />
-        </div>
-      )}
+      <DraftAiStatus debate={d.debate} className="mt-2" />
 
       {!!info && (
         <div className="mt-1.5 flex flex-wrap gap-1">
@@ -655,6 +651,20 @@ export default function DraftsPage() {
             ))}
           </TabsList>
 
+          {draftsQ.isError && (
+            <div role="alert" className="mt-3 flex flex-wrap items-center gap-2 text-xs text-warning">
+              暂时无法读取最新草稿进度
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={draftsQ.isFetching}
+                onClick={() => void draftsQ.refetch()}
+              >
+                {draftsQ.isFetching && <LoaderCircle className="h-3.5 w-3.5 animate-spin" />}
+                重新读取
+              </Button>
+            </div>
+          )}
           {STATUS_TABS.map((t) => (
             <TabsContent key={t.key} value={t.key}>
               {draftsQ.isLoading ? (
@@ -667,7 +677,7 @@ export default function DraftsPage() {
                     </div>
                   ))}
                 </div>
-              ) : !listOf(t.key).length ? (
+              ) : draftsQ.isError && !drafts.length ? null : !listOf(t.key).length ? (
                 <div className="flex h-36 items-center justify-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">
                   {{ draft: '暂无草稿，新建或从选题灵感生成', used: '暂无待制作（点草稿的「采用」会进这里）', done: '暂无完成', archived: '废稿箱是空的' }[t.key]}
                 </div>

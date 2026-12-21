@@ -70,13 +70,18 @@ def develop_note(note_id: int, db: Session = Depends(get_db)):
     后续应改为后台任务；本次不改返回结构/前端契约。
     """
     note = db.get(InspirationNote, note_id)
-    if note is None:
+    owner = current_creator_id(db)
+    if not owner:
+        raise HTTPException(status_code=400, detail="请先选择当前主博主")
+    if note is None or note.creator_id != owner:
         raise HTTPException(status_code=404, detail="随手记不存在")
     topic = refine_topic(db, note.text)
     if not topic:
         raise HTTPException(status_code=400, detail="内容为空，无法生成")
     # R-227：随手记原文作为联网检索的 query 源（比标题更具体）
-    task_id, draft_id, run_id = start_generation(db, topic, query_source=note.text)
+    task_id, draft_id, run_id = start_generation(
+        db, topic, query_source=note.text, duration_source=("inspiration", note.id), owner_id=owner,
+    )
     note.status = "used"
     note.draft_id = draft_id
     db.commit()

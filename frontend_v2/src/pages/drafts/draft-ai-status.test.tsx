@@ -66,3 +66,38 @@ describe('DraftAiStatus（R-173）', () => {
     expect(box.textContent).not.toContain('重新讨论')
   })
 })
+
+describe('R-286 一分钟口播稿进度', () => {
+  it('补写进行中显示实际阶段，待补充时保留具体问题、不显示中断或重试', () => {
+    const expand = { ...failed, phase: 'expand', kind: 'generate', state: 'running', note: '' }
+    const { rerender } = render(<DraftAiStatus debate={expand} />)
+    const box = screen.getByTestId('draft-ai-status')
+    expect(box).toHaveTextContent('正在补写')
+    rerender(<DraftAiStatus debate={{ ...expand, state: 'failed', note: '待补充：还差 1 字。你怎么回答的？' }} />)
+    expect(box).toHaveTextContent('待补充：还差 1 字。你怎么回答的？')
+    expect(box).toHaveTextContent('打开草稿')
+    expect(box).not.toHaveTextContent(/中断|重试|重新生成/)
+    expect(box.querySelector('span.block')).toBeNull()
+  })
+
+  it.each([
+    ['queued', '排队中'],
+    ['pitch', '构思'],
+    ['writing', '写稿'],
+    ['review', '审稿']
+  ])('阶段 %s 单独标注，不丢失服务端说明', (phase, label) => {
+    render(<DraftAiStatus debate={{ ...running, kind: 'generate', phase, note: '正在处理《跳槽》' }} />)
+    const box = screen.getByTestId('draft-ai-status')
+    expect(box).toHaveTextContent(label)
+    expect(box).toHaveTextContent('正在处理《跳槽》')
+  })
+
+  it('补写失败提示重新生成，不与重试审稿混淆', () => {
+    const expand = { ...failed, kind: 'generate', phase: 'expand', note: '补写失败，初稿已保留' }
+    render(<DraftAiStatus debate={expand} />)
+    const box = screen.getByTestId('draft-ai-status')
+    expect(box).toHaveTextContent('补写失败，初稿已保留')
+    expect(box).toHaveTextContent('重新生成')
+    expect(box).not.toHaveTextContent('重试审稿')
+  })
+})

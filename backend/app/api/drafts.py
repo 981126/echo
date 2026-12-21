@@ -109,10 +109,10 @@ def generate_async(payload: GenerateIn, db: Session = Depends(get_db)):
     topic = (payload.topic or "").strip()
     if not topic:
         raise HTTPException(status_code=400, detail="选题不能为空")
+    options: dict = {"origin": payload.origin.model_dump()} if payload.origin else {}
     try:
         task_id, draft_id, run_id = draft_flow.start_generation(
-            db, topic, query_source=(payload.query_source or "").strip(),
-            **({"origin": payload.origin.model_dump()} if payload.origin else {}),
+            db, topic, query_source=(payload.query_source or "").strip(), **options,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

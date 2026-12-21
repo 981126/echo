@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy.orm import Session, object_session
 
@@ -21,6 +21,7 @@ from .opening_checks import evaluate_opening, opening_pace, opening_preview
 from .author_samples import bigrams, near_duplicate, published_texts
 from .creator_script import REVIEW_CONTRACT
 from .script_references import script_references
+from .script_duration import duration
 from .author_style import _avoid_words, _style_anchor_ids
 from .creator_voice import adopted_videos, build_task, choose_pitch, matching_edit, select_voice, writing_message
 from .review_edit import edit_state
@@ -186,14 +187,6 @@ def _complete_stage(db: Session, run: GenerationRun, stage: str, detail: dict[st
     _save_attempts(db, run, attempts)
 
 
-def _set_stage(db: Session, run: GenerationRun, stage: str, note: str) -> None:
-    run.status = "running"
-    run.stage = stage
-    db.commit()
-    if run.draft_id:
-        draft_status.set_running(db, run.draft_id, note, kind="generate", phase=stage)
-
-
 def _spoken_response(raw: str) -> dict[str, Any]:
     """只接收可念的正文或缺料问题，残缺结构不能当稿保存。"""
     body = raw.strip()
@@ -229,7 +222,7 @@ def _call_model(
     version = get_prompt_version(prompt_key, db)
     messages = [{"role": "system", "content": get_prompt(prompt_key, db)}, {"role": "user", "content": user}]
     budget = budget_settings.budget_for(db, "debate_critique" if stage == "review" else "debate_initial")
-    if stage == "writing":
+    if stage in ("writing", "expand"):
         data = _spoken_response(client.chat(messages, temperature=0.85, max_tokens=budget))
     elif stage == "pitch":
         data = client.chat_json(messages, temperature=0.8, max_tokens=min(budget, 1200), require=())
@@ -320,6 +313,7 @@ def _sync_draft(db: Session, draft: Draft, run: GenerationRun, data: dict[str, A
         {
             "run_id": run.id,
             "content_hash": draft_hash(draft),
+            **({"duration": data["duration"]} if data.get("duration") else {}),
             "warnings": opening.get("warnings") or [],
             "learned_edits": json_dict(draft.quality).get("learned_edits", []),
             "passed": passed,
@@ -376,9 +370,17 @@ def _verified_writer(db: Session, run: GenerationRun) -> GenerationRun | None:
 
 def run_generation_pipeline(
     db: Session, run: GenerationRun, draft: Draft, *, selected_angle_id: str = "",
+    update: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
     if not run.creator_id or run.creator_id != draft.creator_id or run.draft_id != draft.id:
         raise ValueError("生成任务与当前草稿不匹配")
+    def set_stage(stage: str, note: str, progress: int) -> None:
+        run.status, run.stage = "running", stage
+        db.commit()
+        draft_status.set_running(db, draft.id, note, kind="generate", phase=stage)
+        if update:
+            update(progress, note)
+
     route = llm_router.snapshot(db)
     gen_slot, review_slot = route.author_pair()
     writer = llm_router.RoutedLLM("generation", route, primary=gen_slot["slot"], fallback=None, retry=False, purpose="writer")
@@ -397,7 +399,7 @@ def run_generation_pipeline(
     material = inputs.get("query_source", "")
     query = " ".join([run.topic, requested_angle, experiment, supplement])
     retrieval_query = (query + " " + material[:160]).strip()
-    _set_stage(db, run, "assets", "正在查找本人连续口播和相关事实…")
+    set_stage("assets", "正在查找本人连续口播和相关事实…", 12)
     attempts = _attempts(run)
     attempts["pipeline_version"] = "R-280"
     attempts["watch_version"] = 1
@@ -469,11 +471,15 @@ def run_generation_pipeline(
                                        "sample_count": len(context["samples"])})
     data: dict[str, Any] = {}
 
-    def finish(status: str, error: str = "") -> dict[str, Any]:
+    def changed_since_start() -> bool:
         db.refresh(draft, with_for_update=True)
         newest = db.query(GenerationRun.id).filter(GenerationRun.draft_id == draft.id).order_by(GenerationRun.id.desc()).first()
-        changed = (inputs.get("base_hash", draft_hash(draft)) != draft_hash(draft)
-                   or inputs.get("base_version", draft.version) != draft.version or bool(newest and newest[0] != run.id))
+        return (draft.status == "deleted" or draft.creator_id != run.creator_id
+                or inputs.get("base_hash", draft_hash(draft)) != draft_hash(draft)
+                or inputs.get("base_version", draft.version) != draft.version or bool(newest and newest[0] != run.id))
+
+    def finish(status: str, error: str = "") -> dict[str, Any]:
+        changed = changed_since_start()
         if reuse and prior and inputs.get("retry") and not inputs.get("review_only"):
             previous_base = json_dict(prior.input_context).get("base_hash")
             original = json_dict(prior.draft_json)
@@ -512,6 +518,7 @@ def run_generation_pipeline(
                 return finish("needs_input", "缺少可追溯的原稿，请重新生成")
             data = json_dict(prior.draft_json)
             data.pop("claims", None)
+            data.pop("duration_revision", None)
             if inputs.get("review_only"):
                 data.update(title=draft.title, cover_text=draft.cover_text, script=draft.script,
                             shells=json_dict(draft.platform_shells))
@@ -523,7 +530,7 @@ def run_generation_pipeline(
             if requested_angle:
                 pitch = {"text": requested_angle, "source": "selected" if selected else "origin"}
             else:
-                _set_stage(db, run, "pitch", "正在找出观众最想追问的细节…")
+                set_stage("pitch", "正在找出观众最想追问的细节…", 30)
                 plan = _call_model(db, run, client=writer, stage="pitch", prompt_key="creator_decision", user=brief)
                 questions = plan.get("questions")
                 if isinstance(questions, list) and questions and isinstance(questions[0], str) and questions[0].strip():
@@ -540,12 +547,16 @@ def run_generation_pipeline(
                         return finish("needs_input", evidence["questions"][0])
             evidence["pitch"] = pitch
             run.evidence_json = _dump(evidence)
-            _set_stage(db, run, "writing", "正在写可直接录制的口播…")
+            set_stage("writing", "正在写可直接录制的口播…", 50)
             attempts = _attempts(run)
             attempts["write_count"] += 1
             _save_attempts(db, run, attempts)
+            writing_prompt = writing_message(task, pitch)
+            if inputs.get("duration_rule"):
+                writing_prompt += ("\n本次按每秒 4 字录制至少一分钟。只算口播正文，去掉排版与空白后至少 240 字，"
+                                   "目标 280～380 字。用有依据的细节和具体动作讲透，不重复凑字，不编造事实。")
             composed = _call_model(db, run, client=writer, stage="writing", prompt_key="creator_voice",
-                                   user=writing_message(task, pitch))
+                                   user=writing_prompt)
             if composed.get("questions"):
                 evidence["questions"] = composed["questions"]
                 run.evidence_json = _dump(evidence)
@@ -555,16 +566,73 @@ def run_generation_pipeline(
         body = data.get("script", "")
         if not isinstance(body, str) or not body.strip():
             raise GenerationValidationError("正文为空")
+        if inputs.get("duration_rule"):
+            stats = duration(body)
+            if not stats["chars"] or body == GENERATION_PLACEHOLDER:
+                data = {}
+                raise GenerationValidationError("没有收到可读的口播正文，请重新生成")
+            data["duration"] = stats
         run.evidence_json = _dump(evidence)
         run.draft_json = _dump(data)
         run.final_script_hash = script_hash(body)
         _complete_stage(db, run, "writing", {"reused_from": prior.id} if reuse and prior else {})
+        if not reuse and data.get("duration") and not data["duration"]["met"]:
+            db.refresh(run, with_for_update=True)
+            attempts = _attempts(run)
+            if run.status != "running" or attempts.get("expand_count") or changed_since_start():
+                return finish("needs_review", "稿件状态已变，初稿保留供预览")
+            revision: dict[str, Any] = {"original_script": body, "expanded_script": None, "state": "running"}
+            data["duration_revision"] = revision
+            run.draft_json = _dump(data)
+            run.stage = "expand"
+            attempts["expand_count"] = 1
+            _save_attempts(db, run, attempts)  # 先提交初稿和占用记录，不跨模型请求持锁。
+            stats = data["duration"]
+            gap = f"初稿 {stats['chars']} 字，还差 {stats['missing_chars']} 字"
+            set_stage("expand", f"正在补写 · {gap}", 70)
+            try:
+                expanded = _call_model(
+                    db, run, client=writer, stage="expand", prompt_key="creator_voice",
+                    user=f"{writing_prompt}\n{gap}。在下列初稿上补写，保留开头和原讲法。先讲清具体动作与理由，"
+                         "再补材料能证明的细节，假设示例要明说是假设。只返回完整的新正文。若缺事实，"
+                         '只返回 {"questions":["要作者补充的一个问题"]}。\n初稿\n' + body,
+                )
+                candidate = expanded.get("script", "")
+                expanded_duration = duration(candidate)
+                if not expanded.get("questions") and (not expanded_duration["chars"] or candidate == GENERATION_PLACEHOLDER):
+                    raise GenerationValidationError("补写没有返回可读正文")
+            except Exception as exc:
+                revision["state"] = "failed"
+                run.draft_json = _dump(data)
+                message = f"补写失败，初稿已保留。{gap}，可手动补充或重新生成。"
+                finish("failed", message)
+                raise LLMError(message) from exc
+            revision["expanded_script"] = candidate or None
+            if expanded.get("questions"):
+                evidence["questions"] = expanded["questions"]
+                run.evidence_json = _dump(evidence)
+                revision["state"] = "needs_input"
+                message = f"{gap}。{expanded['questions'][0]}"
+            elif not expanded_duration["met"]:
+                revision["state"] = "too_short"
+                message = (f"{gap}。补写后 {expanded_duration['chars']} 字，仍差 {expanded_duration['missing_chars']} 字。"
+                           "已保留初稿，请补充一个真实的操作步骤或例子。")
+            else:
+                revision["state"] = "accepted"
+                body = candidate
+                data.update(script=body, duration=expanded_duration)
+                run.final_script_hash = script_hash(body)
+            run.draft_json = _dump(data)
+            _complete_stage(db, run, "expand")
+            if revision["state"] != "accepted":
+                return finish("needs_input", message)
         preview = opening_preview(body, pace)
-        _set_stage(db, run, "review", "正在核对前五秒、正文推进、关注理由和讨论点…")
+        set_stage("review", "正在核对前五秒、正文推进、关注理由和讨论点…", 85)
         attempts = _attempts(run)
         attempts["review_count"] += 1
         _save_attempts(db, run, attempts)
-        review_task = ("先单看五秒估读原文\n" + preview["text"] + "\n完整成稿\n" + _dump(data)
+        review_draft = {key: data[key] for key in ("title", "cover_text", "script", "shells") if key in data}
+        review_task = ("先单看五秒估读原文\n" + preview["text"] + "\n完整成稿\n" + _dump(review_draft)
                        + "\n原任务与依据\n" + review_context + "\n" + REVIEW_CONTRACT + "\n" + CLAIMS_CONTRACT)
         if not legacy_review:
             review_task += ("\nclaims 仅登记确需核实的作者亲历、外部事实、数字和因果。无需逐句登记观点、建议和假设台词。"
@@ -631,6 +699,8 @@ def run_generation_pipeline(
             if requirement and (not quote or quote not in body):
                 return finish("needs_review", f"未能在正文中核实{label}，请对照原始要求检查")
         _complete_stage(db, run, "review")
+        if data.get("duration") and not data["duration"]["met"]:
+            return finish("needs_input", f"正文还差 {data['duration']['missing_chars']} 字，请补充后再复核")
         run.status = "succeeded"
         if not compute_quality_passed(run, verified_parent_id=prior.id if prior and reuse else None):
             return finish("needs_review", "作者感不足或存在事实和逻辑问题，请查看审稿意见")
@@ -720,7 +790,8 @@ def generation_run_payload(run: GenerationRun, draft: Draft | None = None) -> di
     data = json_dict(run.draft_json)
     if not reviews and draft and data.get("script") and _attempts(run).get("watch_version"):
         current = content_hash(data.get("title"), data.get("cover_text"), data["script"]) == draft_hash(draft)
-    candidate = (data if draft and data.get("script") and run.status in ("failed", "needs_review")
+    revision = data.pop("duration_revision", None) or {}
+    candidate = (data if draft and data.get("script") and run.status in ("failed", "needs_review", "needs_input")
                  and content_hash(data.get("title"), data.get("cover_text"), data["script"]) != draft_hash(draft) else None)
     edit = edit_state(db, run, draft) if db and draft else {}
     if edit.pop("edited", False):
@@ -730,7 +801,11 @@ def generation_run_payload(run: GenerationRun, draft: Draft | None = None) -> di
         "origin": json_dict(run.input_context).get("origin"),
         "candidate": candidate,
         "current": current,
-        "stage_label": {"assets": "查找本人原话", "pitch": "构思讲法", "writing": "写口播", "review": "核实成稿"}.get(run.stage),
+        "duration": data.get("duration"),
+        "duration_required": bool(json_dict(run.input_context).get("duration_rule")),
+        "expand_state": revision.get("state"),
+        "stage_label": {"assets": "查找本人原话", "pitch": "构思讲法", "writing": "写口播",
+                        "expand": "补写口播", "review": "核实成稿"}.get(run.stage),
         "can_review": bool(db and draft and draft.script.strip() and run.creator_id == draft.creator_id
                            and run.draft_id == draft.id and _verified_writer(db, run)),
         "run_id": run.id,

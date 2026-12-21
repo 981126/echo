@@ -16,7 +16,7 @@ import { ThinkingDots } from '@/components/ui/thinking-dots'
 import { toast } from '@/components/ui/toaster'
 import { softIn } from '@/lib/motion'
 import { cn } from '@/lib/utils'
-import { CHARS_PER_SECOND, fmtClock, promptText, spokenCharCount } from '@/pages/prompter/prompter-text'
+import { scriptDuration, spokenLengthLabel } from '@/pages/prompter/prompter-text'
 import type { AutoSaveStatus } from './autosave'
 import type { LocalDraftCopy } from './local-copy'
 import type { DraftEditState } from './edit-state'
@@ -49,6 +49,7 @@ function charCount(text: string): number {
 }
 
 export function FocusWriter({
+  durationRequired,
   state,
   setState,
   draft,
@@ -68,6 +69,7 @@ export function FocusWriter({
   onSaved,
   onExit
 }: {
+  durationRequired?: boolean
   state: DraftEditState
   setState: (s: DraftEditState) => void
   draft: Draft | null
@@ -95,10 +97,7 @@ export function FocusWriter({
   const [ai, setAi] = useState<AiState | null>(null)
   const [elapsed, setElapsed] = useState(0)
 
-  const stats = useMemo(() => {
-    const chars = spokenCharCount(promptText(state.script))
-    return { chars, duration: fmtClock(Math.ceil(chars / CHARS_PER_SECOND)) }
-  }, [state.script])
+  const stats = useMemo(() => scriptDuration(state.script), [state.script])
 
   const aiLoading = ai?.phase === 'loading'
 
@@ -323,7 +322,8 @@ export function FocusWriter({
 
       <footer className="flex shrink-0 items-center gap-2 border-t border-border px-3 py-2 text-xs text-muted-foreground md:px-6">
         <span data-testid="writer-stats" className="tnum">
-          {stats.chars} 字 · 预计 {stats.duration}
+          {stats.chars} 字 · 预计 {spokenLengthLabel(stats.chars)}
+          {durationRequired && !stats.met && stats.chars > 0 && ` · 还差 ${stats.missing_chars} 字`}
         </span>
         <span className="flex-1" />
         <span className="hidden md:inline">/ 命令 · 选中文字可 AI 改写</span>

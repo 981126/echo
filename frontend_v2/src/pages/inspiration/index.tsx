@@ -41,8 +41,13 @@ export default function InspirationPage() {
 
   // R-202：随手记发展出的草稿若仍在生成（generate_draft 任务），回来仍显示「生成中」
   const { tasks: activeTasks } = useActiveWork()
-  const genDraftIds = useMemo(
-    () => new Set(activeTasks.filter((t) => t.kind === 'generate_draft').map((t) => Number(t.payload.draft_id || 0))),
+  const progress = useMemo(
+    () =>
+      new Map(
+        activeTasks
+          .filter((t) => t.kind === 'generate_draft' && Number(t.payload.draft_id) > 0)
+          .map((t) => [Number(t.payload.draft_id), t.note || '正在生成口播稿…'])
+      ),
     [activeTasks]
   )
 
@@ -66,10 +71,11 @@ export default function InspirationPage() {
   }
 
   async function develop(n: Note) {
+    if (busyId || !n.text.trim()) return
     setBusyId(n.id)
     try {
       const r = await apiJson<{ draft_id: number; topic: string }>(`/api/inspiration/${n.id}/develop`, { method: 'POST' })
-      toast.success(`已开始生成《${r.topic}》，去脚本工作台查看`)
+      toast.success(`已提交《${r.topic}》的口播文案，去脚本工作台查看进度`)
       qc.invalidateQueries({ queryKey: ['inspiration'] })
       navigate(`/drafts?id=${r.draft_id}`)
     } catch (e) {
@@ -126,7 +132,7 @@ export default function InspirationPage() {
           <CardHeader className="flex-row items-center gap-2">
             <CardTitle>原料库</CardTitle>
             <Badge variant="secondary">{notes.length}</Badge>
-            <CardDescription>「生成」会先提炼成选题标题，再走双模型讨论出稿</CardDescription>
+            <CardDescription>先提炼选题，再写口播稿并审稿</CardDescription>
           </CardHeader>
           <CardContent className="space-y-2">
             {notesQ.isLoading ? (
@@ -148,17 +154,35 @@ export default function InspirationPage() {
                       <span className="mt-1 block text-xs md:text-[11px] text-muted-foreground">
                         {n.created_at ? String(n.created_at).replace('T', ' ').slice(0, 16) : ''}
                       </span>
+                      <span role="status" className="mt-1 block break-words text-xs text-muted-foreground">
+                        {progress.get(n.draft_id ?? 0) ||
+                          (n.status !== 'used' &&
+                            (busyId === n.id
+                              ? '正在提炼选题…'
+                              : n.text.trim()
+                                ? '预计口播至少 1 分钟'
+                                : '请先补充随手记内容'))}
+                      </span>
                     </div>
-                    {genDraftIds.has(Number(n.draft_id || 0)) ? (
+                    {progress.has(n.draft_id ?? 0) ? (
                       <Badge variant="default" className="shrink-0">
                         <LoaderCircle className="h-3 w-3 animate-spin" /> 生成中
                       </Badge>
                     ) : n.status === 'used' ? (
                       <Badge variant="secondary" className="shrink-0"><Check className="h-3 w-3" /> 已用</Badge>
                     ) : (
-                      <Button size="sm" className="h-11 shrink-0 text-xs md:h-7" onClick={() => develop(n)} disabled={busyId === n.id}>
-                        {busyId === n.id ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-                        生成
+                      <Button
+                        size="sm"
+                        className="h-11 shrink-0 text-xs md:h-7"
+                        onClick={() => develop(n)}
+                        disabled={!!busyId || !n.text.trim()}
+                      >
+                        {busyId === n.id ? (
+                          <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" />
+                        )}
+                        {busyId === n.id ? '提交中…' : '生成'}
                       </Button>
                     )}
                     <Button variant="ghost" size="icon" className="h-11 w-11 shrink-0 text-destructive md:h-7 md:w-7" onClick={() => setDel(n)}>

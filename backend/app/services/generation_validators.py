@@ -7,6 +7,8 @@ import json
 import re
 from typing import Any
 
+from .script_duration import duration
+
 
 class GenerationValidationError(ValueError):
     """模型候选不满足程序契约，可带原因进入针对修订。"""
@@ -44,6 +46,7 @@ def invalidate_changed_quality(draft: Any) -> None:
     quality = json_dict(draft.quality)
     if quality.get("content_hash") and quality["content_hash"] != draft_hash(draft):
         quality.update(passed=False, quality_passed=False, changed=True)
+        quality.pop("duration", None)
         draft.quality = json.dumps(quality, ensure_ascii=False)
 
 
@@ -440,6 +443,17 @@ def compute_quality_passed(run: Any, *, verified_parent_id: int | None = None) -
     written = int(attempts.get("write_count") or 0) >= 1
     if attempts.get("pipeline_version") == "R-280":
         data = json_dict(run.draft_json)
+        if json_dict(getattr(run, "input_context", "{}")).get("duration_rule"):
+            body = data.get("script")
+            if not isinstance(body, str) or not duration(body)["met"]:
+                return False
+            revision = data.get("duration_revision")
+            if attempts.get("expand_count") or revision:
+                if (attempts.get("expand_count") != 1 or not isinstance(revision, dict)
+                        or revision.get("state") != "accepted" or revision.get("expanded_script") != body
+                        or not isinstance(stages, dict) or stages.get("expand", {}).get("status") != "completed"
+                        or not json_dict(run.model_trace_json).get("expand")):
+                    return False
         if spoken:
             if not isinstance(data.get("claims"), list) or not data.get("script") or script_hash(data["script"]) != final_hash:
                 return False

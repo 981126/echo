@@ -232,6 +232,25 @@ export function spokenCharCount(text: string): number {
   return String(text ?? '').replace(/\s/g, '').length
 }
 
+export interface ScriptDuration {
+  chars: number
+  seconds: number
+  min_chars: number
+  missing_chars: number
+  met: boolean
+}
+
+export function scriptDuration(script: string): ScriptDuration {
+  const chars = script.trim() === '（正在整理创作思路…）' ? 0 : spokenCharCount(promptText(script))
+  const min = 60 * CHARS_PER_SECOND
+  return { chars, seconds: chars / CHARS_PER_SECOND, min_chars: min, missing_chars: Math.max(0, min - chars), met: chars >= min }
+}
+
+export function spokenLengthLabel(chars: number): string {
+  const seconds = chars / CHARS_PER_SECOND
+  return seconds > 59 && seconds < 60 ? `${seconds} 秒` : fmtClock(Math.ceil(seconds))
+}
+
 /** `00:00` / `12:34`（负数与 NaN 都归 0，界面上不能出现 `NaN:NaN`） */
 export function fmtClock(totalSeconds: number): string {
   const s = Number.isFinite(totalSeconds) ? Math.max(0, Math.floor(totalSeconds)) : 0

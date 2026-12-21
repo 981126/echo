@@ -35,6 +35,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { toast } from '@/components/ui/toaster'
 import { ScriptEditor } from './script-editor'
 import { FocusWriter } from './focus-writer'
+import { scriptDuration, spokenLengthLabel } from '../prompter/prompter-text'
 import { DraftMetaForm } from './draft-meta-form'
 import { SaveStatus } from './draft-save-status'
 import { ErrorBoundary } from '@/components/ui/error-boundary'
@@ -180,7 +181,10 @@ export function DraftEditDrawer({
   const [undo, setUndo] = useState<{ before: DraftEditState; after: DraftEditState } | null>(null)
   const working = generationRun?.draft_id === state.id && generating(generationRun)
   const discussing = debate?.state === 'running' || working
-  const progress = (working && generationRun?.stage_label) || debate?.note || 'AI 处理中…'
+  const duration = useMemo(() => scriptDuration(state.script), [state.script])
+  const progress = working && generationRun?.stage === 'expand' && generationRun.duration
+    ? `正在补写 · 初稿 ${generationRun.duration.chars} 字，还差 ${generationRun.duration.missing_chars} 字`
+    : (working && generationRun?.stage_label) || debate?.note || 'AI 处理中…'
   const [versions, setVersions] = useState<DraftVersion[]>([])
   const [cmpLeft, setCmpLeft] = useState('')
   const [cmpRight, setCmpRight] = useState('')
@@ -477,7 +481,8 @@ export function DraftEditDrawer({
         const next = toDebateState(row)
         if (run) setGenerationRun(run)
         setDebate(next)
-        if (next?.state === 'failed' || run?.status === 'failed') toast.warning(run?.error || next?.note || '生成中断')
+        if (run?.status === 'needs_input') toast.warning(`待补充 · ${run.error || '请补充写稿信息'}`)
+        else if (next?.state === 'failed' || run?.status === 'failed') toast.warning(run?.error || next?.note || '生成中断')
         else if (!run || run.status === 'legacy') toast.success('讨论完成，正文已更新')
         else if (run.status === 'succeeded') toast.success('本次审稿已完成')
         onSaved()
@@ -869,6 +874,7 @@ export function DraftEditDrawer({
     >
       {focus ? (
         <FocusWriter
+          durationRequired={generationRun?.duration_required}
           state={state}
           setState={setState}
           draft={draft}
@@ -994,6 +1000,19 @@ export function DraftEditDrawer({
                 {preview ? '返回编辑' : '预览'}
               </Button>
             </div>
+            {generationRun?.duration_required && (
+              <div className="tnum flex flex-wrap items-center gap-2 text-xs text-muted-foreground" data-testid="script-duration">
+                {duration.chars ? (
+                  <>
+                    <span>预计 {spokenLengthLabel(duration.chars)} · {duration.chars} 字</span>
+                    <span className={duration.met ? 'text-success' : 'text-amber-700 dark:text-amber-400'}>
+                      {duration.met ? '已满 1 分钟' : `还差 ${duration.missing_chars} 字`}
+                    </span>
+                  </>
+                ) : '暂无正文'}
+                <span>按每秒 4 字估算</span>
+              </div>
+            )}
             {/* R-173/R-227：AI 讨论/生成进行中，正文置灰只读，中间浮出「哪个模型在干嘛」动画 */}
             <div className="relative">
               <div className={cn(discussing && 'pointer-events-none select-none opacity-50')}>

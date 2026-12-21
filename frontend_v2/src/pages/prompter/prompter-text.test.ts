@@ -8,6 +8,8 @@ import {
   advanceScroll,
   charsPerSecond,
   fmtClock,
+  scriptDuration,
+  spokenLengthLabel,
   isAtEnd,
   manualStepPx,
   normalizeSettings,
@@ -22,6 +24,18 @@ import {
   writePrompterSettings,
   type SettingsStore
 } from './prompter-text'
+
+it('R-286 按可读正文判断 1 分钟，不能靠四舍五入达标', () => {
+  expect(scriptDuration('# **说** \n- [话](https://example.org)\n|甲|乙|\n|:--|--:|\n<em>！</em>😀').chars).toBe(7)
+  for (const n of [0, 200, 236, 237, 238, 239, 240, 241, 380]) {
+    expect(scriptDuration('字'.repeat(n))).toEqual({
+      chars: n, seconds: n / 4, min_chars: 240, missing_chars: Math.max(0, 240 - n), met: n >= 240
+    })
+  }
+  expect(spokenLengthLabel(239)).toBe('59.75 秒')
+  expect(spokenLengthLabel(240)).toBe('01:00')
+  expect(scriptDuration('（正在整理创作思路…）').chars).toBe(0)
+})
 
 function memStore(initial: Record<string, string> = {}): SettingsStore & { data: Record<string, string> } {
   const data = { ...initial }

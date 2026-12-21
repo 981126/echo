@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { softIn } from '@/lib/motion'
 import { TopicEvidence, type TopicEvidenceData } from '../topic-evidence'
 import { Textarea } from '@/components/ui/textarea'
+import { spokenLengthLabel, type ScriptDuration } from '../prompter/prompter-text'
 
 export type ReworkOptions = { supplement: string } | { retry: true } | { review_only: true }
 export type ReviewEdit = { edit_index: number } | { undo_version_id: number }
@@ -74,6 +75,9 @@ export interface GenerationReview {
 }
 
 export interface GenerationRun {
+  duration_required?: boolean
+  duration?: ScriptDuration | null
+  expand_state?: 'running' | 'accepted' | 'too_short' | 'needs_input' | 'failed' | 'interrupted' | null
   run_id: number
   draft_id: number
   status: 'queued' | 'running' | 'needs_input' | 'needs_review' | 'succeeded' | 'failed' | 'legacy' | string
@@ -203,8 +207,8 @@ export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onAppl
       )}
       {run.status === 'needs_input' && (
         <div className="rounded-md border border-amber-300/40 bg-amber-50/60 px-3 py-2 text-xs text-amber-800 dark:bg-amber-950/20 dark:text-amber-300">
-          <b>待补信息：</b>{run.error || '现有信息不足以形成可靠角度'}
-          {!!run.evidence?.questions?.length && <ul className="mt-1 list-inside list-disc">{run.evidence.questions.filter(q => q !== run.error).map((question) => <li key={question}>{question}</li>)}</ul>}
+          <b>{run.duration_required ? '待补充' : '待补信息'} · </b>{run.error || '现有信息不足以形成可靠角度'}
+          {!!run.evidence?.questions?.length && <ul className="mt-1 list-inside list-disc">{run.evidence.questions.filter(q => !run.error?.includes(q)).map((question) => <li key={question}>{question}</li>)}</ul>}
         </div>
       )}
       {run.status === 'needs_review' && (
@@ -213,23 +217,24 @@ export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onAppl
         </div>
       )}
       {run.status === 'failed' && <div className="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
-        {reviewFailed ? '审稿中断，重试只会补审。' : `${run.stage_label || '生成'}失败。`}{run.error || '模型或阶段执行失败'}
+        {reviewFailed ? '审稿中断，重试只会补审。' : run.stage === 'expand' ? '' : `${run.stage_label || '生成'}失败。`}{run.error || '模型或阶段执行失败'}
       </div>}
       {onRequest && (
         <div className="flex flex-wrap gap-2">
-          {run.status === 'failed' && <Button size="sm" variant="outline" disabled={busy} onClick={() => onRequest({ retry: true })}>{reviewFailed ? '重试审稿' : '重试'}</Button>}
+          {run.status === 'failed' && run.stage !== 'expand' && <Button size="sm" variant="outline" disabled={busy} onClick={() => onRequest({ retry: true })}>{reviewFailed ? '重试审稿' : '重试'}</Button>}
           {run.topic && !running && !awaitingReview && <Button size="sm" variant="outline" disabled={busy} onClick={() => onRequest()}>重新生成</Button>}
           {run.can_review && <Button size="sm" variant="outline" disabled={busy || !script?.trim()} onClick={() => onRequest({ review_only: true })}>{revised ? '仅复核' : '复核当前稿'}</Button>}
           {!!undoId && <Button size="sm" variant="outline" disabled={busy} onClick={() => onReviewEdit?.({ undo_version_id: undoId })}>撤销</Button>}
           {editing && <span role="status" className="flex items-center gap-1 text-xs text-muted-foreground"><LoaderCircle className="h-3.5 w-3.5 animate-spin" />正在保存修订</span>}
           {!awaitingReview && run.status === 'succeeded' && <Button size="sm" variant="outline" disabled={busy} aria-expanded={adding} onClick={() => setAdding(!adding)}>{adding ? '收起补充' : '补充'}</Button>}
-          {!awaitingReview && (adding || run.status === 'needs_input' || run.status === 'needs_review') && <motion.div className="w-full space-y-2" initial={{ opacity: 0.85 }} animate={{ opacity: 1 }} transition={softIn}>
+          {!awaitingReview && (adding || run.status === 'needs_input' || run.status === 'needs_review' || (run.status === 'failed' && run.stage === 'expand')) && <motion.div className="w-full space-y-2" initial={{ opacity: 0.85 }} animate={{ opacity: 1 }} transition={softIn}>
             <Textarea aria-label="补充信息" rows={2} maxLength={4000} placeholder="补充你亲历的细节、限制或希望回答的问题" value={supplement} onChange={e => setSupplement(e.target.value)} />
             <Button size="sm" disabled={busy || !supplement.trim()} onClick={() => onRequest({ supplement: supplement.trim() })}>补充并重试</Button>
           </motion.div>}
         </div>
       )}
       {!awaitingReview && run.candidate?.script?.trim() && <Section title="预览候选稿" icon={<FileText className="h-3.5 w-3.5" />}>
+        {run.duration && <p>候选稿 {run.duration.chars} 字 · 预计 {spokenLengthLabel(run.duration.chars)}{!run.duration.met && ` · 还差 ${run.duration.missing_chars} 字`}</p>}
         {run.candidate.title?.trim() && <b>{run.candidate.title}</b>}
         {run.candidate.cover_text?.trim() && <p>{run.candidate.cover_text}</p>}
         <p className="whitespace-pre-wrap">{run.candidate.script}</p>

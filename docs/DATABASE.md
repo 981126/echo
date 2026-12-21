@@ -91,6 +91,8 @@ R-284 保留无法确认原因的 archived。按篇提取成功后，只有失�
 
 ## `generation_runs`
 
+R-286 在灵感与选题整稿的 `input_context.duration_rule` 保存入口、来源编号和每秒 4 字、至少 240 字的规则。`draft_json.duration` 对应本次选定正文的有效字数、秒数、门槛、缺口和达标标志。仅触发补写时，`duration_revision` 保留初稿、补写稿及执行状态，`attempts_json.expand_count` 在调用前占用一次机会，`model_trace_json.expand` 记录实际补写模型。对应已落稿的 `drafts.quality.duration` 仅保留时长统计，手改后移除。沿用已有 JSON 列，旧数据不回填。
+
 R-284 复用 evidence_json.voice、edit_pair 和 pitch 保存分维度原话、手改对照和本题讲法。attempts_json.composition_version 区分口播版本，stages.pitch.candidates 记录筛选分项和淘汰原因。reviews_json 中的建议只能应用于对应版本和摘要。应用、撤销均以 ai_rewrite 留痕，drafts.quality.changed 表示需要重新复核。发布对照在 drafts.performance.metrics 保存千播涨粉和千播评论。
 
 R-279 至 R-282 复用 JSON 字段。`model_trace_json` 记录实际模型。`evidence_json` 保存本人原话的作品编号、原文区间和用途。`draft_json/reviews_json/attempts_json` 记录引用、核对与重试情况。`input_context.origin` 保留选题或复盘的服务端证据快照，`review_verification` 记录后续作品及是否采用。

@@ -2,10 +2,15 @@ import { render, screen, fireEvent, within, waitFor } from '@testing-library/rea
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import { TooltipProvider } from '@/components/ui/tooltip'
-import { apiJson } from '@/api/client'
+import { apiJson, ApiError } from '@/api/client'
+import { toast } from '@/components/ui/toaster'
 import TopicsPage from './topics'
 
-vi.mock('@/api/client', () => ({ apiJson: vi.fn() }))
+vi.mock('@/api/client', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/api/client')>()),
+  apiJson: vi.fn()
+}))
+vi.mock('@/components/ui/toaster', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 
 const source = { kind: 'comment', id: 42, title: '原作', date: '2026-12-16', platform: 'douyin' }
 const result = {
@@ -36,7 +41,10 @@ const open = () =>
   )
 
 describe('R-281 选题来源', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
   beforeEach(() => {
+    vi.stubGlobal('scrollTo', vi.fn())
     sessionStorage.clear()
     vi.mocked(apiJson)
       .mockReset()
@@ -62,6 +70,7 @@ describe('R-281 选题来源', () => {
     expect(peer.getByText(/评论原文/)).toBeInTheDocument()
     fireEvent.click(mine.getByText('调整角度'))
     fireEvent.change(mine.getByLabelText('创作角度'), { target: { value: '作者改后的角度' } })
+    expect(mine.getByText('预计口播至少 1 分钟')).toBeInTheDocument()
     fireEvent.click(mine.getByText('生成文案'))
     await waitFor(() =>
       expect(apiJson).toHaveBeenCalledWith('/api/drafts/generate-async', {
@@ -86,6 +95,47 @@ describe('R-281 选题来源', () => {
         expect.objectContaining({ body: expect.stringContaining('hot:18') })
       )
     )
+  })
+
+  it('评论入口保留原始来源，提交中禁用同一按钮，不给选题推荐任务加口播提示', async () => {
+    const fallback = vi.mocked(apiJson).getMockImplementation()!
+    vi.mocked(apiJson).mockImplementation(async (url, options) => {
+      if (url === '/api/platform/topic-pool') return { items: [{ source: 'comment', title: '真实评论', id: 29 }] }
+      if (url === '/api/drafts/generate-async') return new Promise(() => {})
+      return fallback(url, options)
+    })
+    open()
+    const row = within((await screen.findByText('真实评论')).closest('li')!)
+    expect(row.getByText('预计口播至少 1 分钟')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '观众提问榜' })).not.toHaveTextContent('预计口播')
+    const submit = row.getByText('生成文案')
+    fireEvent.click(submit)
+    expect(submit).toHaveTextContent('提交中')
+    expect(submit).toBeDisabled()
+    fireEvent.click(submit)
+    expect(vi.mocked(apiJson).mock.calls.filter(([path]) => path === '/api/drafts/generate-async')).toEqual([
+      [
+        '/api/drafts/generate-async',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            topic: '真实评论',
+            origin: { kind: 'topic', source_id: 'comment:29', angle: '真实评论' }
+          })
+        }
+      ]
+    ])
+  })
+
+  it('失效选题提示刷新，恢复按钮且不改成普通写稿重试', async () => {
+    open()
+    const row = within((await screen.findByText('热门话题')).closest('li')!)
+    const button = row.getByText('生成文案')
+    vi.mocked(apiJson).mockRejectedValueOnce(new ApiError(404, '找不到该来源'))
+    fireEvent.click(button)
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/刷新/)))
+    expect(button).toBeEnabled()
+    expect(vi.mocked(apiJson).mock.calls.filter(([path]) => path === '/api/drafts/generate-async')).toHaveLength(1)
   })
 
   it('刷新任务失败时恢复最后成功的一批及其原任务号', async () => {

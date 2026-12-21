@@ -7,6 +7,7 @@
 ## 索引
 | 编号 | 日期 | 摘要 | 状态 | 排期 | 关联 |
 |------|------|------|------|------|------|
+| R-286 | 2026-12-22 | 灵感与选题生成口播正文至少 240 字，短稿自动补写一次，再审最终稿 | 已完成 | M287 | [需求](R-286-one-minute-scripts.md) · [开发设计](../development-design/R-286-one-minute-scripts.md) |
 | R-285 | 2026-12-22 | 素材卡片、博主和平台账号逻辑删除，按原身份复用历史数据，恢复后刷新最新 7 条 | 已完成 | M286 | [需求](R-285-soft-delete-and-reuse.md) · [开发设计](../development-design/R-285-soft-delete-and-reuse.md) |
 | R-282 | 2026-12-17 | 视频复盘按秒核对留存、台词和同类曲线，可回看片段并按需分析音画 | 已完成开发 | M283 | [需求](R-282-video-review-evidence.md) · [开发设计](../development-design/R-282-video-review-evidence.md) |
 | R-281 | 2026-12-17 | 用热榜、本人评论和同类作品选题，说明观众在问什么、本人为什么能讲 | 已完成开发 | M282 | [需求](R-281-topic-evidence.md) · [开发设计](../development-design/R-281-topic-evidence.md) |

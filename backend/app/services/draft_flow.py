@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from difflib import SequenceMatcher
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import HTTPException
 
@@ -25,21 +25,29 @@ from .generation_pipeline import (
     run_generation_pipeline,
 )
 from .generation_validators import json_dict, json_list
+from .script_duration import CHARS_PER_SECOND, MIN_CHARS
 
 
-def generation_task(db: Session, payload: dict) -> dict:
+def generation_task(db: Session, payload: dict, update: Callable[[int, str], None] | None = None) -> dict:
     draft_id = int(payload.get("draft_id") or 0)
     run_id = int(payload.get("run_id") or 0)
     draft = db.get(Draft, draft_id)
     run = db.get(GenerationRun, run_id)
     if draft is None or run is None or run.draft_id != draft.id:
         raise ValueError("生成运行或草稿不存在")
+    if json_dict(run.input_context).get("duration_rule"):
+        db.refresh(run, with_for_update=True)
+        if run.status != "queued":
+            db.commit()
+            return {"run_id": run.id, "draft_id": draft.id, "status": run.status}
+        run.status = "running"
+        db.commit()
     try:
         result = run_generation_pipeline(
             db,
             run,
             draft,
-            selected_angle_id=str(payload.get("angle_id") or ""),
+            selected_angle_id=str(payload.get("angle_id") or ""), update=update,
         )
     except Exception as exc:
         db.rollback()
@@ -66,7 +74,7 @@ def generation_task(db: Session, payload: dict) -> dict:
     if result.get("status") == "succeeded":
         draft_status.clear(db, draft_id)
     else:
-        label = "待补信息" if result.get("status") == "needs_input" else "待作者修改"
+        label = "待补充" if result.get("status") == "needs_input" else "待作者修改"
         draft_status.set_failed(
             db,
             draft_id,
@@ -77,10 +85,10 @@ def generation_task(db: Session, payload: dict) -> dict:
     return result
 
 
-def create_placeholder_draft(db: Session, topic: str) -> Draft:
+def create_placeholder_draft(db: Session, topic: str, *, owner_id: int | None = None) -> Draft:
     from .persona_profile import current_persona_version
 
-    creator_id = current_creator_id(db)
+    creator_id = owner_id or current_creator_id(db)
     if creator_id is None:
         raise ValueError("请先选择当前主博主")
     draft = Draft(
@@ -112,15 +120,25 @@ def _origin_evidence(db: Session, creator_id: int, origin: dict[str, Any]) -> di
     raise HTTPException(409, "此来源尚未接入，请直接输入选题")
 
 
-def start_generation(db: Session, topic: str, query_source: str = "", *, origin: dict[str, Any] | None = None) -> tuple[int, int, int]:
+def start_generation(
+    db: Session, topic: str, query_source: str = "", *, origin: dict[str, Any] | None = None,
+    duration_source: tuple[str, str | int] | None = None, owner_id: int | None = None,
+) -> tuple[int, int, int]:
     clean_topic = (topic or "").strip()
     if not clean_topic:
         raise ValueError("选题不能为空")
     creator_id = current_creator_id(db)
     if not creator_id:
         raise ValueError("请先选择当前主博主")
-    context = {"origin": {**origin, "evidence": _origin_evidence(db, creator_id, origin)}} if origin else {}
-    draft = create_placeholder_draft(db, clean_topic)
+    if owner_id is not None and owner_id != creator_id:
+        raise HTTPException(409, "当前主博主已切换，请重新选择")
+    context: dict[str, Any] = {"origin": {**origin, "evidence": _origin_evidence(db, creator_id, origin)}} if origin else {}
+    if origin and origin["kind"] == "topic":
+        duration_source = ("topic", origin["source_id"])
+    if duration_source:
+        context["duration_rule"] = {"entry": duration_source[0], "source_id": str(duration_source[1]),
+                                    "min_chars": MIN_CHARS, "chars_per_second": CHARS_PER_SECOND}
+    draft = create_placeholder_draft(db, clean_topic, owner_id=creator_id)
     run = create_generation_run(
         db,
         creator_id=int(draft.creator_id or 0),
@@ -204,7 +222,7 @@ def start_rework(db: Session, draft_id: int, angle_id: str = "", *, supplement: 
     old = json_dict(latest.input_context) if latest else {}
     if old.get("origin"):
         _origin_evidence(db, draft.creator_id, old["origin"])
-    context: dict[str, Any] = {k: old[k] for k in ("origin", "supplement") if k in old}
+    context: dict[str, Any] = {k: old[k] for k in ("origin", "supplement", "duration_rule") if k in old}
     if latest:
         context["parent_run_id"] = latest.id
     if supplement:

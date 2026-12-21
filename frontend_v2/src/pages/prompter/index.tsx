@@ -52,6 +52,7 @@ import {
   readPrompterSettings,
   readingLinePx,
   spokenCharCount,
+  spokenLengthLabel,
   splitSegments,
   stepSetting,
   writePrompterSettings,
@@ -1035,7 +1036,7 @@ export default function PrompterPage() {
 
           <Divider />
           <span className="tnum" data-testid="prompter-clock" data-elapsed={elapsed} data-remaining={timing.remainingSeconds} data-total={timing.totalSeconds}>
-            已录 {fmtClock(elapsed)} · 剩余 {fmtClock(timing.remainingSeconds)} · 全长 {fmtClock(timing.totalSeconds)}
+            已录 {fmtClock(elapsed)} · 剩余 {timing.remainingSeconds === timing.totalSeconds ? spokenLengthLabel(charCount) : fmtClock(timing.remainingSeconds)} · 全长 {spokenLengthLabel(charCount)}
           </span>
           <span className="opacity-60">第 {activeIdx + 1}/{segments.length} 段</span>
 

@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AnimatePresence, motion, MotionConfig } from 'framer-motion'
 import { RefreshCw, Shuffle, Sparkles, LoaderCircle, Lightbulb } from 'lucide-react'
-import { apiJson } from '@/api/client'
+import { apiJson, ApiError } from '@/api/client'
 import { TopicEvidence, type TopicEvidenceData } from './topic-evidence'
 import { useTaskScope, type TaskScope } from '@/hooks/use-task-scope'
 import { platformName, fmtNum } from '@/lib/format'
@@ -118,20 +118,22 @@ function TopicActions({
         >
           {editing ? '取消' : '调整角度'}
         </Button>
-        <Button
-          size="sm"
-          variant={recommended ? 'secondary' : 'ghost'}
-          className="ml-auto"
-          disabled={!!generating || !angle.trim() || mock}
-          onClick={() => void generate(id, item.title, angle.trim())}
-        >
-          {generating === id ? (
-            <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
-          ) : (
-            <Sparkles className="h-3.5 w-3.5" />
-          )}
-          {mock ? '模拟数据' : generating === id ? '生成中…' : '生成文案'}
-        </Button>
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
+          {!mock && <span className="text-xs text-muted-foreground">预计口播至少 1 分钟</span>}
+          <Button
+            size="sm"
+            variant={recommended ? 'secondary' : 'ghost'}
+            disabled={!!generating || !item.title.trim() || !angle.trim() || mock}
+            onClick={() => void generate(id, item.title, angle.trim())}
+          >
+            {generating === id ? (
+              <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Sparkles className="h-3.5 w-3.5" />
+            )}
+            {mock ? '模拟数据' : generating === id ? '提交中…' : '生成文案'}
+          </Button>
+        </div>
       </div>
       <AnimatePresence initial={false}>
         {open && (
@@ -384,6 +386,7 @@ function OwnerTopics({ ownerId }: { ownerId: number }) {
   }
 
   async function generate(id: string, topic: string, angle: string) {
+    if (generating) return
     setGenerating(id)
     try {
       const data = await apiJson<{ draft_id: number }>('/api/drafts/generate-async', {
@@ -392,7 +395,9 @@ function OwnerTopics({ ownerId }: { ownerId: number }) {
       })
       navigate('/drafts?id=' + data.draft_id)
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : '生成失败')
+      const message = e instanceof Error ? e.message : '提交失败'
+      const expired = e instanceof ApiError && (e.status === 404 || (e.status === 409 && message.includes('已失效')))
+      toast.error(expired ? '选题来源已失效，请刷新后重新选择' : message)
     } finally {
       setGenerating(null)
     }

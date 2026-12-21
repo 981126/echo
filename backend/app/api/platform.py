@@ -630,11 +630,19 @@ def topic_pool(date: str = "", db: Session = Depends(get_db)):
 def generate_from_idea(idea_id: int, db: Session = Depends(get_db)):
     """从选题池灵感进入统一异步普通生成链路。"""
     idea = db.get(TopicIdea, idea_id)
-    if idea is None:
+    owner = current_creator_id(db)
+    if not owner:
+        raise HTTPException(status_code=400, detail="请先选择当前主博主")
+    if idea is None or idea.creator_id != owner:
         raise HTTPException(status_code=404, detail="选题灵感不存在")
-    from ..services import draft_flow
+    if not idea.title.strip():
+        raise HTTPException(status_code=400, detail="选题不能为空")
+    from ..services import draft_flow, topic_evidence
 
-    task_id, draft_id, run_id = draft_flow.start_generation(db, idea.title)
+    topic_evidence.resolve_topic_source(db, owner, f"comment:{idea.id}")
+    task_id, draft_id, run_id = draft_flow.start_generation(
+        db, idea.title, duration_source=("topic_pool", idea.id), owner_id=owner,
+    )
     idea.used = True
     db.commit()
     return {"ok": True, "task_id": task_id, "draft_id": draft_id, "run_id": run_id}
