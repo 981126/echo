@@ -1,5 +1,6 @@
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from './dialog'
 import { Button } from './button'
+import { LoaderCircle } from 'lucide-react'
 
 export function ConfirmDialog({
   open,
@@ -28,7 +29,7 @@ export function ConfirmDialog({
           {description && <DialogDescription>{description}</DialogDescription>}
         </DialogHeader>
         <div className="mt-2 flex justify-end gap-2">
-          <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+          <Button variant="ghost" size="sm" disabled={loading} onClick={() => onOpenChange(false)}>
             取消
           </Button>
           <Button
@@ -37,6 +38,7 @@ export function ConfirmDialog({
             disabled={loading}
             onClick={onConfirm}
           >
+            {loading && <LoaderCircle className="h-3.5 w-3.5 animate-spin" />}
             {confirmText}
           </Button>
         </div>

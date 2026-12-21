@@ -20,7 +20,8 @@ from sqlalchemy.orm import Session
 from ..config import get_settings
 from ..models.platform import CreatorAccount, PlatformPost
 from ..models.video import Video
-from .creator_service import current_creator_id
+from .creator_service import current_creator_id, get_visible_account
+from .video_query import visible_platform_posts
 from .media_downloader import (
     MediaDownloadError,
     download_bilibili_via_ytdlp,
@@ -75,13 +76,13 @@ def _posts_of(
     post_id: int | None = None,
 ) -> list[PlatformPost]:
     if work_id is not None:
-        return db.query(PlatformPost).filter(PlatformPost.work_id == work_id).all()
+        return visible_platform_posts(db).filter(PlatformPost.work_id == work_id).all()
     if post_id is not None:
-        post = db.get(PlatformPost, post_id)
+        post = visible_platform_posts(db).filter(PlatformPost.id == post_id).first()
         if post is None:
             return []
         if post.work_id:
-            return db.query(PlatformPost).filter(PlatformPost.work_id == post.work_id).all()
+            return visible_platform_posts(db).filter(PlatformPost.work_id == post.work_id).all()
         return [post]
     if video_id is not None:
         video = db.get(Video, video_id)
@@ -288,9 +289,11 @@ def _download_pick(
     from .douyin_account_policy import resolve_data_policy
 
     for post in _pick_source_posts(posts):
-        account = db.get(CreatorAccount, post.account_id)
-        policy = resolve_data_policy(db, account) if account is not None else None
-        if policy is not None and policy.is_blocked:
+        account = get_visible_account(db, post.account_id)
+        if account is None:
+            continue
+        policy = resolve_data_policy(db, account)
+        if policy.is_blocked:
             raise MediaDownloadError(policy.reason)
         try:
             if on_try is not None:
@@ -507,7 +510,7 @@ def run_card_sync_queue(db: Session, items: list[tuple[int, int]], with_media: b
     prio = {"douyin": 0, "xiaohongshu": 1, "bilibili": 2}
     ordered = []
     for post_id, tid in items:
-        post = db.get(PlatformPost, post_id)
+        post = visible_platform_posts(db).filter(PlatformPost.id == post_id).first()
         ordered.append((prio.get(post.platform, 9) if post else 9, post_id, tid))
     ordered.sort(key=lambda x: x[0])
     items = [(a, b) for _, a, b in ordered]
@@ -516,7 +519,7 @@ def run_card_sync_queue(db: Session, items: list[tuple[int, int]], with_media: b
     seen_work: set[int] = set()
     prepared: list[dict] = []
     for idx, (post_id, task_id) in enumerate(items, start=1):
-        post = db.get(PlatformPost, post_id)
+        post = visible_platform_posts(db).filter(PlatformPost.id == post_id).first()
         work_id = post.work_id if post else None
         skip = False
         if work_id:

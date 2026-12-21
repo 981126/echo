@@ -107,6 +107,7 @@ def test_build_samples_percentile_and_negative(db):
         owner_videos.append(video)
 
     peer = _creator(db, "同行", "benchmark")
+    peer.parent_id = owner.id
     peer_videos = []
     for index, plays in enumerate((100, 300)):
         video = _video(db, peer, index, f"同行开头 {index}。后面是正文。")

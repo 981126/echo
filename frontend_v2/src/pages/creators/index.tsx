@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useReducer, useState } from 'react'
+import { useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
@@ -15,6 +15,8 @@ import {
   Link2
 } from 'lucide-react'
 import { apiJson } from '@/api/client'
+import { useActiveWork } from '@/hooks/use-active-work'
+import { refreshCreatorData } from '@/hooks/use-events'
 import { coverThumb } from '@/lib/covers'
 import { platformName, fmtNum, fmtDate } from '@/lib/format'
 import { listVariants, itemVariants } from '@/lib/motion'
@@ -31,7 +33,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } f
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { toast } from '@/components/ui/toaster'
-import type { CreatorMeta, AccountMeta, DouyinCredential, SyncJob, SyncSkipped } from './types'
+import { restoreNeedsRetry, type CreatorMeta, type AccountMeta, type DouyinCredential, type SyncJob, type SyncSkipped } from './types'
 import { AccountRow } from './account-row'
 import { SyncProgressBar, SyncSkippedBar } from './sync-progress-bar'
 import { PostsDialog } from './posts-dialog'
@@ -53,13 +55,24 @@ interface AccountForm {
   home_link: string
   platform_user_id: string
   cookie: string
-  douyinEnabled: boolean
+  douyinEnabled?: boolean
   douyinCookie: string
   douyinStatus: DouyinCredential | null
 }
 
+interface SaveResult {
+  id: number
+  restored: boolean
+  sync_task_id?: number | null
+  sync_warning?: string
+}
+
+function restoreRequest(creatorId: number, accountId?: number | null, taskId?: number) {
+  return { scope: 'daily', reason: 'restore', creator_id: creatorId, account_id: accountId ?? null, top_n: 7, retry_task_id: taskId }
+}
+
 const EMPTY_CREATOR: CreatorForm = { id: 0, kind: 'owner', name: '', parent_id: null, note: '' }
-const EMPTY_ACCOUNT: AccountForm = { id: 0, creator_id: 0, platform: 'douyin', nickname: '', home_link: '', platform_user_id: '', cookie: '', douyinEnabled: true, douyinCookie: '', douyinStatus: null }
+const EMPTY_ACCOUNT: AccountForm = { id: 0, creator_id: 0, platform: 'douyin', nickname: '', home_link: '', platform_user_id: '', cookie: '', douyinCookie: '', douyinStatus: null }
 
 // R-219：完成/失败的同步条延迟消失——done 停留 8s、failed 停留 60s（含原因），超时淡出；
 // 历史旧记录（超阈值）打开页面不误显示。后端时间是无时区尾缀的北京时间（core/timeutil），
@@ -78,7 +91,7 @@ function jobAgeMs(job: SyncJob): number {
 
 function visibleJob(job: SyncJob | null): SyncJob | null {
   if (!job) return null
-  if (job.status === 'running') return job
+  if (job.status === 'running' || restoreNeedsRetry(job)) return job
   return jobAgeMs(job) < (job.status === 'failed' ? FAILED_LINGER_MS : DONE_LINGER_MS) ? job : null
 }
 
@@ -106,7 +119,6 @@ function CreatorBlock({
   running,
   syncingAll,
   skipped,
-  hasBenchmarks,
   h
 }: {
   c: CreatorMeta
@@ -115,7 +127,6 @@ function CreatorBlock({
   running: boolean
   syncingAll: boolean
   skipped: SyncSkipped | null
-  hasBenchmarks: boolean
   h: CreatorBlockHandlers
 }) {
   return (
@@ -137,7 +148,7 @@ function CreatorBlock({
             )}
           </div>
           <div className="tnum text-xs md:text-[11px] text-muted-foreground">
-            全网粉丝 {fmtNum(c.followers_total)} · {c.account_count} 个账号
+            全网粉丝 {c.accounts.some((a) => !a.unknown_fields?.includes('followers')) ? fmtNum(c.followers_total) : '暂无'} · {c.account_count} 个账号
             {c.note ? ` · ${c.note}` : ''}
           </div>
         </div>
@@ -165,12 +176,12 @@ function CreatorBlock({
           <Button size="sm" variant="ghost" onClick={() => h.onAddAccount(c)}>
             <Plus className="h-3.5 w-3.5" /> 账号
           </Button>
-          {!benchmark && hasBenchmarks && (
+          {!benchmark && (
             <Button size="sm" variant="ghost" onClick={() => h.onAddBenchmark(c)}>
               <UserPlus className="h-3.5 w-3.5" /> 对标
             </Button>
           )}
-          <Button size="sm" variant="ghost" className="text-destructive" onClick={() => h.onDeleteCreator(c)}>
+          <Button size="sm" variant="ghost" className="text-destructive" aria-label="删除博主" onClick={() => h.onDeleteCreator(c)}>
             <Trash2 className="h-3.5 w-3.5" />
           </Button>
         </div>
@@ -190,11 +201,13 @@ function CreatorBlock({
         </span>
       </div>
 
-      <AnimatePresence>{job && <SyncProgressBar job={job} />}</AnimatePresence>
+      <AnimatePresence>
+        {job && <SyncProgressBar job={job} onRetry={() => h.onSync(restoreRequest(c.id, job.account_id, job.stats?.task_id), '已重新安排数据更新')} />}
+      </AnimatePresence>
       <AnimatePresence>{!job && skipped && <SyncSkippedBar reason={skipped.reason} />}</AnimatePresence>
 
       <div className="space-y-2">
-        {c.accounts.map((a) => (
+        <AnimatePresence>{c.accounts.map((a) => (
           <AccountRow
             key={a.id}
             account={a}
@@ -205,7 +218,7 @@ function CreatorBlock({
             onRemove={h.onRemoveAccount}
             onToggleEnabled={h.onToggleEnabled}
           />
-        ))}
+        ))}</AnimatePresence>
         {!c.accounts.length && (
           <div className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-xs text-muted-foreground">
             还没有账号，点「+ 账号」配置抖音/小红书/B站主页链接
@@ -221,6 +234,8 @@ export default function CreatorsPage() {
   const [creatorForm, setCreatorForm] = useState<CreatorForm | null>(null)
   const [accountForm, setAccountForm] = useState<AccountForm | null>(null)
   const [parsing, setParsing] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [deleting, setDeleting] = useState(false)
   const [switchTo, setSwitchTo] = useState<CreatorMeta | null>(null)
   const [benchmarkToggle, setBenchmarkToggle] = useState<{ c: CreatorMeta; on: boolean } | null>(null)
   const [deleteCreator, setDeleteCreator] = useState<CreatorMeta | null>(null)
@@ -266,28 +281,56 @@ export default function CreatorsPage() {
   const benchmarksOf = (c: CreatorMeta) => creators.filter((b) => b.kind === 'benchmark' && b.parent_id === c.id)
   const current = currentQ.data
 
-  // 每 creator 取最新一条 job；done/failed 按 R-219 阈值过滤（超时 → null → 淡出）
+  // SSE 中断时，最近任务轮询仍可刷新恢复后的数据。排队任务在 worker 启动前还没有同步记录。
+  const { tasks, rescan } = useActiveWork()
+  const restoring = tasks.filter((t) => t.kind === 'platform_sync' && t.payload.reason === 'restore')
+  const finishedRestores = useRef(new Set<number>())
+  useEffect(() => {
+    const finished = jobsQ.data?.items.filter((job) =>
+      job.job_type === 'restore' && ['done', 'failed'].includes(job.status) && jobAgeMs(job) < FAILED_LINGER_MS
+    ) ?? []
+    if (finished.some((job) => !finishedRestores.current.has(job.id))) refreshCreatorData(qc)
+    finishedRestores.current = new Set(finished.map((job) => job.id))
+  }, [jobsQ.data, qc])
+
+  // 优先显示运行中、排队的任务，恢复失败时保留重试入口。
   const jobFor = (c: CreatorMeta): SyncJob | null => {
-    const jobs = (jobsQ.data?.items ?? []).filter((j) => Number(j.creator_id) === c.id)
+    const jobs = (jobsQ.data?.items ?? []).filter((j) =>
+      Number(j.creator_id) === c.id && (!j.account_id || c.accounts.some((a) => a.id === j.account_id))
+    )
+    const active = jobs.find((j) => j.status === 'running')
+    if (active) return active
+    const task = restoring.find((t) =>
+      Number(t.payload.creator_id) === c.id && (!t.payload.account_id || c.accounts.some((a) => a.id === t.payload.account_id))
+    )
+    if (task) {
+      return {
+        id: task.id, status: task.status, scope: 'daily', job_type: 'restore', message: '',
+        progress_note: task.status === 'pending' ? '更新主页和最新 7 条作品，排队中…' : task.note || '正在更新主页和最新 7 条作品…',
+        progress_done: task.progress, progress_total: task.progress ? 100 : 0
+      }
+    }
     return visibleJob(jobs[0] ?? null)
   }
-  const runningCreators = new Set(
-    (jobsQ.data?.items ?? []).filter((j) => j.status === 'running').map((j) => Number(j.creator_id))
-  )
+  const runningCreators = new Set([
+    ...(jobsQ.data?.items ?? []).filter((j) => j.status === 'running').map((j) => Number(j.creator_id)),
+    ...restoring.map((t) => Number(t.payload.creator_id))
+  ])
   // R-219：本轮 sync-all 被跳过的博主显示灰条；该博主真跑起来（有 running job）后移除
   const skipFor = (c: CreatorMeta): SyncSkipped | null => {
     const s = skippedAll.find((x) => x.creator_id === c.id)
     return s && !runningCreators.has(c.id) ? s : null
   }
 
-  const reload = () => {
-    qc.invalidateQueries({ queryKey: ['creators'] })
+  const reload = (clearInactive = false) => {
+    refreshCreatorData(qc, clearInactive)
     qc.invalidateQueries({ queryKey: ['platform', 'budget'] })
   }
 
   // ---------- 博主 CRUD ----------
   async function saveCreator() {
-    if (!creatorForm) return
+    if (!creatorForm || saving) return
+    setSaving(true)
     try {
       const body = { kind: creatorForm.kind, parent_id: creatorForm.parent_id, name: creatorForm.name, note: creatorForm.note }
       if (creatorForm.id) {
@@ -300,6 +343,8 @@ export default function CreatorsPage() {
       reload()
     } catch (e) {
       toast.error((e as Error).message)
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -323,75 +368,94 @@ export default function CreatorsPage() {
       await apiJson(`/api/creators/${c.id}/benchmark`, { method: 'POST', body: JSON.stringify({ on }) })
       toast.success(on ? '已设为对标博主' : '已恢复为独立主博主')
       setBenchmarkToggle(null)
-      reload()
+      reload(true)
     } catch (e) {
       toast.error((e as Error).message)
     }
   }
 
-  async function doDeleteCreator() {
-    if (!deleteCreator) return
+  async function doDelete() {
+    if (deleting || (!deleteAccount && !deleteCreator)) return
+    setDeleting(true)
     try {
-      await apiJson(`/api/creators/${deleteCreator.id}`, { method: 'DELETE' })
-      toast.success('已删除')
+      const path = deleteAccount ? `accounts/${deleteAccount.id}` : deleteCreator?.id
+      await apiJson(`/api/creators/${path}`, { method: 'DELETE' })
+      toast.success(deleteAccount ? '账号已隐藏' : '博主已隐藏')
       setDeleteCreator(null)
-      reload()
+      setDeleteAccount(null)
+      reload(true)
     } catch (e) {
       toast.error((e as Error).message)
+    } finally {
+      setDeleting(false)
     }
   }
 
   // ---------- 账号 ----------
   async function saveAccount() {
-    if (!accountForm) return
-    const isDouyin = accountForm.platform === 'douyin'
+    if (!accountForm || saving || parsing) return
     const form = accountForm
-    if (isDouyin && form.douyinEnabled && !form.douyinCookie.trim() && !form.douyinStatus?.has_cookie) {
+    const cookie = form.douyinCookie.trim()
+    const changed = form.douyinEnabled != null && form.douyinEnabled !== (form.douyinStatus?.enabled ?? false)
+    const credential = form.platform === 'douyin' && (cookie || changed)
+      ? { cookie: cookie || undefined, enabled: form.douyinEnabled ?? true }
+      : undefined
+    if (credential?.enabled && !cookie && !form.douyinStatus?.has_cookie) {
       toast.error('请先粘贴抖音创作者 Cookie 后再开启创作者数据')
       return
     }
+    const body = {
+      platform: form.platform,
+      nickname: form.nickname.trim(),
+      home_link: form.home_link.trim(),
+      platform_user_id: form.platform_user_id.trim(),
+      extra_config: form.platform === 'bilibili' && form.cookie ? { cookie: form.cookie } : {},
+      douyin_credential: form.id ? undefined : credential
+    }
+    setSaving(true)
     try {
-      const extra_config = !isDouyin && form.cookie ? { cookie: form.cookie } : {}
-      const body = {
-        platform: form.platform,
-        nickname: form.nickname,
-        home_link: form.home_link,
-        platform_user_id: form.platform_user_id,
-        extra_config,
-        enabled: true,
-        sync_frequency: 'daily'
-      }
-      let accountId = form.id
       if (form.id) {
-        await apiJson(`/api/creators/accounts/${form.id}`, { method: 'PATCH', body: JSON.stringify(body) })
+        const original = creators.find((c) => c.id === form.creator_id)?.accounts.find((a) => a.id === form.id)
+        await apiJson(`/api/creators/accounts/${form.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ ...body, enabled: original?.enabled, sync_frequency: original?.sync_frequency })
+        })
+        if (credential) {
+          await apiJson(`/api/creators/accounts/${form.id}/douyin-credential`, {
+            method: 'PUT', body: JSON.stringify(credential)
+          })
+        }
+        toast.success('账号已保存')
       } else {
-        const created = await apiJson<{ id: number }>(`/api/creators/${form.creator_id}/accounts`, { method: 'POST', body: JSON.stringify(body) })
-        accountId = created.id
-      }
-      let credentialWarning = false
-      if (isDouyin && accountId) {
-        try {
-          if (form.douyinCookie.trim()) {
-            await apiJson(`/api/creators/accounts/${accountId}/douyin-credential`, {
-              method: 'PUT',
-              body: JSON.stringify({ cookie: form.douyinCookie.trim(), enabled: form.douyinEnabled })
-            })
-          } else if (form.douyinStatus?.has_cookie || form.douyinStatus?.status === 'valid') {
-            await apiJson(`/api/creators/accounts/${accountId}/douyin-credential`, {
-              method: 'PUT',
-              body: JSON.stringify({ enabled: form.douyinEnabled })
-            })
-          }
-        } catch (e) {
-          credentialWarning = true
-          toast.error((e as Error).message)
+        // 首账号与博主一起提交。返回的 ID 可能是历史记录，不预建空博主。
+        const url = creatorForm ? '/api/creators' : `/api/creators/${form.creator_id}/accounts`
+        const payload = creatorForm ? {
+          name: creatorForm.name, note: creatorForm.note, kind: creatorForm.kind, parent_id: creatorForm.parent_id, account: body
+        } : body
+        const saved = await apiJson<SaveResult>(url, { method: 'POST', body: JSON.stringify(payload) })
+        toast.success(saved.restored ? '已恢复历史数据' : '账号已保存', {
+          description: saved.sync_task_id ? '正在更新主页和最新 7 条作品数据' : undefined
+        })
+        if (saved.sync_warning) {
+          const retry = creatorForm ? restoreRequest(saved.id) : restoreRequest(form.creator_id, saved.id)
+          toast.warning(saved.sync_warning, {
+            action: saved.sync_warning.includes('数据未更新，请重试')
+              ? { label: '重试', onClick: () => runSync(retry) }
+              : undefined
+          })
+        }
+        if (saved.sync_task_id) {
+          void rescan()
+          qc.invalidateQueries({ queryKey: ['sync-jobs'] })
         }
       }
-      if (!credentialWarning) toast.success('账号已保存')
-      if (!credentialWarning) setAccountForm(null)
-      reload()
+      setAccountForm(null)
+      setCreatorForm(null)
+      reload(true)
     } catch (e) {
       toast.error((e as Error).message)
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -403,24 +467,14 @@ export default function CreatorsPage() {
         method: 'POST',
         body: JSON.stringify({ platform: accountForm.platform, home_link: accountForm.home_link })
       })
-      setAccountForm({ ...accountForm, platform_user_id: r.platform_user_id, nickname: accountForm.nickname || r.nickname || '' })
+      setAccountForm((current) => current === accountForm
+        ? { ...current, platform_user_id: r.platform_user_id, nickname: current.nickname || r.nickname || '' }
+        : current)
       toast.success('解析成功')
     } catch (e) {
       toast.error((e as Error).message)
     } finally {
       setParsing(false)
-    }
-  }
-
-  async function doDeleteAccount() {
-    if (!deleteAccount) return
-    try {
-      await apiJson(`/api/creators/accounts/${deleteAccount.id}`, { method: 'DELETE' })
-      toast.success('账号已删除')
-      setDeleteAccount(null)
-      reload()
-    } catch (e) {
-      toast.error((e as Error).message)
     }
   }
 
@@ -438,6 +492,7 @@ export default function CreatorsPage() {
     try {
       await apiJson('/api/platform/sync', { method: 'POST', body: JSON.stringify(body) })
       toast.success(msg)
+      if (body.reason === 'restore') void rescan()
       // R-219：手动重试即清掉该博主的「本轮跳过」提示
       const cid = Number(body.creator_id)
       if (Number.isFinite(cid) && cid > 0) setSkippedAll((prev) => prev.filter((s) => s.creator_id !== cid))
@@ -478,12 +533,17 @@ export default function CreatorsPage() {
   }
 
   // ---------- 渲染 ----------
+  const douyinEnabled = accountForm?.douyinEnabled ?? !!accountForm?.douyinCookie.trim()
   const handlers: CreatorBlockHandlers = {
     onSyncAll: syncAll,
     onSync: runSync,
     onSwitch: setSwitchTo,
     onBenchmarkToggle: (c, on) => setBenchmarkToggle({ c, on }),
-    onDeleteCreator: setDeleteCreator,
+    onDeleteCreator: (c) => {
+      if (c.kind === 'owner' && owners.length === 1) toast.error('至少保留一位主博主')
+      else if (c.is_current) toast.error('请先切换到其他主博主再删除')
+      else setDeleteCreator(c)
+    },
     onEditCreator: (c) => setCreatorForm({ id: c.id, kind: c.kind, name: c.name, parent_id: c.parent_id ?? null, note: c.note || '' }),
     onAddAccount: (c) => setAccountForm({ ...EMPTY_ACCOUNT, creator_id: c.id }),
     onAddBenchmark: (c) => setCreatorForm({ ...EMPTY_CREATOR, kind: 'benchmark', parent_id: c.id }),
@@ -496,7 +556,7 @@ export default function CreatorsPage() {
         home_link: acc.home_link,
         platform_user_id: acc.platform_user_id,
         cookie: (acc.extra_config?.cookie as string) || '',
-        douyinEnabled: acc.douyin_credential?.enabled ?? true,
+        douyinEnabled: acc.douyin_credential?.enabled ?? false,
         douyinCookie: '',
         douyinStatus: acc.douyin_credential ?? null
       }),
@@ -539,7 +599,7 @@ export default function CreatorsPage() {
               </TooltipTrigger>
               <TooltipContent>TikHub 每日请求预算（点击调整）</TooltipContent>
             </Tooltip>
-            <Button size="sm" variant="ghost" onClick={reload}>
+            <Button size="sm" variant="ghost" onClick={() => reload()}>
               <RefreshCw className="h-3.5 w-3.5" /> 刷新
             </Button>
           </CardContent>
@@ -561,28 +621,28 @@ export default function CreatorsPage() {
           </CardContent>
         </Card>
       ) : (
-        owners.map((c) => (
-          <motion.div key={c.id} variants={itemVariants}>
+        <AnimatePresence>{owners.map((c) => (
+          <motion.div key={c.id} variants={itemVariants} layout="position" exit={{ opacity: 0, height: 0, transition: { duration: 0.2 } }}>
             <Card className={c.is_current ? 'border-accent/50' : ''}>
               <CardContent className="space-y-4 py-4">
-                <CreatorBlock c={c} job={jobFor(c)} running={runningCreators.has(c.id)} syncingAll={syncingAll} skipped={skipFor(c)} hasBenchmarks={benchmarksOf(c).length > 0} h={handlers} />
-                {benchmarksOf(c).map((bm) => (
-                  <div key={bm.id} className="ml-2 border-l-2 border-border pl-2 md:ml-4 md:pl-4">
-                    <CreatorBlock c={bm} benchmark job={jobFor(bm)} running={runningCreators.has(bm.id)} syncingAll={syncingAll} skipped={skipFor(bm)} hasBenchmarks={false} h={handlers} />
-                  </div>
-                ))}
+                <CreatorBlock c={c} job={jobFor(c)} running={runningCreators.has(c.id)} syncingAll={syncingAll} skipped={skipFor(c)} h={handlers} />
+                <AnimatePresence>{benchmarksOf(c).map((bm) => (
+                  <motion.div key={bm.id} layout="position" exit={{ opacity: 0, height: 0, transition: { duration: 0.2 } }} className="ml-2 border-l-2 border-border pl-2 md:ml-4 md:pl-4">
+                    <CreatorBlock c={bm} benchmark job={jobFor(bm)} running={runningCreators.has(bm.id)} syncingAll={syncingAll} skipped={skipFor(bm)} h={handlers} />
+                  </motion.div>
+                ))}</AnimatePresence>
               </CardContent>
             </Card>
           </motion.div>
-        ))
+        ))}</AnimatePresence>
       )}
 
       {/* 博主表单 */}
-      <Dialog open={creatorForm !== null} onOpenChange={(v) => !v && setCreatorForm(null)}>
+      <Dialog open={!!creatorForm && !accountForm} onOpenChange={(v) => !v && !saving && setCreatorForm(null)}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{creatorForm?.id ? '编辑博主' : creatorForm?.kind === 'benchmark' ? '新建对标博主' : '新建主博主'}</DialogTitle>
-            {creatorForm?.kind === 'benchmark' && <DialogDescription>对标博主挂在主博主下，每日同步同口径</DialogDescription>}
+            {!creatorForm?.id && <DialogDescription>找回历史数据请继续配置账号。仅保存博主不会按名称匹配。</DialogDescription>}
           </DialogHeader>
           {creatorForm && (
             <div className="space-y-3">
@@ -608,8 +668,16 @@ export default function CreatorsPage() {
                 <Textarea rows={3} value={creatorForm.note} onChange={(e) => setCreatorForm({ ...creatorForm, note: e.target.value })} placeholder="可选" />
               </div>
               <div className="flex flex-wrap justify-end gap-2">
-                <Button variant="ghost" size="sm" onClick={() => setCreatorForm(null)}>取消</Button>
-                <Button size="sm" onClick={saveCreator} disabled={!creatorForm.name.trim()}>保存</Button>
+                <Button variant="ghost" size="sm" disabled={saving} onClick={() => setCreatorForm(null)}>取消</Button>
+                <Button size="sm" variant={creatorForm.id ? 'default' : 'outline'} onClick={saveCreator} disabled={saving || !creatorForm.name.trim()}>
+                  {saving && <LoaderCircle className="h-3.5 w-3.5 animate-spin" />}
+                  {creatorForm.id ? '保存' : '仅保存博主'}
+                </Button>
+                {!creatorForm.id && (
+                  <Button size="sm" disabled={saving || !creatorForm.name.trim()} onClick={() => setAccountForm({ ...EMPTY_ACCOUNT })}>
+                    下一步，配置账号
+                  </Button>
+                )}
               </div>
             </div>
           )}
@@ -617,17 +685,25 @@ export default function CreatorsPage() {
       </Dialog>
 
       {/* 账号表单 */}
-      <Dialog open={accountForm !== null} onOpenChange={(v) => !v && setAccountForm(null)}>
+      <Dialog open={accountForm !== null} onOpenChange={(v) => {
+        if (!v && !saving) {
+          setCreatorForm(null)
+          setAccountForm(null)
+        }
+      }}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{accountForm?.id ? '编辑账号' : '配置账号'}</DialogTitle>
-            <DialogDescription>填主页分享链接，点「解析」自动获取平台 ID</DialogDescription>
+            <DialogDescription>
+              {creatorForm && `为「${creatorForm.name}」配置账号。`}填主页链接后点「解析」，或直接填写平台用户 ID。
+              {!accountForm?.id && '匹配原身份后会复用历史数据。'}
+            </DialogDescription>
           </DialogHeader>
           {accountForm && (
             <div className="space-y-3">
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-muted-foreground">平台</label>
-                <Select value={accountForm.platform} onValueChange={(v) => setAccountForm({ ...accountForm, platform: v, platform_user_id: '' })} disabled={!!accountForm.id}>
+                <Select value={accountForm.platform} onValueChange={(v) => setAccountForm({ ...EMPTY_ACCOUNT, creator_id: accountForm.creator_id, platform: v })} disabled={!!accountForm.id || saving}>
                   <SelectTrigger><SelectValue /></SelectTrigger>
                   <SelectContent>
                     {['douyin', 'xiaohongshu', 'bilibili'].map((p) => (
@@ -653,7 +729,7 @@ export default function CreatorsPage() {
                 </div>
                 <div>
                   <label className="mb-1.5 block text-xs font-medium text-muted-foreground">平台用户 ID（可自动解析）</label>
-                  <Input value={accountForm.platform_user_id} onChange={(e) => setAccountForm({ ...accountForm, platform_user_id: e.target.value })} />
+                  <Input aria-label="平台用户 ID" value={accountForm.platform_user_id} onChange={(e) => setAccountForm({ ...accountForm, platform_user_id: e.target.value })} />
                 </div>
               </div>
               {accountForm.platform === 'bilibili' && (
@@ -667,15 +743,17 @@ export default function CreatorsPage() {
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <div className="text-xs font-medium">启用创作者中心数据</div>
-                      <p className="mt-0.5 text-xs md:text-[11px] text-muted-foreground">开启且 Cookie 有效时，账号数据走抖音创作者中心；关闭则使用公开接口</p>
+                      <p className="mt-0.5 text-xs md:text-[11px] text-muted-foreground">
+                        {accountForm.id ? '开启且 Cookie 有效时，账号数据走抖音创作者中心；关闭则使用公开接口' : '无需授权即可找回账号。留空时保留原授权，新账号使用公开数据。'}
+                      </p>
                     </div>
                     <span
                       className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center"
                       onClick={(e) => {
-                        if (e.target === e.currentTarget) setAccountForm({ ...accountForm, douyinEnabled: !accountForm.douyinEnabled })
+                        if (e.target === e.currentTarget) setAccountForm({ ...accountForm, douyinEnabled: !douyinEnabled })
                       }}
                     >
-                      <Switch checked={accountForm.douyinEnabled} onCheckedChange={(v: boolean) => setAccountForm({ ...accountForm, douyinEnabled: v })} aria-label="启用创作者中心数据" />
+                      <Switch checked={douyinEnabled} onCheckedChange={(v: boolean) => setAccountForm({ ...accountForm, douyinEnabled: v })} aria-label="启用创作者中心数据" />
                     </span>
                   </div>
                   <div>
@@ -698,8 +776,13 @@ export default function CreatorsPage() {
                 </div>
               )}
               <div className="flex flex-wrap justify-end gap-2">
-                <Button variant="ghost" size="sm" onClick={() => setAccountForm(null)}>取消</Button>
-                <Button size="sm" onClick={saveAccount} disabled={!accountForm.platform_user_id && !accountForm.home_link}>保存</Button>
+                <Button variant="ghost" size="sm" disabled={saving} onClick={() => setAccountForm(null)}>
+                  {creatorForm ? '上一步' : '取消'}
+                </Button>
+                <Button size="sm" onClick={saveAccount} disabled={saving || parsing || (!accountForm.platform_user_id.trim() && !accountForm.home_link.trim())}>
+                  {saving && <LoaderCircle className="h-3.5 w-3.5 animate-spin" />}
+                  保存
+                </Button>
               </div>
             </div>
           )}
@@ -740,20 +823,25 @@ export default function CreatorsPage() {
       />
       <ConfirmDialog
         open={deleteCreator !== null}
-        onOpenChange={(v) => !v && setDeleteCreator(null)}
+        onOpenChange={(v) => !v && !deleting && setDeleteCreator(null)}
         title={`删除博主「${deleteCreator?.name}」？`}
-        description="其账号与云端数据将一并删除（本地素材保留）"
+        description={deleteCreator?.kind === 'owner'
+          ? '将隐藏该主博主、名下账号、对标博主和对应素材，停止自动同步。重新配置同一账号可复用历史数据。'
+          : '将隐藏该对标博主、名下账号和对应素材，停止同步和对标。在原主博主下重新配置同一账号可复用历史数据。'}
         confirmText="删除"
         destructive
-        onConfirm={doDeleteCreator}
+        loading={deleting}
+        onConfirm={doDelete}
       />
       <ConfirmDialog
         open={deleteAccount !== null}
-        onOpenChange={(v) => !v && setDeleteAccount(null)}
+        onOpenChange={(v) => !v && !deleting && setDeleteAccount(null)}
         title={`删除账号「${deleteAccount?.nickname || platformName(deleteAccount?.platform || '')}」？`}
         confirmText="删除"
         destructive
-        onConfirm={doDeleteAccount}
+        description="只隐藏该平台账号和对应作品，停止该账号的自动同步。其他平台不受影响。在原博主下重新配置同一账号可复用历史数据。"
+        loading={deleting}
+        onConfirm={doDelete}
       />
 
       <PostsDialog account={postsAccount} open={postsAccount !== null} onOpenChange={(v) => !v && setPostsAccount(null)} />

@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session, load_only
 
 from ..core.timeutil import now as _app_now
 from ..models.platform import Creator, CreatorAccount, PlatformPost, PlatformPostStat
+from .creator_service import visible_accounts
 from ..models.video import Video
 from ..models.video_review import DouyinPostMetric, DouyinReferenceVideo
 from .douyin_references import _owner_keywords, reference_out, relevance_for
@@ -561,7 +562,7 @@ def _peer_posts_by_account(
 def peer_references(db: Session, owner: Creator, limit: int = 20) -> tuple[list[dict], list[dict]]:
     """R-240 S6：同行参考榜批量预取（账号/各账号最新 30 帖/统计各 1 条 SQL），口径不变。"""
     accounts = (
-        db.query(CreatorAccount)
+        visible_accounts(db)
         .join(Creator, CreatorAccount.creator_id == Creator.id)
         .filter(Creator.parent_id == owner.id, Creator.kind == "benchmark", CreatorAccount.platform == "douyin", CreatorAccount.enabled.is_(True))
         .all()

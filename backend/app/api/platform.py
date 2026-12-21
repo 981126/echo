@@ -21,7 +21,11 @@ from ..models.platform import (
 )
 from ..models.video import Video
 from ..schemas.platform import SyncRequest
-from ..services.creator_service import current_creator_id, get_current_creator
+from ..services.creator_service import (
+    current_creator_id, get_current_creator, get_visible_account, get_visible_creator,
+    visible_accounts, visible_creators,
+)
+from ..services.video_query import get_visible_video, library_posts, visible_platform_posts
 from ..services.media_ensure import inspect_media, submit_media_task
 from ..services.platform.base import make_source
 from ..services.platform.budget import get_budget, set_budget
@@ -59,11 +63,11 @@ def list_posts(
     offset: int = 0,
     db: Session = Depends(get_db),
 ):
-    q = db.query(PlatformPost).join(CreatorAccount, CreatorAccount.id == PlatformPost.account_id)
+    q = visible_platform_posts(db).join(CreatorAccount, CreatorAccount.id == PlatformPost.account_id)
     if creator_id:
         q = q.filter(CreatorAccount.creator_id == creator_id)
     elif kind:
-        cids = [c.id for c in db.query(Creator).filter(Creator.kind == kind).all()]
+        cids = [c.id for c in visible_creators(db).filter(Creator.kind == kind).all()]
         q = q.filter(CreatorAccount.creator_id.in_(cids)) if cids else q.filter(CreatorAccount.creator_id < 0)
     if account_id:
         q = q.filter(PlatformPost.account_id == account_id)
@@ -90,17 +94,19 @@ def bind_video_links(video_id: int, payload: dict, db: Session = Depends(get_db)
     """R-036：编辑页按平台填写链接 → 解析并绑定各平台作品（支持三平台）。
 
     每个非空链接解析后：若平台作品表已有该作品则直接绑定（local_video_id），
-    否则在当前主博主的该平台账号下创建占位作品再绑定。
+    否则在素材原博主的该平台账号下创建占位作品再绑定。
     """
     from ..services.platform.tikhub import parse_post_id
 
-    video = db.get(Video, video_id)
+    video = get_visible_video(db, video_id)
     if video is None:
         raise HTTPException(status_code=404, detail="素材不存在")
     links = (payload or {}).get("links") or {}
     if not isinstance(links, dict):
         raise HTTPException(status_code=400, detail="links 格式错误")
-    cid = current_creator_id(db)
+    cid = video.creator_id
+    if not cid:
+        raise HTTPException(status_code=409, detail="素材缺少归属博主")
     bound: list[dict] = []
     errors: list[str] = []
     for platform in ("douyin", "bilibili", "xiaohongshu"):
@@ -119,14 +125,13 @@ def bind_video_links(video_id: int, payload: dict, db: Session = Depends(get_db)
             .filter(PlatformPost.platform == platform, PlatformPost.platform_post_id == ext)
             .first()
         )
+        if post is not None and not library_posts(db, video.creator_id).filter(PlatformPost.id == post.id).first():
+            errors.append(f"{platform}：作品不可用或归属不符")
+            continue
         if post is None:
-            account = None
-            if cid:
-                account = (
-                    db.query(CreatorAccount)
-                    .filter(CreatorAccount.creator_id == cid, CreatorAccount.platform == platform)
-                    .first()
-                )
+            account = visible_accounts(db).filter(
+                CreatorAccount.creator_id == cid, CreatorAccount.platform == platform, CreatorAccount.enabled.is_(True)
+            ).first()
             if account is None:
                 errors.append(f"{platform}：未配置该平台账号（请先在博主管理添加）")
                 continue
@@ -186,6 +191,8 @@ def _read_comments(db: Session, post_id: int, limit: int = 50) -> list[dict]:
 @router.post("/works/{work_id}/sync", response_model=dict)
 def sync_work(work_id: int, db: Session = Depends(get_db)):
     """云端合并作品卡「同步数据」（R-067/R-077）：同步全部平台帖指标+评论 Top50；缺视频/转写则补齐。"""
+    if not library_posts(db).filter(PlatformPost.work_id == work_id).first():
+        raise HTTPException(status_code=404, detail="云端作品不可见")
     try:
         res = sync_work_posts(db, work_id)
     except Exception as exc:  # noqa: BLE001
@@ -197,6 +204,8 @@ def sync_work(work_id: int, db: Session = Depends(get_db)):
 @router.post("/posts/{post_id}/sync", response_model=dict)
 def sync_post(post_id: int, db: Session = Depends(get_db)):
     """云端单条作品卡「同步数据」（R-067/R-077）：指标+评论 Top50；缺视频/转写则补齐。"""
+    if not library_posts(db).filter(PlatformPost.id == post_id).first():
+        raise HTTPException(status_code=404, detail="云端作品不可见")
     try:
         res = sync_single_post(db, post_id)
     except Exception as exc:  # noqa: BLE001
@@ -220,19 +229,19 @@ def sync_posts_batch(payload: dict, db: Session = Depends(get_db)):
 
 @router.post("/posts/{post_id}/to-material", response_model=dict)
 def post_to_material(post_id: int, db: Session = Depends(get_db)):
-    """把云端作品转为本地素材（归属当前主博主；mock 阶段无视频文件，可后补上传）。"""
-    post = db.get(PlatformPost, post_id)
+    """把云端作品转为原博主的本地素材（无视频文件时可后补上传）。"""
+    post = library_posts(db).filter(PlatformPost.id == post_id).first()
     if post is None:
         raise HTTPException(status_code=404, detail="云端作品不存在")
     if post.local_video_id:
         return {"ok": True, "video_id": post.local_video_id}
-    cid = current_creator_id(db)
-    if cid is None:
-        raise HTTPException(status_code=400, detail="请先创建并切换到一个主博主")
+    from ..services.works_service import posts_creator_id
+
+    cid = posts_creator_id(db, [post])
     # R-225：若该帖已属于合并 work，素材的平台应包含全部成员平台
     if post.work_id:
         work_platforms = sorted(
-            {p.platform for p in db.query(PlatformPost).filter(PlatformPost.work_id == post.work_id).all() if p.platform}
+            {p.platform for p in library_posts(db, cid).filter(PlatformPost.work_id == post.work_id).all() if p.platform}
         )
     else:
         work_platforms = [post.platform]
@@ -263,7 +272,7 @@ def refresh_post_comments(post_id: int, limit: int = 50, db: Session = Depends(g
 
     from ..services.platform_sync import _upsert_comments
 
-    post = db.get(PlatformPost, post_id)
+    post = visible_platform_posts(db).filter(PlatformPost.id == post_id).first()
     if post is None:
         raise HTTPException(status_code=404, detail="云端作品不存在")
     acc = db.get(CreatorAccount, post.account_id)
@@ -301,7 +310,7 @@ def post_comments(post_id: int, limit: int = 50, refresh: int = 0, db: Session =
 
     from ..services.platform_sync import _upsert_comments
 
-    post = db.get(PlatformPost, post_id)
+    post = visible_platform_posts(db).filter(PlatformPost.id == post_id).first()
     if post is None:
         raise HTTPException(status_code=404, detail="云端作品不存在")
     if int(refresh or 0):
@@ -327,6 +336,8 @@ def post_comments(post_id: int, limit: int = 50, refresh: int = 0, db: Session =
 
 @router.get("/posts/{post_id}/stats", response_model=dict)
 def post_stats_series(post_id: int, db: Session = Depends(get_db)):
+    if not visible_platform_posts(db).filter(PlatformPost.id == post_id).first():
+        raise HTTPException(status_code=404, detail="云端作品不存在")
     rows = (
         db.query(PlatformPostStat)
         .filter(PlatformPostStat.post_id == post_id)
@@ -352,6 +363,8 @@ def post_stats_series(post_id: int, db: Session = Depends(get_db)):
 # ---------- 主页快照 ----------
 @router.get("/accounts/{account_id}/snapshots")
 def account_snapshots(account_id: int, db: Session = Depends(get_db)):
+    if get_visible_account(db, account_id) is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
     rows = (
         db.query(CreatorAccountSnapshot)
         .filter(CreatorAccountSnapshot.account_id == account_id)
@@ -399,6 +412,12 @@ def _start_sync(payload: dict, scope: str = "daily"):
 @router.post("/sync", response_model=dict)
 def trigger_sync(payload: SyncRequest, db: Session = Depends(get_db)):
     """手动同步：initial=首次全量；daily=最新 7 条（R-272/R-273）；weekly=对标每周；可限定 account/creator。"""
+    if payload.creator_id is not None and get_visible_creator(db, payload.creator_id) is None:
+        raise HTTPException(status_code=404, detail="博主不存在")
+    if payload.account_id is not None:
+        account = get_visible_account(db, payload.account_id)
+        if account is None or (payload.creator_id is not None and account.creator_id != payload.creator_id):
+            raise HTTPException(status_code=404, detail="账号不存在或归属不符")
     # R-135：相同 scope/账号/博主的同步已在排队或执行中 → 拒绝重复入队（连点会重复拉 TikHub + 重复下载）
     from ..models.task import BackgroundTask
 
@@ -412,11 +431,25 @@ def trigger_sync(payload: SyncRequest, db: Session = Depends(get_db)):
         except (TypeError, ValueError):
             continue
         if (
-            pl.get("scope") == payload.scope
+            pl.get("scope") == ("daily" if payload.reason == "restore" else payload.scope)
             and pl.get("account_id") == payload.account_id
             and pl.get("creator_id") == payload.creator_id
         ):
             raise HTTPException(status_code=409, detail="相同的同步任务正在进行中，请稍候")
+    if payload.reason == "restore":
+        from ..services.platform_sync import start_restore_sync
+
+        if not payload.creator_id:
+            raise HTTPException(status_code=422, detail="恢复同步必须指定原博主")
+        try:
+            task_id = start_restore_sync(
+                db, creator_id=payload.creator_id, account_id=payload.account_id, retry_task_id=payload.retry_task_id
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if task_id is None:
+            raise HTTPException(status_code=409, detail="没有可同步的启用账号")
+        return {"task_id": task_id, "scope": "daily"}
     task_id = _start_sync(
         {
             "scope": payload.scope,
@@ -507,7 +540,7 @@ def sync_video_data(video_id: int, db: Session = Depends(get_db)):
 
     未绑定平台帖时不再硬报错：有本地视频缺转写仍会触发转写（数据同步部分跳过）。
     """
-    video = db.get(Video, video_id)
+    video = get_visible_video(db, video_id)
     if video is None:
         raise HTTPException(status_code=404, detail="素材不存在")
     from ..services.douyin_creator_sync import CredentialError
@@ -625,9 +658,9 @@ def creator_summary(db: Session = Depends(get_db)):
     SQL（创作者、账号、DISTINCT ON 最新快照、ROW_NUMBER 各账号最近 50 帖、DISTINCT ON
     最新统计），Python 聚合算法与输出结构/排序完全不变。
     """
-    creators = db.query(Creator).order_by(Creator.id).all()
+    creators = visible_creators(db).order_by(Creator.id).all()
     # 与原实现同口径：不显式排序（PG 堆序遍历），按 creator 分组后保持原相对顺序
-    accounts = db.query(CreatorAccount).all()
+    accounts = visible_accounts(db).all()
     accounts_by_creator: dict[int, list[CreatorAccount]] = {}
     for account in accounts:
         accounts_by_creator.setdefault(account.creator_id, []).append(account)

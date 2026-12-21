@@ -25,7 +25,7 @@ from ..models.kv import Kv
 from ..models.platform import CreatorAccount, CreatorAccountSnapshot, PlatformPost, PlatformPostComment, PlatformPostStat
 from ..models.video import Transcript, Video
 from ..models.video_review import DouyinPostMetric
-from .creator_service import get_current_creator
+from .creator_service import get_current_creator, get_visible_account, visible_accounts
 from .douyin_account_policy import credential_summary, mark_invalid, mark_valid, resolve_data_policy
 from .douyin_creator_sync import (
     CredentialError,
@@ -178,7 +178,7 @@ def _resolve(db: Session) -> dict:
             "blocked_reason": "请先创建并切换主博主",
         }
     account = (
-        db.query(CreatorAccount)
+        visible_accounts(db)
         .filter_by(creator_id=owner.id, platform="douyin", enabled=True)
         .order_by(CreatorAccount.id)
         .first()
@@ -203,7 +203,7 @@ def _resolve(db: Session) -> dict:
 def _own_post(db: Session, owner, post_id: int) -> tuple[CreatorAccount, PlatformPost]:
     """当前主博主的抖音作品：不存在/不属于 → LookupError，无账号 → ValueError。"""
     account = (
-        db.query(CreatorAccount)
+        visible_accounts(db)
         .filter_by(creator_id=owner.id, platform="douyin", enabled=True)
         .order_by(CreatorAccount.id)
         .first()
@@ -1446,7 +1446,7 @@ def prepare_post_refresh(db: Session, post_id: int, force: bool) -> dict:
 
 def overview_worker(db: Session, payload: dict, update) -> dict:
     """账号「更新数据」后台任务：诊断 + 投稿概览 + 作品快照，共 5 次 TikHub 请求。"""
-    account = db.get(CreatorAccount, int(payload.get("account_id") or 0))
+    account = get_visible_account(db, int(payload.get("account_id") or 0))
     if account is None:
         raise ValueError("抖音账号不存在")
     policy = resolve_data_policy(db, account)
@@ -1510,7 +1510,7 @@ def post_worker(db: Session, payload: dict, update) -> dict:
     R-244 v33：流量来源/搜索词/观看趋势/观众画像/受众兴趣对应的 tab 已在 v13 移除，
     这些请求不再发起（省 6 次第三方调用）；若以后恢复相关 tab，再按需加回。
     """
-    account = db.get(CreatorAccount, int(payload.get("account_id") or 0))
+    account = get_visible_account(db, int(payload.get("account_id") or 0))
     post = db.get(PlatformPost, int(payload.get("post_id") or 0))
     if account is None or post is None:
         raise ValueError("作品不存在")

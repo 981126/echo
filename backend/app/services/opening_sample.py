@@ -19,6 +19,8 @@ from ..models.opening_sample import OpeningSample
 from ..models.platform import Creator, PlatformPost, PlatformPostStat
 from ..models.video import Video
 from ..models.video_review import DouyinPostMetric, VideoReview
+from .creator_service import visible_creators
+from .video_query import visible_platform_posts
 from .post_meta import duration_bucket
 
 MAX_TEXT_CHARS = 120
@@ -120,7 +122,7 @@ def _candidate_rows(db: Session, creators: list[Creator]) -> list[dict[str, Any]
     if not video_ids:
         return []
     posts = (
-        db.query(PlatformPost)
+        visible_platform_posts(db)
         .filter(PlatformPost.local_video_id.in_(video_ids))
         .order_by(PlatformPost.publish_time.desc().nulls_last(), PlatformPost.id.desc())
         .all()
@@ -178,7 +180,7 @@ def build_opening_samples(db: Session, *, owner_id: int) -> dict:
     owner = db.get(Creator, owner_id)
     if owner is None:
         raise ValueError("主博主不存在")
-    peers = db.query(Creator).filter(Creator.kind == "benchmark").all()
+    peers = visible_creators(db).filter(Creator.kind == "benchmark", Creator.parent_id == owner.id).all()
     created: dict[str, Any] = {"own": 0, "peer": 0, "skipped": 0}
     built_ids: dict[str, set[int]] = {"own": set(), "peer": set()}
 

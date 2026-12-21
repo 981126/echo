@@ -6,7 +6,7 @@ import { apiJson } from '@/api/client'
 import { startTask } from '@/api/task'
 import { useActiveWork } from '@/hooks/use-active-work'
 import { CoverImage } from '@/components/ui/cover-image'
-import { platformName, fmtNum } from '@/lib/format'
+import { platformName, fmtNum, fmtMetric } from '@/lib/format'
 import { listVariants, itemVariants } from '@/lib/motion'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -29,6 +29,8 @@ interface BenchUnit {
   title: string
   cover?: string
   platforms: string[]
+  unknown_fields?: string[]
+  retained_fields?: string[]
   likes: number
   favorites: number
   comments: number
@@ -320,10 +322,10 @@ export default function BenchmarkPage() {
                           <div className="flex min-h-0 flex-1 flex-col gap-2 p-3">
                             <p className="line-clamp-2 text-[13px] font-medium leading-snug">{it.title || '（无标题）'}</p>
                             <div className="tnum flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs md:text-[11px] text-muted-foreground">
-                              <span>👍 {fmtNum(it.likes)}</span>
-                              <span>⭐ {fmtNum(it.favorites)}</span>
-                              <span>💬 {fmtNum(it.comments)}</span>
-                              <span>▶ {fmtNum(it.plays)}</span>
+                              <span>👍 {fmtMetric(it, 'likes')}</span>
+                              <span>⭐ {fmtMetric(it, 'favorites')}</span>
+                              <span>💬 {fmtMetric(it, 'comments')}</span>
+                              <span>▶ {fmtMetric(it, 'plays')}</span>
                             </div>
                             {!!it.tags.length && (
                               <div className="flex flex-wrap gap-1">

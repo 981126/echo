@@ -23,7 +23,7 @@ def _parse_json_field(value, fallback=None):
 class CreatorIn(BaseModel):
     kind: str = Field(default="owner", pattern="^(owner|benchmark)$")
     parent_id: Optional[int] = None
-    name: str = ""
+    name: str = Field(default="", max_length=100)
     note: str = ""
 
 
@@ -41,9 +41,9 @@ class CreatorOut(BaseModel):
 
 class AccountIn(BaseModel):
     platform: str = Field(pattern="^(douyin|xiaohongshu|bilibili)$")
-    nickname: str = ""
-    home_link: str = ""
-    platform_user_id: str = ""
+    nickname: str = Field(default="", max_length=100)
+    home_link: str = Field(default="", max_length=500)
+    platform_user_id: str = Field(default="", max_length=200)
     extra_config: dict = Field(default_factory=dict)
     enabled: bool = True
     sync_frequency: str = Field(default="daily", pattern="^(daily|weekly|manual)$")
@@ -74,6 +74,37 @@ class AccountOut(BaseModel):
     sync_status: str = "idle"
     sync_message: str = ""
     created_at: datetime
+
+
+class DouyinCredentialIn(BaseModel):
+    cookie: str | None = None
+    enabled: bool | None = None
+
+
+class AccountCreateIn(AccountIn):
+    douyin_credential: DouyinCredentialIn | None = None
+
+
+class CreatorCreateIn(CreatorIn):
+    account: AccountCreateIn | None = None
+
+
+class CreatorCreated(CreatorOut):
+    account_id: int | None = None
+    restored: bool = False
+    sync_task_id: int | None = None
+    sync_warning: str = ""
+
+
+class AccountCreated(AccountOut):
+    restored: bool = False
+    sync_task_id: int | None = None
+    sync_warning: str = ""
+
+
+class LinkParseIn(BaseModel):
+    platform: str = ""
+    home_link: str = Field(default="", max_length=500)
 
 
 class LinkParseOut(BaseModel):
@@ -133,6 +164,8 @@ class SyncJobOut(BaseModel):
 
 
 class SyncRequest(BaseModel):
+    retry_task_id: int | None = Field(default=None, gt=0)
+    reason: str = Field(default="", pattern="^(restore)?$")
     scope: str = Field(default="daily", pattern="^(initial|daily|weekly)$")
     account_id: Optional[int] = None  # 为空 = 当前主博主全部启用账号
     creator_id: Optional[int] = None

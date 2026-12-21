@@ -6,15 +6,17 @@ import json
 import shutil
 import uuid
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from ..db import get_db
-from ..services.creator_service import current_creator_id
+from ..services.creator_service import current_creator_id, visible_creators
+from ..services.video_query import library_posts
 from ..services.text_tags import extract_hashtags, strip_hashtags
-from ..services.works_service import list_works, merge_manual, split_work, work_item_for_post
+from ..services.works_service import hide_cloud_item, list_works, merge_manual, posts_creator_id, split_work, work_item_for_post
 
 router = APIRouter()
 
@@ -45,21 +47,17 @@ def cloud_to_local(
     from ..core.pipeline import today_key
     from ..models.metrics import MetricsSnapshot
     from ..models.video import Transcript, Video
-    from ..services.creator_service import current_creator_id
     from ..models.platform import PlatformPost
-
-    cid = current_creator_id(db)
-    if cid is None:
-        raise HTTPException(status_code=400, detail="请先创建并切换到一个主博主")
 
     posts: list[PlatformPost] = []
     if work_id:
-        posts = db.query(PlatformPost).filter(PlatformPost.work_id == work_id).all()
+        posts = library_posts(db).filter(PlatformPost.work_id == work_id).all()
     elif post_id:
-        p = db.get(PlatformPost, post_id)
+        p = library_posts(db).filter(PlatformPost.id == post_id).first()
         posts = [p] if p else []
     if not posts:
         raise HTTPException(status_code=404, detail="云端作品不存在")
+    cid = posts_creator_id(db, posts)
     first = posts[0]
 
     settings = get_settings()
@@ -208,9 +206,9 @@ def set_meta(payload: MetaIn, db: Session = Depends(get_db)):
 
     posts: list = []
     if payload.work_id:
-        posts = db.query(PlatformPost).filter(PlatformPost.work_id == payload.work_id).all()
+        posts = library_posts(db).filter(PlatformPost.work_id == payload.work_id).all()
     elif payload.post_id:
-        p = db.get(PlatformPost, payload.post_id)
+        p = library_posts(db).filter(PlatformPost.id == payload.post_id).first()
         posts = [p] if p else []
     if not posts:
         raise HTTPException(status_code=404, detail="云端作品不存在")
@@ -229,33 +227,11 @@ def set_meta(payload: MetaIn, db: Session = Depends(get_db)):
 
 
 @router.delete("/{item_id}", response_model=dict)
-def delete_item(item_id: int, kind: str = "post", db: Session = Depends(get_db)):
-    """删除云端素材：kind=work 删整个合并作品及其平台记录；kind=post 只删单条。"""
-    from ..models.hot_topic import TopicIdea
-    from ..models.platform import PlatformPost, PlatformPostStat
-    from ..models.work import Work
-
-    posts = []
-    work = None
-    if kind == "work":
-        work = db.get(Work, item_id)
-        if work is None:
-            raise HTTPException(status_code=404, detail="作品不存在")
-        posts = db.query(PlatformPost).filter(PlatformPost.work_id == item_id).all()
-    else:
-        p = db.get(PlatformPost, item_id)
-        posts = [p] if p else []
-    if not posts:
-        raise HTTPException(status_code=404, detail="云端素材不存在")
-    for post in posts:
-        db.query(PlatformPostStat).filter(PlatformPostStat.post_id == post.id).delete()
-        db.query(TopicIdea).filter(TopicIdea.post_id == post.id).delete()
-        db.delete(post)
-    if work is not None:
-        db.delete(work)
-    db.commit()
-    return {"ok": True, "removed": len(posts)}
-
+def delete_item(
+    item_id: int, kind: Literal["work", "post"] = "post", db: Session = Depends(get_db)
+) -> dict:
+    """仅从素材库隐藏平台作品或整张合并卡，保留所有成员和引用。"""
+    return {"ok": True, "hidden": True, "removed": hide_cloud_item(db, item_id, kind)}
 
 
 @router.post("/cleanup-tags", response_model=dict)
@@ -297,11 +273,11 @@ def auto_merge_all(creator_id: int = 0, db: Session = Depends(get_db)):
 
     creators = []
     if creator_id:
-        c = db.get(Creator, creator_id)
+        c = visible_creators(db).filter(Creator.id == creator_id).first()
         if c:
             creators = [c]
     else:
-        creators = db.query(Creator).all()
+        creators = visible_creators(db).all()
     created = 0
     for c in creators:
         try:

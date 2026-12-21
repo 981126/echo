@@ -16,6 +16,15 @@ export function fmtNum(n?: number | null): string {
   return String(v)
 }
 
+export function fmtMetric<K extends string>(
+  data: (Partial<Record<K, number | null>> & { unknown_fields?: string[]; retained_fields?: string[] }) | null | undefined,
+  key: K,
+  missing = '—'
+): string {
+  if (data?.[key] == null || data.unknown_fields?.includes(key)) return missing
+  return fmtNum(data[key]) + (data.retained_fields?.includes(key) ? '（本次未更新）' : '')
+}
+
 export function fmtDate(s?: string | null): string {
   if (!s) return ''
   const d = new Date(s)

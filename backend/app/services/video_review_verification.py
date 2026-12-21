@@ -11,9 +11,10 @@ from sqlalchemy.orm import Session
 from ..core.timeutil import now
 from ..models.author_generation import GenerationRun
 from ..models.draft import Draft
-from ..models.platform import CreatorAccount, PlatformPost, PlatformPostStat
+from ..models.platform import PlatformPost, PlatformPostStat
 from ..models.video import Video
 from ..models.video_review import DouyinPostMetric, VideoReview, VideoTopicRecommendation
+from .creator_service import get_visible_account
 from .post_meta import duration_bucket
 from .video_review_comparison import SPEC_MAP, _post_duration, _values, dumps, loads
 from .video_review_media import source
@@ -25,7 +26,7 @@ def resolve_origin(
     if not re.fullmatch(r"[1-9]\d{0,9}", source_id) or int(source_id) > 2147483647:
         raise HTTPException(422, "复盘编号无效")
     review = db.get(VideoReview, int(source_id))
-    account = db.get(CreatorAccount, review.account_id) if review else None
+    account = get_visible_account(db, review.account_id) if review else None
     post = db.get(PlatformPost, review.post_id) if review else None
     if (
         not review
@@ -110,7 +111,7 @@ def _compare(db: Session, review: VideoReview, post: PlatformPost, key: str) -> 
     bucket = duration_bucket(_post_duration(original))
     if not bucket or bucket != duration_bucket(_post_duration(post)):
         return {"limitations": ["时长未知或不在同一时长组"]}
-    account = db.get(CreatorAccount, original.account_id)
+    account = get_visible_account(db, original.account_id)
 
     def topics(item: PlatformPost) -> set[str]:
         video = db.get(Video, item.local_video_id) if item.local_video_id else None
@@ -177,7 +178,7 @@ def _result(db: Session, review: VideoReview, run: GenerationRun, draft: Draft) 
 
 
 def verification_rows(db: Session, review: VideoReview) -> list[dict]:
-    account = db.get(CreatorAccount, review.account_id)
+    account = get_visible_account(db, review.account_id)
     if not account:
         return []
     rows = (
@@ -204,7 +205,7 @@ def verification_rows(db: Session, review: VideoReview) -> list[dict]:
 
 
 def confirm(db: Session, review: VideoReview, run_id: int, post_id: int, adoption: str) -> dict:
-    account = db.get(CreatorAccount, review.account_id)
+    account = get_visible_account(db, review.account_id)
     run = db.get(GenerationRun, run_id, with_for_update=True)
     draft = db.get(Draft, run.draft_id) if run and run.draft_id else None
     post = db.get(PlatformPost, post_id)

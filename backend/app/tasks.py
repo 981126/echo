@@ -221,6 +221,8 @@ def _run_worker(task_id: int, kind: str, payload: dict, fn) -> None:
         task.progress = 5
         db.commit()
         _emit("running", task.progress, task.note or "")
+        if kind == "platform_sync" and payload.get("reason") == "restore":
+            payload = {**payload, "task_id": task_id}
         params = inspect.signature(fn).parameters
         if len(params) >= 3:
             result = fn(db, payload, _update)

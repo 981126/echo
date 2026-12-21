@@ -16,8 +16,10 @@ from ..models.kv import Kv
 from ..models.platform import Creator, CreatorAccount, PlatformPost, PlatformPostStat
 from ..models.video import Transcript, Video
 from . import budget_settings
+from .creator_service import get_visible_account, get_visible_creator, visible_accounts, visible_creators
 from .prompt_service import get_prompt
 from .text_tags import strip_hashtags
+from .works_service import stat_field_states
 
 # 互动权重：点赞1 + 收藏2 + 评论5（播放量只做参考不做主排序）
 W_LIKE, W_FAV, W_COMMENT = 1, 2, 5
@@ -54,6 +56,7 @@ def _latest_stats(db: Session, post_ids: list[int]) -> dict[int, dict]:
         .all()
     ):
         out[row.post_id] = {
+            **stat_field_states(row),
             "plays": int(row.plays or 0),
             "likes": int(row.likes or 0),
             "favorites": int(row.favorites or 0),
@@ -64,7 +67,7 @@ def _latest_stats(db: Session, post_ids: list[int]) -> dict[int, dict]:
 
 def benchmarks_of_owner(db: Session, owner: Creator) -> list[Creator]:
     return (
-        db.query(Creator)
+        visible_creators(db)
         .filter(Creator.kind == "benchmark", Creator.parent_id == owner.id)
         .order_by(Creator.id)
         .all()
@@ -120,7 +123,7 @@ def candidates(db: Session, bm: Creator, limit: int = 15) -> list[dict]:
     """对标博主最新 limit 个“作品单元”（跨平台合并 work；未合并单帖）。R-109：10 → 15。"""
     acc_ids = [
         a.id
-        for a in db.query(CreatorAccount).filter(
+        for a in visible_accounts(db).filter(
             CreatorAccount.creator_id == bm.id, CreatorAccount.enabled.is_(True)  # R-101
         ).all()
     ]
@@ -145,7 +148,7 @@ def candidates_many(db: Session, bms: list[Creator], limit: int = 15) -> dict[in
     if not bms:
         return out
     accounts = (
-        db.query(CreatorAccount)
+        visible_accounts(db)
         .filter(CreatorAccount.creator_id.in_([bm.id for bm in bms]), CreatorAccount.enabled.is_(True))
         .all()
     )
@@ -565,6 +568,12 @@ def unit_payload(
     fav = sum(int((stats_map.get(p.id) or {}).get("favorites") or 0) for p in posts)
     comments = sum(int((stats_map.get(p.id) or {}).get("comments") or 0) for p in posts)
     plays = sum(int((stats_map.get(p.id) or {}).get("plays") or 0) for p in posts)
+    # 合并作品有任一平台缺数时，不把部分合计当成完整读数。
+    fields: dict[str, list[str]] = {}
+    for key in ("unknown_fields", "retained_fields"):
+        values = [stats_map[p.id][key] for p in posts if key in stats_map.get(p.id, {})]
+        if values:
+            fields[key] = sorted({field for items in values for field in items})
     post = unit["post"]
     if text is None:
         text = unit.get("text")
@@ -573,6 +582,7 @@ def unit_payload(
     key = unit_key(unit)
     analysis = analysis_map.get(key) if analysis_map is not None else get_analysis(db, owner_id, key)
     return {
+        **fields,
         "key": key,
         "work_id": unit.get("work_id"),
         "post_id": post.id,
@@ -745,15 +755,15 @@ def _video_asr_text(video: Video) -> str:
 def _creator_of_posts(db: Session, posts: list[PlatformPost]) -> Creator | None:
     post = posts[0]
     if post.account_id:
-        acc = db.get(CreatorAccount, post.account_id)
+        acc = get_visible_account(db, post.account_id)
         if acc is not None:
-            return db.get(Creator, acc.creator_id)
+            return get_visible_creator(db, acc.creator_id)
     if post.work_id:
         from ..models.work import Work
 
         work = db.get(Work, post.work_id)
         if work is not None and work.creator_id:
-            return db.get(Creator, work.creator_id)
+            return get_visible_creator(db, work.creator_id)
     return None
 
 
@@ -791,14 +801,17 @@ def resolve_rewrite_source(
     支持三种来源：本地素材 video_id、云端作品 work_id、云端单条 post_id。
     文案只取 ASR 转写稿（与对标口径一致，R-099）；非主博主素材才允许洗稿。
     """
+    from .video_query import library_posts, visible_videos_query
+
+    available = library_posts(db)
     if video_id:
         video = db.get(Video, video_id)
-        if video is None:
+        if video is None or not visible_videos_query(db, video.creator_id or 0).filter(Video.id == video_id).first():
             raise ValueError("素材不存在或已删除")
-        creator = db.get(Creator, video.creator_id) if video.creator_id else None
-        bound = db.query(PlatformPost).filter(PlatformPost.local_video_id == video.id).all()
+        creator = get_visible_creator(db, video.creator_id) if video.creator_id else None
+        bound = available.filter(PlatformPost.local_video_id == video.id).all()
         if not bound and video.work_id:
-            bound = db.query(PlatformPost).filter(PlatformPost.work_id == video.work_id).all()
+            bound = available.filter(PlatformPost.work_id == video.work_id).all()
         bound.sort(key=lambda m: (m.publish_time or _EPOCH), reverse=True)
         first = bound[0] if bound else None
         topics = _json_list(video.main_topics)
@@ -816,11 +829,10 @@ def resolve_rewrite_source(
 
     posts: list[PlatformPost] = []
     if work_id:
-        posts = db.query(PlatformPost).filter(PlatformPost.work_id == work_id).all()
+        posts = available.filter(PlatformPost.work_id == work_id).all()
         key = f"w{work_id}"
     elif post_id:
-        p = db.get(PlatformPost, post_id)
-        posts = [p] if p is not None else []
+        posts = available.filter(PlatformPost.id == post_id).all()
         key = f"p{post_id}"
     else:
         raise ValueError("缺少素材标识")
@@ -844,7 +856,7 @@ def resolve_rewrite_source(
 
 def analyze_worker(db: Session, payload: dict, update=None) -> dict:
     """后台任务：AI 分析（R-116：落后台留痕，切页可恢复）。"""
-    owner = db.get(Creator, int(payload.get("owner_id") or 0))
+    owner = get_visible_creator(db, int(payload.get("owner_id") or 0))
     if owner is None:
         raise ValueError("主博主不存在")
     res = analyze_text(db, owner, payload.get("text") or "")
@@ -913,6 +925,7 @@ def rerun_benchmarks(db: Session, owner: Creator, update=None, refetch: bool = T
     bms = benchmarks_of_owner(db, owner)
     if not bms:
         raise ValueError("还没有对标博主，先去「博主管理」添加")
+    owner_id = owner.id
     jobs = [(bm.id, bm.name or f"对标#{bm.id}") for bm in bms]
     order = {bm_id: index for index, (bm_id, _name) in enumerate(jobs)}
     total = len(jobs)
@@ -925,8 +938,8 @@ def rerun_benchmarks(db: Session, owner: Creator, update=None, refetch: bool = T
     factory = session_factory(db)
 
     def _load_benchmark(session: Session, bm_id: int) -> Creator:
-        bm = session.get(Creator, bm_id)
-        if bm is None:
+        bm = get_visible_creator(session, bm_id)
+        if bm is None or bm.kind != "benchmark" or bm.parent_id != owner_id:
             raise ValueError("对标博主不存在")
         return bm
 
@@ -939,7 +952,7 @@ def rerun_benchmarks(db: Session, owner: Creator, update=None, refetch: bool = T
         try:
             bm = _load_benchmark(session, bm_id)
             accounts = (
-                session.query(CreatorAccount)
+                visible_accounts(session)
                 .filter(CreatorAccount.creator_id == bm.id, CreatorAccount.enabled.is_(True))
                 .order_by(CreatorAccount.id)
                 .all()
@@ -949,7 +962,7 @@ def rerun_benchmarks(db: Session, owner: Creator, update=None, refetch: bool = T
                     raise BudgetExceeded("今日 TikHub 请求预算已用完，后续对标已取消")
                 try:
                     sync_account(session, acc, scope="benchmark", top_n=15, with_comments=False)  # R-109：10 → 15
-                    acc2 = session.get(CreatorAccount, acc.id)
+                    acc2 = get_visible_account(session, acc.id)
                     if acc2 is not None:
                         acc2.sync_status = "done"
                         acc2.sync_message = ""
@@ -1041,9 +1054,7 @@ def rerun_worker(db: Session, payload: dict, update=None) -> dict:
     refetch=True（默认，手动「重新对标」）重捞最新 15 条；
     refetch=False（R-109：每日同步完成后自动触发）不重复拉取、只重算「前3+最新」。
     """
-    from ..models.platform import Creator
-
-    owner = db.get(Creator, int((payload or {}).get("owner_id") or 0))
+    owner = get_visible_creator(db, int((payload or {}).get("owner_id") or 0))
     if owner is None:
         raise ValueError("主博主不存在，请先创建并切换主博主")
     refetch = bool((payload or {}).get("refetch", True))
@@ -1083,8 +1094,8 @@ def maybe_start_benchmark_rerun(db: Session, refetch: bool = True) -> str:
 # ---------- R-202：转写补齐改为后台任务（原同步，转写耗时几分钟） ----------
 
 def prepare_worker(db: Session, payload: dict, update=None) -> dict:
-    bm = db.get(Creator, int(payload.get("benchmark_id") or 0))
-    if bm is None:
+    bm = get_visible_creator(db, int(payload.get("benchmark_id") or 0))
+    if bm is None or bm.kind != "benchmark" or bm.parent_id != payload.get("owner_id"):
         raise ValueError("对标博主不存在")
     picked = ensure_top_with_text(db, bm, limit_candidates=15)
     return {"benchmark_id": bm.id, "name": bm.name, "count": len(picked)}

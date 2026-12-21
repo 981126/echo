@@ -276,6 +276,8 @@ AI 对话消息：角色（user/assistant/system）、内容、会话归属 conv
 
 ## `creator_accounts`
 
+R-285 用 `deleted_at` 记录单独删除账号的时间，与启用开关独立。随博主隐藏时不改此列。
+
 博主在某平台的账号配置：主页链接、解析出的平台 ID、增强配置(extra_config JSON)、同步开关/频率/最后同步时间/头像。
 
 | 字段 | 类型 | 主键 | 可空 | 默认 |
@@ -291,6 +293,7 @@ AI 对话消息：角色（user/assistant/system）、内容、会话归属 conv
 | `extra_config` | TEXT |  | 否 | {} |
 | `enabled` | BOOLEAN |  | 否 | true |
 | `sync_frequency` | VARCHAR(10) |  | 否 | daily |
+| `deleted_at` | DATETIME |  | 是 | NULL |
 | `last_sync_at` | DATETIME |  | 是 |  |
 | `sync_status` | VARCHAR(20) |  | 否 | idle |
 | `sync_message` | TEXT |  | 否 |  |
@@ -308,6 +311,8 @@ AI 对话消息：角色（user/assistant/system）、内容、会话归属 conv
 
 ## `creators`
 
+R-285 用 `deleted_at` 记录博主本人被删除的时间。恢复时清空，名下账号和对标博主保留各自状态及原归属。
+
 博主：kind=owner 主博主 / benchmark 对标（parent_id 挂主博主）；is_current 标记当前主博主，切换时素材/人设/复盘整套随动。
 
 | 字段 | 类型 | 主键 | 可空 | 默认 |
@@ -318,6 +323,7 @@ AI 对话消息：角色（user/assistant/system）、内容、会话归属 conv
 | `name` | VARCHAR(100) |  | 否 |  |
 | `note` | TEXT |  | 否 |  |
 | `is_current` | BOOLEAN |  | 否 | false |
+| `deleted_at` | DATETIME |  | 是 | NULL |
 | `created_at` | DATETIME |  | 否 | 当前时间（北京） |
 
 **索引**：`ix_creators_is_current`（is_current）；`ix_creators_parent_id`（parent_id）
@@ -692,6 +698,8 @@ R-281 在 `raw.source_kind` 区分真实榜单、联想等来源，旧记录无�
 
 ## `platform_posts`
 
+R-285 用 `library_hidden_at` 记录素材库单帖或合并卡成员的隐藏时间。账号恢复和数据同步均不清空。
+
 云端作品（平台原样数据，默认无本地视频）：platform+platform_post_id 唯一；local_video_id 绑定本地素材、work_id 跨平台同作品合并。R-265 起 `duration_seconds` 存作品时长（秒，来自 raw 毫秒字段；缺失为 NULL），供复盘按时长分桶比较。
 
 | 字段 | 类型 | 主键 | 可空 | 默认 |
@@ -700,6 +708,7 @@ R-281 在 `raw.source_kind` 区分真实榜单、联想等来源，旧记录无�
 | `account_id` | INTEGER |  | 否 |  |
 | `platform` | VARCHAR(20) |  | 否 |  |
 | `platform_post_id` | VARCHAR(200) |  | 否 |  |
+| `library_hidden_at` | DATETIME |  | 是 | NULL |
 | `title` | VARCHAR(500) |  | 否 |  |
 | `desc` | TEXT |  | 否 |  |
 | `tags` | TEXT |  | 否 | [] |
@@ -857,12 +866,15 @@ R-281 在 `raw.source_kind` 区分真实榜单、联想等来源，旧记录无�
 
 ## `videos`
 
+R-285 用 `library_hidden_at` 记录本地素材卡片隐藏时间。视频、封面、文案和引用关系保持不变。
+
 本地素材：上传/导入视频元数据 + 封面 + 平台/赛道多选(JSON) + 发布状态/时间 + 绑定平台作品/合并作品。
 
 | 字段 | 类型 | 主键 | 可空 | 默认 |
 |---|---|---|---|---|
 | `id` | INTEGER | ✔ | 否 |  |
 | `filename` | VARCHAR(255) |  | 否 |  |
+| `library_hidden_at` | DATETIME |  | 是 | NULL |
 | `title` | VARCHAR(255) |  | 否 |  |
 | `cover_path` | VARCHAR(255) |  | 否 |  |
 | `platforms` | TEXT |  | 否 | [] |

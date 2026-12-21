@@ -40,8 +40,9 @@ const MISSING_METRICS: Record<string, MetricKey[]> = {
 
 /** R-260：某平台某指标要展示的文本；`null` = 接口没有该数据 → 置灰「-」。 */
 function metricText(platform: string, stat: LatestStat | null | undefined, key: MetricKey): string | null {
-  if (!stat) return null
-  const value = Number(stat[key] || 0)
+  if (stat?.[key] == null || stat.unknown_fields?.includes(key)) return null
+  const value = stat[key]
+  if (stat.unknown_fields || stat.retained_fields) return fmtNum(value)
   if ((MISSING_METRICS[platform] || []).includes(key)) return value > 0 ? fmtNum(value) : null
   // 抖音播放量：公开接口恒 0 视为未知（创作者中心/统计接口才可信）；未知且为 0 → 灰色「-」
   if (key === 'plays' && platform === 'douyin' && stat.plays_known === false && value === 0) return null
@@ -98,9 +99,11 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
   ref
 ) {
   const stats = item.cloudPosts.map((p) => p.latest_stat).filter(Boolean)
-  const likes = stats.reduce((m, s) => Math.max(m, Number(s?.likes || 0)), 0)
-  const knownPlays = stats.filter((s) => Boolean(s?.plays_known))
-  const playsSource = knownPlays.length ? knownPlays : stats
+  const knownLikes = stats.filter((s) => s?.likes != null && !s.unknown_fields?.includes('likes'))
+  const likes = knownLikes.reduce((m, s) => Math.max(m, Number(s?.likes || 0)), 0)
+  const knownPlays = stats.filter((s) => s?.plays != null && !s.unknown_fields?.includes('plays') &&
+    (s.plays_known || s.unknown_fields || s.retained_fields))
+  const playsSource = knownPlays.length ? knownPlays : stats.filter((s) => !s?.unknown_fields?.includes('plays'))
   const plays = playsSource.reduce((m, s) => Math.max(m, Number(s?.plays || 0)), 0)
   const showPlays = knownPlays.length > 0 || plays > 0
   const syncing = !!task && task.progress < 100
@@ -125,7 +128,7 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
   }, [item.cloudPosts])
   const hasStatTable = statRows.length > 0
   // 大列表性能：前 40 张有入场动画，其余直接呈现（避免集体动画卡顿）；
-  // 不再用 layout 动画（每次进度更新都会全量布局测量），改用 content-visibility 跳过屏外渲染。
+  // 仅在位置变化时量测布局，删除平滑补位，进度更新不触发整墙测量。
   // R-179：分批加载后每批只有 20 张，入场动画只作用于「首批」；后续批次用 0.85→1 轻淡入（R-175：不能从 0 起步）
   // R-199：换一批结果时**逐格交接**——新卡的入场延迟 = 本格旧卡的退场延迟 + 退场时长 + 呼吸量；
   //        退场（老动画）严格保持原样：0.35s 淡出 + 缩到 0.94 + index×0.035 错峰扫过，
@@ -150,6 +153,8 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
   return (
     <motion.div
       ref={ref}
+      layout="position"
+      layoutDependency={index}
       initial={
         append
           ? { opacity: 0.85, y: 8 }
@@ -161,7 +166,7 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
       }
       animate={{ opacity: 1, y: 0, scale: 1 }}
       exit={{ opacity: 0, scale: listReplace.exit.scale, transition: baseTransition }}
-      transition={enterTransition}
+      transition={{ ...enterTransition, layout: softIn }}
       whileHover={{ y: -4 }}
       style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 356px' } as React.CSSProperties}
       className={cn(
@@ -271,12 +276,13 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
                     <span
                       key={m.key}
                       aria-label={`${platformName(row.platform)}${m.label}`}
+                      title={row.stat?.retained_fields?.includes(m.key) ? '本次未更新' : undefined}
                       className={cn(
                         'tnum flex-1 text-right',
                         text === null ? 'text-muted-foreground/40' : 'text-foreground/80'
                       )}
                     >
-                      {text ?? '-'}
+                      {text ?? (row.stat?.unknown_fields ? '—' : '-')}
                     </span>
                   )
                 })}
@@ -296,9 +302,12 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
             </Tooltip>
           ))}
           {showPlays && <span className="tnum text-xs md:text-[11px] text-muted-foreground">▶ {fmtNum(plays)}</span>}
-          {likes > 0 && <span className="tnum text-xs md:text-[11px] text-muted-foreground">👍 {fmtNum(likes)}</span>}
+          {knownLikes.length > 0 && <span className="tnum text-xs md:text-[11px] text-muted-foreground">👍 {fmtNum(likes)}</span>}
         </div>
 
+        {statRows.some((row) => row.stat?.retained_fields?.length) && (
+          <p className="mt-1 text-xs text-muted-foreground">部分指标本次未更新</p>
+        )}
         <div className="mt-1.5 flex flex-wrap items-center gap-1">
           {item.tags.slice(0, 3).map((t) => (
             <span key={t} className="rounded-full bg-muted px-1.5 py-0.5 text-xs md:text-[10px] text-muted-foreground">
@@ -347,7 +356,7 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
           <span className="hidden flex-1 md:block" />
           <Tooltip delayDuration={0}>
             <TooltipTrigger asChild>
-              <button onClick={() => onDelete(item)} className="flex h-11 w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-[rgba(239,68,68,0.1)] hover:text-destructive cursor-pointer max-md:flex-1 md:h-7 md:w-7">
+              <button aria-label="删除素材" onClick={() => onDelete(item)} className="flex h-11 w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-[rgba(239,68,68,0.1)] hover:text-destructive cursor-pointer max-md:flex-1 md:h-7 md:w-7">
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
             </TooltipTrigger>

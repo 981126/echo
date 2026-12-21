@@ -175,3 +175,20 @@ describe('MaterialCard', () => {
     expect(screen.getByLabelText('抖音点赞')).toHaveTextContent('3')
   })
 })
+
+it('恢复后的字段标记区分真实零、未知与上次有效值', () => {
+  renderCard({
+    item: {
+      ...item,
+      cloudPosts: [{
+        id: 2,
+        platform: 'bilibili',
+        latest_stat: { plays: 0, shares: 0, likes: 15, unknown_fields: ['plays'], retained_fields: ['likes'] }
+      }]
+    }
+  })
+  expect(screen.getByLabelText('B站播放')).toHaveTextContent('—')
+  expect(screen.getByLabelText('B站转发')).toHaveTextContent('0')
+  expect(screen.getByLabelText('B站点赞')).toHaveTextContent('15')
+  expect(screen.getByLabelText('B站点赞')).toHaveAttribute('title', '本次未更新')
+})

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
+import { type InfiniteData, keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
   Upload,
@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import { apiJson, uploadFile } from '@/api/client'
 import { useMediaQuery } from '@/hooks/use-media-query'
+import { refreshCreatorData } from '@/hooks/use-events'
 import { listVariants } from '@/lib/motion'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -25,6 +26,7 @@ import { FilterValue } from '@/components/ui/filter-value' // R-198：筛选下�
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { toast } from '@/components/ui/toaster'
 import {
+  DEFAULT_FILTERS,
   buildLibraryQuery,
   loadFilters,
   saveFilters,
@@ -111,7 +113,7 @@ export default function VideosPage() {
   const [editId, setEditId] = useState<number | null>(null)
   const [cloudItem, setCloudItem] = useState<CardItem | null>(null)
   const [player, setPlayer] = useState<{ id: number; title: string } | null>(null)
-  const [deleteItem, setDeleteItem] = useState<CardItem | null>(null)
+  const [deleteItems, setDeleteItems] = useState<CardItem[]>([])
   const [splitItem, setSplitItem] = useState<CardItem | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [rewriting, setRewriting] = useState(false)
@@ -130,8 +132,8 @@ export default function VideosPage() {
   // 也会换 key 触发一次「参数没变」的空请求，并把旧博主数据写进新博主的缓存条目。
   const libQ = useInfiniteQuery({
     queryKey: ['library', applied],
-    queryFn: ({ pageParam }) =>
-      apiJson<LibraryPage>(`/api/library?${buildLibraryQuery(applied, pageParam as string)}`),
+    queryFn: ({ pageParam, signal }) =>
+      apiJson<LibraryPage>(`/api/library?${buildLibraryQuery(applied, pageParam as string)}`, { signal }),
     initialPageParam: '',
     getNextPageParam: (last) => last.next_cursor || undefined,
     placeholderData: keepPreviousData, // 切筛选先留住旧列表，避免整页空白
@@ -165,6 +167,16 @@ export default function VideosPage() {
   }, [qc])
 
   const { tasks, begin, claim, finish, refreshActive, hasTask } = useCardTasks(cards, reload)
+
+  // 已删除的博主可能仍在上次保存的筛选中，保留其余条件。
+  useEffect(() => {
+    const available = creatorsQ.data
+    if (!available) return
+    const resetMissing = (f: Filters) =>
+      f.creatorId && !available.some((c) => c.id === f.creatorId) ? { ...f, creatorId: 0 } : f
+    setFilters(resetMissing)
+    setApplied(resetMissing)
+  }, [creatorsQ.data])
 
   // 筛选持久化
   useEffect(() => saveFilters(filters), [filters])
@@ -215,7 +227,7 @@ export default function VideosPage() {
     setPlayer({ id: vid, title: it.title })
   }, [openItem])
 
-  const onDeleteCb = useCallback((it: CardItem) => setDeleteItem(it), [])
+  const onDeleteCb = useCallback((it: CardItem) => setDeleteItems([it]), [])
   const onSplitCb = useCallback((it: CardItem) => setSplitItem(it), [])
 
   const onSyncCb = useCallback(async (it: CardItem) => {
@@ -257,27 +269,54 @@ export default function VideosPage() {
   }, [reload])
 
   async function doDelete() {
-    if (!deleteItem) return
+    if (!deleteItems.length || deleting) return
+    const removed = new Set<string>()
+    const failed = new Map<string, string>()
     setDeleting(true)
-    setBusy((b) => ({ ...b, [deleteItem.key]: true }))
     try {
-      if (deleteItem.kind === 'local') {
-        await apiJson(`/api/videos/${deleteItem.id}`, { method: 'DELETE' })
-      } else {
-        await apiJson(`/api/works/${deleteItem.id}?kind=${deleteItem.type === 'work' ? 'work' : 'post'}`, { method: 'DELETE' })
+      for (const c of deleteItems) {
+        if (removed.has(c.key) || failed.has(c.key)) continue
+        const url = c.kind === 'local' ? `/api/videos/${c.id}` : `/api/works/${c.id}?kind=${c.type === 'work' ? 'work' : 'post'}`
+        try {
+          await apiJson(url, { method: 'DELETE' })
+          removed.add(c.key)
+        } catch (e) {
+          failed.set(c.key, (e as Error).message)
+        }
       }
-      toast.success('已删除')
-      setDeleteItem(null)
-      reload()
-    } catch (e) {
-      toast.error((e as Error).message)
+
+      if (removed.size) {
+        await qc.cancelQueries({ queryKey: ['library'] })
+        // 同一张卡可能已在多个筛选结果中加载，回源前先移除成功项。
+        qc.setQueriesData<InfiniteData<LibraryPage>>({ queryKey: ['library'] }, (old) => {
+          if (!old) return old
+          const count = old.pages.reduce((n, p) => n + p.items.filter((it) => removed.has(it.key)).length, 0)
+          if (!count) return old
+          return {
+            ...old,
+            pages: old.pages.map((page) => ({
+              ...page,
+              items: page.items.filter((it) => !removed.has(it.key)),
+              total: Math.max(0, page.total - count),
+              filtered_total: Math.max(0, page.filtered_total - count)
+            }))
+          }
+        })
+        refreshCreatorData(qc)
+      }
+      if (selectMode) {
+        setSelected(new Set(failed.keys()))
+        setSelectMode(failed.size > 0)
+      }
+      setDeleteItems([])
+      if (failed.size) {
+        const summary = selectMode ? `已隐藏 ${removed.size} 项，失败 ${failed.size} 项。` : ''
+        toast.error(summary + [...new Set(failed.values())].join('。'))
+      } else {
+        toast.success(selectMode ? `已隐藏 ${removed.size} 项` : '已从素材库隐藏')
+      }
     } finally {
       setDeleting(false)
-      setBusy((b) => {
-        const n = { ...b }
-        delete n[deleteItem.key]
-        return n
-      })
     }
   }
 
@@ -369,6 +408,7 @@ export default function VideosPage() {
   useEffect(() => {
     if (prevAppliedRef.current === applied) return
     prevAppliedRef.current = applied
+    setSelected(new Set())
     savedScroll = { top: null, count: 0 }
     document.querySelector('main')?.scrollTo({ top: 0 })
   }, [applied])
@@ -385,14 +425,14 @@ export default function VideosPage() {
   const selectedCards = cards.filter((c) => selected.has(c.key))
   const cloudCount = selectedCards.filter((c) => c.kind === 'cloud').length
 
-  async function batch(action: 'merge' | 'sync' | 'delete') {
+  async function batch(action: 'merge' | 'sync') {
     setBatchBusy(action)
     try {
       if (action === 'merge') {
         const ids = [...new Set(selectedCards.filter((c) => c.kind === 'cloud').flatMap((c) => c.cloudPosts.map((p) => p.id)))]
         await apiJson('/api/works/merge', { method: 'POST', body: JSON.stringify({ platform_post_ids: ids }) })
         toast.success('已合并所选')
-      } else if (action === 'sync') {
+      } else {
         // R-244 v33：批量同步走统一接口——同账号抖音作品合并 overview（ids 批量），评论 6h 复用
         const items = selectedCards.map((c) => ({ key: c.key, kind: c.kind, type: c.type ?? null, id: c.id }))
         for (const c of selectedCards) {
@@ -415,12 +455,6 @@ export default function VideosPage() {
           }
         }
         await refreshActive()
-      } else {
-        for (const c of selectedCards) {
-           
-          await apiJson(c.kind === 'local' ? `/api/videos/${c.id}` : `/api/works/${c.id}?kind=${c.type === 'work' ? 'work' : 'post'}`, { method: 'DELETE' })
-        }
-        toast.success(`已删除 ${selectedCards.length} 项`)
       }
       setSelectMode(false)
       setSelected(new Set())
@@ -601,17 +635,17 @@ export default function VideosPage() {
             animate={{ opacity: 1, y: 0 }}
             className="flex flex-wrap items-center gap-2 rounded-lg border border-accent/40 bg-accent-soft px-3 py-1.5"
           >
-            <span className="text-xs text-muted-foreground">已选 {selected.size} 项</span>
+            <span className="text-xs text-muted-foreground">已选 {selectedCards.length} 项</span>
             <Button size="sm" disabled={!!batchBusy || cloudCount < 2} onClick={() => batch('merge')}>
               {batchBusy === 'merge' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Layers className="h-3.5 w-3.5" />}
               合并所选
             </Button>
-            <Button variant="secondary" size="sm" disabled={!!batchBusy || !selected.size} onClick={() => batch('sync')}>
+            <Button variant="secondary" size="sm" disabled={!!batchBusy || !selectedCards.length} onClick={() => batch('sync')}>
               {batchBusy === 'sync' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
               同步所选
             </Button>
-            <Button variant="destructive" size="sm" disabled={!!batchBusy || !selected.size} onClick={() => batch('delete')}>
-              {batchBusy === 'delete' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+            <Button variant="destructive" size="sm" disabled={!!batchBusy || !selectedCards.length} onClick={() => setDeleteItems(selectedCards)}>
+              {deleting ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
               删除所选
             </Button>
             <Button variant="ghost" size="sm" disabled={!!batchBusy} onClick={() => { setSelectMode(false); setSelected(new Set()) }}>
@@ -636,6 +670,13 @@ export default function VideosPage() {
         </AnimatePresence>
       </div>
 
+      {libQ.isError && (
+        <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+          {libQ.error.message}
+          <Button size="sm" variant="outline" onClick={() => libQ.refetch()}>重试</Button>
+        </div>
+      )}
+
       {/* 卡片墙 */}
       {loading ? (
         // R-259：骨架与真卡同列宽（4:3 封面 + 信息区 + 操作行）→ 数据到了不跳版
@@ -657,14 +698,10 @@ export default function VideosPage() {
             </div>
           ))}
         </div>
-      ) : !filtered.length ? (
-        <div className="flex h-48 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border text-sm text-muted-foreground">
-          没有匹配的素材（换个关键词/标签，或去「博主管理」同步）
-        </div>
       ) : (
         <div className="flex items-start gap-3">
           {cardColumns.map((col, ci) => (
-            <div key={ci} className="flex min-w-0 flex-1 flex-col gap-3">
+            <div key={ci} className="relative flex min-w-0 flex-1 flex-col gap-3">
               <AnimatePresence mode="popLayout">
                 {col.map((it) => {
                   const i = cardIndex.get(it.key) ?? 0
@@ -693,6 +730,19 @@ export default function VideosPage() {
             </div>
           ))}
         </div>
+      )}
+
+      {!loading && !filtered.length && !libQ.isError && !(refreshing && libQ.hasNextPage) && (
+        <motion.div initial={{ opacity: 0.85 }} animate={{ opacity: 1 }} className="flex h-48 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border text-sm text-muted-foreground">
+          {total ? '没有匹配的素材' : '暂无素材，可上传视频或去「博主管理」同步'}
+          {total > 0 && (
+            <Button size="sm" variant="outline" onClick={() => {
+              const cleared = { ...DEFAULT_FILTERS, creatorId: applied.creatorId }
+              setFilters(cleared)
+              setApplied(cleared)
+            }}>清除筛选</Button>
+          )}
+        </motion.div>
       )}
 
       {/* 触底哨兵（R-243：加载提示/计数统一移到贴底栏，避免追加新卡时被顶出视口造成滚动 CLS） */}
@@ -728,11 +778,11 @@ export default function VideosPage() {
         onOpenChange={(v) => !v && setPlayer(null)}
       />
       <ConfirmDialog
-        open={deleteItem !== null}
-        onOpenChange={(v) => !v && setDeleteItem(null)}
-        title={deleteItem?.kind === 'local' ? '删除本地素材？' : '删除云端作品记录？'}
-        description={deleteItem?.kind === 'local' ? '将删除素材记录与本地文件，不可恢复' : '仅从素材库移除该记录'}
-        confirmText="删除"
+        open={deleteItems.length > 0}
+        onOpenChange={(v) => !v && !deleting && setDeleteItems([])}
+        title={selectMode ? `删除选中的 ${deleteItems.length} 张素材卡？` : '删除这张素材卡？'}
+        description="仅从素材库隐藏，视频、封面、文案和历史数据都会保留。"
+        confirmText={deleting ? '删除中…' : '删除'}
         destructive
         loading={deleting}
         onConfirm={doDelete}

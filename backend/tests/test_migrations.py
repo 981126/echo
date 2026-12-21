@@ -46,12 +46,15 @@ def test_empty_database_upgrade_and_repeat(migration_url):
     inspector = inspect(engine)
     assert set(Base.metadata.tables) <= set(inspector.get_table_names())
     assert allowed_views() <= set(inspector.get_view_names())
+    for table in ("creators", "creator_accounts", "videos", "platform_posts"):
+        flag = "deleted_at" if table in ("creators", "creator_accounts") else "library_hidden_at"
+        assert any(column["name"] == flag and column["nullable"] for column in inspector.get_columns(table))
     assert "verdict" in {column["name"] for column in inspector.get_columns("video_review_findings")}
     with engine.connect() as connection:
         # R-284 新增构思、口播与独审，52 条版本记录和 58 条注册项（契约不版本化）
         assert connection.exec_driver_sql("SELECT count(*) FROM ai_prompts").scalar() == 52
         assert connection.exec_driver_sql("SELECT count(*) FROM ai_prompt_defs").scalar() == 58
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "r267draftpost"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "r285softdelete"
     engine.dispose()
 
 
@@ -65,7 +68,7 @@ def test_matching_legacy_database_is_baselines(migration_url):
     run_migrations(migration_url)
 
     with engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "r267draftpost"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "r285softdelete"
     engine.dispose()
 
 

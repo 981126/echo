@@ -1,7 +1,8 @@
+import { motion } from 'framer-motion'
 import { useRef, useState } from 'react'
 import { RefreshCw, LoaderCircle, Pencil, Trash2, ExternalLink, ListVideo, ImagePlus } from 'lucide-react'
 import { coverThumb } from '@/lib/covers'
-import { platformName, fmtNum, fmtDate } from '@/lib/format'
+import { platformName, fmtMetric, fmtDate } from '@/lib/format'
 import { Avatar, AvatarImage, AvatarFallback } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Switch } from '@/components/ui/switch'
@@ -50,7 +51,9 @@ export function AccountRow({
 
   return (
     // R-218：<md 账号行卡片化（三行：身份徽标 / 数据 / 操作），md+ 保持原来单行
-    <div
+    <motion.div
+      layout="position"
+      exit={{ opacity: 0, height: 0, transition: { duration: 0.2 } }}
       className={cn(
         'flex flex-col gap-2 rounded-lg border border-border bg-card px-3 py-2.5 transition-colors md:flex-row md:items-center md:gap-3',
         disabled && 'opacity-55'
@@ -121,9 +124,9 @@ export function AccountRow({
           </div>
           {/* 行2：粉丝 / 作品 / 获赞 / 最后同步（完整文字，可换行） */}
           <div className="tnum mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
-            <span>粉丝 {fmtNum(account.followers)}</span>
-            <span>作品 {fmtNum(account.posts_total)}</span>
-            <span>获赞 {fmtNum(account.likes_total)}</span>
+            <span>粉丝 {fmtMetric(account, 'followers', '暂无')}</span>
+            <span>作品 {fmtMetric(account, 'posts_total', '暂无')}</span>
+            <span>获赞 {fmtMetric(account, 'likes_total', '暂无')}</span>
             {lastSync && <span>{lastSync}</span>}
           </div>
         </div>
@@ -166,6 +169,6 @@ export function AccountRow({
           <TooltipContent>{account.enabled ? '禁用（停止同步/隐藏数据）' : '启用'}</TooltipContent>
         </Tooltip>
       </div>
-    </div>
+    </motion.div>
   )
 }

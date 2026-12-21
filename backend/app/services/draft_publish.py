@@ -24,7 +24,7 @@ from .generation_validators import json_list, matches_experience, script_hash
 from ..models.platform import CreatorAccount, PlatformPost, PlatformPostStat
 from ..models.video import Video
 from ..models.video_review import DouyinPostMetric
-from .creator_service import current_creator_id
+from .creator_service import current_creator_id, get_visible_account, visible_accounts
 from .video_review_comparison import build_comparison
 
 CACHE_HOURS = 6
@@ -63,7 +63,7 @@ def _hours_since(iso: str) -> float:
 
 
 def owner_account_ids(db: Session, creator_id: int) -> list[int]:
-    rows = db.query(CreatorAccount.id).filter(CreatorAccount.creator_id == creator_id).all()
+    rows = visible_accounts(db).with_entities(CreatorAccount.id).filter(CreatorAccount.creator_id == creator_id).all()
     return [int(row[0]) for row in rows]
 
 
@@ -120,7 +120,7 @@ def bind(
     db.refresh(draft, with_for_update=True)
     if post is None:
         raise ValueError("作品不存在")
-    account = db.get(CreatorAccount, post.account_id)
+    account = get_visible_account(db, post.account_id)
     if account is None or account.creator_id != draft.creator_id:
         raise ValueError("该作品不属于当前主博主")
     if video_id is not None:

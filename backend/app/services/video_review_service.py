@@ -13,7 +13,7 @@ from ..models.video_review import (
     VideoReviewFinding,
     VideoTopicRecommendation,
 )
-from .creator_service import get_current_creator
+from .creator_service import get_current_creator, get_visible_account, visible_accounts
 from .douyin_creator_sync import CredentialError, sync_post_creator_data
 from .douyin_references import refresh_references
 from .video_review_comparison import build_comparison, dumps, loads, low_fan_references, peer_references
@@ -39,8 +39,8 @@ def current_owner(db: Session) -> Creator:
 
 
 def own_account(db: Session, owner: Creator, account_id: int | None = None) -> CreatorAccount:
-    query = db.query(CreatorAccount).filter_by(creator_id=owner.id, platform="douyin", enabled=True)
-    account = db.get(CreatorAccount, account_id) if account_id else query.first()
+    query = visible_accounts(db).filter_by(creator_id=owner.id, platform="douyin", enabled=True)
+    account = query.filter(CreatorAccount.id == account_id).first() if account_id else query.first()
     if account is None or account.creator_id != owner.id or account.platform != "douyin" or not account.enabled:
         raise ValueError("请先绑定当前主博主的抖音账号")
     return account
@@ -50,7 +50,7 @@ def own_post(db: Session, owner: Creator, post_id: int) -> tuple[CreatorAccount,
     post = db.get(PlatformPost, post_id)
     if post is None or post.platform != "douyin":
         raise LookupError("视频不存在")
-    account = db.get(CreatorAccount, post.account_id)
+    account = get_visible_account(db, post.account_id)
     if not account or not account.enabled or account.creator_id != owner.id or account.platform != "douyin":
         raise LookupError("视频不属于当前主博主")
     if post.account_id != account.id:
@@ -86,7 +86,7 @@ def _apply_timeline(comparison: dict, transcript) -> None:
 
 
 def fingerprint_for(db: Session, post: PlatformPost, comparison: dict | None = None) -> str:
-    account = db.get(CreatorAccount, post.account_id)
+    account = get_visible_account(db, post.account_id)
     if not account:
         raise LookupError("作品账号已失效")
     row = _transcript_row(db, post, account.creator_id)
@@ -298,7 +298,7 @@ def run_analysis(db: Session, payload: dict, update: Callable) -> dict:
     review = db.get(VideoReview, review_id)
     if review is None:
         raise LookupError("复盘任务不存在")
-    account = db.get(CreatorAccount, review.account_id)
+    account = get_visible_account(db, review.account_id)
     post = db.get(PlatformPost, review.post_id)
     if account is None or post is None:
         raise LookupError("复盘账号或视频不存在")

@@ -3,7 +3,7 @@ import { motion } from 'framer-motion'
 import { ExternalLink, RefreshCw, PackagePlus } from 'lucide-react'
 import { apiJson } from '@/api/client'
 import { CoverImage } from '@/components/ui/cover-image'
-import { platformName, fmtNum, fmtDate } from '@/lib/format'
+import { platformName, fmtMetric, fmtDate } from '@/lib/format'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -97,9 +97,9 @@ export function PostsDialog({
                   <div className="p-2.5">
                     <p className="line-clamp-2 min-h-8 text-xs font-medium leading-snug">{p.title || '（无标题）'}</p>
                     <div className="tnum mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs md:text-[10px] text-muted-foreground">
-                      <span>👍 {fmtNum(p.latest_stat?.likes)}</span>
-                      <span>💬 {fmtNum(p.latest_stat?.comments)}</span>
-                      <span>⭐ {fmtNum(p.latest_stat?.favorites)}</span>
+                      <span>👍 {fmtMetric(p.latest_stat, 'likes')}</span>
+                      <span>💬 {fmtMetric(p.latest_stat, 'comments')}</span>
+                      <span>⭐ {fmtMetric(p.latest_stat, 'favorites')}</span>
                       <span className="flex-1" />
                       <span className="whitespace-nowrap">{fmtDate(p.publish_time)}</span>
                     </div>

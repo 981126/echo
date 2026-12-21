@@ -23,8 +23,8 @@ from ..models.video import Video
 from ..models.work import Work
 from .creator_service import current_creator_id
 from .text_tags import extract_hashtags, strip_hashtags
-from .video_query import visible_videos_query
-from .works_service import _LIST_WORK_FIELDS, cached_cards, cards_version, latest_stats_map
+from .video_query import library_posts, visible_videos_query
+from .works_service import _LIST_WORK_FIELDS, cached_cards, cards_version, latest_stats_map, stat_field_states
 
 # R-226：卡片标签与标题的固定顺序（抖音→小红书→B站，其余排最后）
 _PLATFORM_ORDER = {"douyin": 0, "xiaohongshu": 1, "bilibili": 2}
@@ -178,6 +178,7 @@ def _slim_post(p: PlatformPost, stat) -> dict:
                 "plays": stat.plays,
                 "plays_known": _plays_known(p.platform, source),
                 "plays_source": source,
+                **stat_field_states(stat),
             }
             if stat
             else None
@@ -188,15 +189,7 @@ def _slim_post(p: PlatformPost, stat) -> dict:
 def _cloud_cards(db: Session, creator_id: int) -> tuple[list[dict], set[int]]:
     """云端作品 → 卡片；同时返回被绑定的本地素材 id（本地卡片要剔除它们）。"""
     cid = creator_id or current_creator_id(db)
-    q = db.query(PlatformPost).options(_CLOUD_POST_FIELDS)
-    if cid:
-        acc_ids = [
-            a.id
-            for a in db.query(CreatorAccount)
-            .filter(CreatorAccount.creator_id == cid, CreatorAccount.enabled.is_(True))
-            .all()
-        ]
-        q = q.filter(PlatformPost.account_id.in_(acc_ids)) if acc_ids else q.filter(PlatformPost.id < 0)
+    q = library_posts(db, cid).options(_CLOUD_POST_FIELDS)
     posts = q.order_by(PlatformPost.publish_time.desc().nullslast(), PlatformPost.id.desc()).all()
 
     work_map: dict[int, list[PlatformPost]] = {}
@@ -294,7 +287,7 @@ def _build_cards(db: Session, creator_id: int = 0) -> list[dict]:
     """全量构建卡片（缓存未命中时执行）。"""
     cloud, linked = _cloud_cards(db, creator_id)
     videos = (
-        visible_videos_query(db, creator_id)
+        visible_videos_query(db, creator_id, standalone=True)
         .order_by(Video.created_at.desc())
         .all()
     )

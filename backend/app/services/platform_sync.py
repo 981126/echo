@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from ..config import get_settings
 from ..core.log import get_logger
 from ..core.pipeline import today_key
+from ..core.platform_links import parse_raw
 from ..models.hot_topic import TopicIdea
 from ..models.task import BackgroundTask
 from ..models.video_review import DouyinPostMetric
@@ -38,10 +39,12 @@ from .text_tags import strip_hashtags
 from .platform.budget import BudgetExceeded, _charge, ensure_budget, get_budget, set_budget  # noqa: F401
 from .post_meta import parse_duration_seconds
 from .events import publish
-from .creator_service import get_current_creator
+from .creator_service import get_current_creator, get_visible_account, get_visible_creator, visible_accounts
+from .video_query import library_posts
 from .douyin_account_policy import resolve_data_policy
 from .douyin_creator_sync import CredentialError
-from .platform.base import CommentData, DataSource, PostData, make_source
+from .platform.base import CommentData, DataSource, PostData, ProfileData, make_source
+from .platform.readings import PROFILE_FIELDS, count_value
 
 _PLATFORM_LABEL = {"douyin": "抖音", "xiaohongshu": "小红书", "bilibili": "B站"}
 
@@ -124,40 +127,68 @@ def _job_progress(
         db.rollback()
 
 
+def _merge_values(
+    fields: tuple[str, ...], incoming: dict, history: list, platform: str
+) -> tuple[dict, dict]:
+    """逐字段取最新可信值，旧快照只读。旧数据无法证明公开播放量 0 是真实值。"""
+    values = {k: v for k in fields if (v := count_value(incoming.get(k))) is not None}
+    retained = []
+    for row in history:
+        if len(values) == len(fields):
+            break
+        if isinstance(row, PlatformPostStat):
+            marks = parse_raw(row.extra)
+        else:
+            marks = parse_raw(row.raw).get("_echo", {})
+        if not isinstance(marks, dict):
+            marks = {}
+        for key in fields:
+            if key in values or key in (marks.get("unknown_fields") or []):
+                continue
+            old = count_value(getattr(row, key))
+            if old is None:
+                continue
+            if old == 0 and "unknown_fields" not in marks and (
+                (key == "plays" and platform != "bilibili" and row.source == "tikhub")
+                or (key == "shares" and platform == "bilibili")
+                or (key == "following" and platform == "xiaohongshu")
+            ):
+                continue
+            values[key] = old
+            retained.append(key)
+    return values, {"unknown_fields": [k for k in fields if k not in values], "retained_fields": retained}
+
+
+def _save_profile(db: Session, account: CreatorAccount, profile: ProfileData) -> list[str]:
+    missing = getattr(profile, "unknown_fields", ())
+    incoming = {k: getattr(profile, k) for k in PROFILE_FIELDS if k not in missing}
+    query = (db.query(CreatorAccountSnapshot).filter_by(account_id=account.id)
+             .order_by(CreatorAccountSnapshot.snapshot_date.desc()))
+    history = (query if missing else query.limit(1)).all()
+    values, marks = _merge_values(PROFILE_FIELDS, incoming, history, account.platform)
+    if incoming or profile.nickname:
+        if history and history[0].snapshot_date == today_key():
+            row = history[0]
+        else:
+            row = CreatorAccountSnapshot(account_id=account.id, snapshot_date=today_key())
+            db.add(row)
+        row.nickname = profile.nickname or (history[0].nickname if history else "") or account.nickname
+        row.raw = json.dumps({**profile.raw, "_echo": marks}, ensure_ascii=False)
+        for key, value in values.items():
+            setattr(row, key, value)
+        if profile.nickname:
+            account.nickname = profile.nickname
+    return [k for k in missing if not (k == "following" and account.platform == "xiaohongshu")]
+
+
 def _upsert_profile_snapshot(db: Session, account: CreatorAccount, client: DataSource) -> None:
     if not account.platform_user_id:
         return
     profile = client.fetch_profile(account.platform, account.platform_user_id, account)
     _charge(db)
-    row = (
-        db.query(CreatorAccountSnapshot)
-        .filter(
-            CreatorAccountSnapshot.account_id == account.id,
-            CreatorAccountSnapshot.snapshot_date == today_key(),
-        )
-        .first()
-    )
-    if row is None:
-        row = CreatorAccountSnapshot(
-            account_id=account.id,
-            snapshot_date=today_key(),
-            nickname=profile.nickname,
-            followers=profile.followers,
-            likes_total=profile.likes_total,
-            posts_total=profile.posts_total,
-            following=profile.following,
-            raw=json.dumps(profile.raw, ensure_ascii=False),
-        )
-        db.add(row)
-    else:
-        row.nickname = profile.nickname or row.nickname
-        row.followers = profile.followers
-        row.likes_total = profile.likes_total
-        row.posts_total = profile.posts_total
-        row.following = profile.following
-        row.raw = json.dumps(profile.raw, ensure_ascii=False)
-    if profile.nickname:
-        account.nickname = profile.nickname
+    if get_visible_account(db, account.id) is None:
+        return
+    _save_profile(db, account, profile)
     db.commit()  # 先提交快照/昵称，释放写锁
     avatar_path = _ensure_account_avatar(account, profile)  # 事务外下载头像
     if avatar_path:
@@ -174,6 +205,7 @@ def _ensure_post(
     commit: bool = True,
     existing: dict[tuple[str, str], PlatformPost] | None = None,
     today_stat: PlatformPostStat | None = None,
+    metadata_only: bool = False,
 ) -> PlatformPost:
     """确保单条 PlatformPost 存在并写入当天统计。
 
@@ -184,8 +216,8 @@ def _ensure_post(
     key = (account.platform, post.platform_post_id)
     # R-242：先在**不写库**的情况下拿单条统计；详情接口偶发失败只丢当天统计，绝不再 rollback
     # （旧实现失败时 db.rollback() 会连同批量模式下同批未提交的其它作品一起回滚）。
-    stats = post.stats or None
-    if stats is None and today_stat is None:
+    stats = None if metadata_only else (post.stats or None)
+    if not metadata_only and stats is None and today_stat is None:
         try:
             stats = client.fetch_post_stats(account.platform, post.platform_post_id, account)
             _charge(db, commit=False)  # 批量模式不提前提交，交给调用方统一 commit
@@ -209,6 +241,8 @@ def _ensure_post(
             )
             .first()
         )
+    if row is not None and row.account_id != account.id:
+        raise ValueError("作品归属冲突")
     if row is None:
         row = PlatformPost(
             account_id=account.id,
@@ -379,7 +413,7 @@ def _write_stat(db: Session, post: PlatformPost, stats: dict, *, commit: bool = 
         kept_existing = False
         for key, value in values.items():
             existing = int(getattr(row, key) or 0)
-            if incoming_priority >= current_priority:
+            if incoming_priority >= current_priority or ("unknown_fields" in extra and key != "plays"):
                 setattr(row, key, value)
             elif value > 0 or existing <= 0:
                 setattr(row, key, value)
@@ -387,14 +421,14 @@ def _write_stat(db: Session, post: PlatformPost, stats: dict, *, commit: bool = 
                 kept_existing = True
         if not kept_existing:
             row.source = incoming_source
-        if isinstance(extra, dict) and extra:
-            try:
-                merged = json.loads(row.extra or "{}")
-            except (TypeError, ValueError):
-                merged = {}
-            if isinstance(merged, dict):
+        if extra or "unknown_fields" in (row.extra or ""):
+            merged = parse_raw(row.extra)
+            for key in ("unknown_fields", "retained_fields"):
+                if key in merged and key not in extra:
+                    merged[key] = [k for k in merged[key] if k not in values]
+            if isinstance(extra, dict):
                 merged.update(extra)
-                row.extra = json.dumps(merged, ensure_ascii=False)
+            row.extra = json.dumps(merged, ensure_ascii=False)
     if commit:
         db.commit()
 
@@ -529,7 +563,7 @@ def pool_ideas_from_comments(
     # 否则并发消费者会各自读到相同剩余配额（超发）或查不到对方未提交行（重复进池）。
     with _POOL_IDEAS_LOCK:
         if account is None and post.account_id:
-            account = db.get(CreatorAccount, post.account_id)
+            account = get_visible_account(db, post.account_id)
         creator_id = account.creator_id if account is not None else None
         platform = (account.platform if account is not None else post.platform) or ""
         nickname = (account.nickname if account is not None else "") or platform
@@ -603,6 +637,8 @@ def sync_post_comments(
     R-140：入库后同时按限量写灵感池（`pool=False` 可关闭），这样 daily 走
     「逐素材队列」时灵感池也会被持续填充。
     """
+    if get_visible_account(db, post.account_id) is None:
+        raise ValueError("平台账号不存在")
     client = client or make_source(post.platform)
     comments = _norm_comment_items(
         client.fetch_comments(
@@ -611,6 +647,8 @@ def sync_post_comments(
     )
     if charge:
         _charge(db)
+    if get_visible_account(db, post.account_id) is None:
+        raise ValueError("平台账号不存在")
     result = _upsert_comments(db, post, comments, limit=limit)
     if pool:
         result["pool_added"] = pool_ideas_from_comments(db, post, comments, account=account)
@@ -772,6 +810,8 @@ def _collect_comments(db: Session, account: CreatorAccount, client: DataSource, 
     }
 
     fetched = _fetch_comments_parallel(account, client, posts[:], per_post)
+    if get_visible_account(db, account.id) is None:
+        return 0
     added = 0
     for post, comments, error in fetched:
         if error is not None:
@@ -858,7 +898,7 @@ def _finish_job(db: Session, job: SyncJob, message: str = "", stats: dict | None
     job.stats = json.dumps(stats or {}, ensure_ascii=False)
     job.finished_at = _app_now()
     if job.account_id:
-        acc = db.get(CreatorAccount, job.account_id)
+        acc = get_visible_account(db, job.account_id)
         if acc:
             acc.sync_status = "failed" if failed else "done"
             acc.sync_message = (message or "")[:500]
@@ -889,7 +929,7 @@ def sync_account(
     - 封面下载从事务中拆出，批量在事务外处理；
     - card_sync 队列行批量插入，减少逐条 commit。
     """
-    if not account.enabled:
+    if not account.enabled or get_visible_account(db, account.id) is None:
         return {"account_id": account.id, "skipped": "disabled"}
     policy = resolve_data_policy(db, account)
     if policy.is_blocked:
@@ -918,6 +958,8 @@ def sync_account(
 
     _job_progress(db, job_id, note=f"{label}：拉取主页与作品列表…")
     _upsert_profile_snapshot(db, account, client)
+    if get_visible_account(db, account.id) is None:
+        return {"account_id": account.id, "skipped": "deleted"}
     if creator_mode:
         # R-239：启用创作者中心的抖音账号——作品列表/指标走创作者接口；评论/媒体仍用公开接口
         from .platform.base import PostData as _PostData
@@ -946,6 +988,8 @@ def sync_account(
     else:
         posts_data = client.fetch_user_posts(account.platform, account.platform_user_id, top_n, account=account)
         _charge(db)
+    if get_visible_account(db, account.id) is None:
+        return {"account_id": account.id, "skipped": "deleted"}
     # R-272：列表接口可能无视 count 返回更多（如抖音），手动 7 条口径在这里严格截断；
     # top_n<=0 表示全量（scope=initial），不截断。
     if top_n and len(posts_data) > top_n:
@@ -966,6 +1010,10 @@ def sync_account(
             )
             .all()
         }
+
+    # 全库作品键唯一；另一个身份已有的作品不能复用、更新或进入本账号的媒体队列。
+    posts_data = [pd for pd in posts_data if (account.platform, pd.platform_post_id) not in existing_posts
+                  or existing_posts[account.platform, pd.platform_post_id].account_id == account.id]
 
     # R-269：预加载当天统计行——列表没带指标且当天已拉过的老帖直接复用，不再请求。
     today_stats: dict[int, PlatformPostStat] = {}
@@ -1004,6 +1052,8 @@ def sync_account(
     queue_tasks: list[BackgroundTask] = []
 
     for i, pd in enumerate(posts_data, start=1):
+        if (i - 1) % batch_size == 0 and get_visible_account(db, account.id) is None:
+            return {"account_id": account.id, "skipped": "deleted"}
         if not pd.platform_post_id:
             continue
         existed = existing_posts.get((account.platform, pd.platform_post_id))
@@ -1068,6 +1118,8 @@ def sync_account(
             except (TypeError, ValueError):
                 pass
 
+    if get_visible_account(db, account.id) is None:
+        return {"account_id": account.id, "skipped": "deleted", "queue": queued}
     if with_comments:
         # R-072：每次同步对最近 10 条作品的评论 Top50 都尝试进池（按天去重）；完整评论照常入库
         targets = synced[:10]
@@ -1076,7 +1128,7 @@ def sync_account(
             # 非队列路径下 _collect_comments 返回的就是「进池条数」（R-140 起走统一限量实现）
             stats["comments"] = _collect_comments(db, account, client, targets, per_post=50)
             stats["pool"] = stats["comments"]
-    if account.platform == "bilibili":
+    if account.platform == "bilibili" and get_visible_account(db, account.id) is not None:
         # B站列表不含赞/藏/评，全量时逐条详情太重；这里每轮补全最多 BACKFILL 条
         stats["backfilled"] = _backfill_bili_stats(db, account, client, job_id=job_id)
     if queue_rows:
@@ -1145,6 +1197,8 @@ def _backfill_bili_stats(db: Session, account: CreatorAccount, client: DataSourc
         return 0
 
     fetched = _fetch_post_stats_parallel(account, client, missing, platform="bilibili")
+    if get_visible_account(db, account.id) is None:
+        return 0
     for i, (post, stats, error) in enumerate(fetched, start=1):
         if error is not None or stats is None:
             continue
@@ -1195,22 +1249,22 @@ def run_sync(
     """
     owner = None
     if account_id:
-        acc = db.get(CreatorAccount, account_id)
-        if acc is None:
+        acc = get_visible_account(db, account_id)
+        if acc is None or (creator_id and acc.creator_id != creator_id):
             raise ValueError("账号不存在")
-        owner = db.get(Creator, acc.creator_id)
+        owner = get_visible_creator(db, acc.creator_id)
         accounts = [acc]
         if job is None:
             job = _log_job(db, "manual" if scope != "weekly" else "weekly", scope, creator_id=owner.id if owner else None, account_id=acc.id)
     else:
         if creator_id:
-            owner = db.get(Creator, creator_id)
+            owner = get_visible_creator(db, creator_id)
         else:
             owner = get_current_creator(db)
         if owner is None:
             raise ValueError("请先创建并切换到一个主博主")
         accounts = list(
-            db.query(CreatorAccount)
+            visible_accounts(db)
             .filter(CreatorAccount.creator_id == owner.id, CreatorAccount.enabled.is_(True))
             .all()
         )
@@ -1234,20 +1288,22 @@ def run_sync(
                 return 3
             return per_owner
 
+        owner_id = owner.id
+
         def _sync_one_acc(acc_id: int) -> dict:
             from sqlalchemy.orm import sessionmaker
 
             s = sessionmaker(bind=db.get_bind(), autoflush=False)()
             try:
-                acc = s.get(CreatorAccount, acc_id)
-                if acc is None:
+                acc = get_visible_account(s, acc_id)
+                if acc is None or acc.creator_id != owner_id:
                     return {"account_id": acc_id, "error": "账号不存在"}
                 plat = acc.platform
                 acc.sync_status = "running"
                 s.commit()
                 st = sync_account(s, acc, scope=scope, top_n=_limit_for(acc), with_comments=with_comments, job_id=job.id, queue_rows=queue_mode)
-                acc = s.get(CreatorAccount, acc_id)
-                if acc is not None:
+                acc = get_visible_account(s, acc_id)
+                if acc is not None and not st.get("skipped"):
                     acc.sync_status = "done"
                     acc.last_sync_at = _app_now()
                     s.commit()
@@ -1255,7 +1311,7 @@ def run_sync(
             except BudgetExceeded:
                 # R-135：预算耗尽必须向上抛，否则被当作「单平台失败」吞掉 → 任务仍报「同步完成」
                 s.rollback()
-                acc = s.get(CreatorAccount, acc_id)
+                acc = get_visible_account(s, acc_id)
                 if acc is not None:
                     acc.sync_status = "failed"
                     acc.sync_message = "今日 TikHub 请求预算已用完"
@@ -1263,7 +1319,7 @@ def run_sync(
                 raise
             except Exception as exc:  # noqa: BLE001 单平台失败不影响其它平台
                 s.rollback()
-                acc = s.get(CreatorAccount, acc_id)
+                acc = get_visible_account(s, acc_id)
                 if acc is not None:
                     acc.sync_status = "failed"
                     acc.sync_message = str(exc)[:200]
@@ -1351,7 +1407,9 @@ def _fetch_post_stats_isolated(s: Session, primitive: dict) -> dict:
     post = s.get(PlatformPost, int(primitive["post_id"]))
     if post is None:
         raise ValueError("云端作品不存在")
-    account = s.get(CreatorAccount, int(primitive["account_id"])) if primitive.get("account_id") else None
+    account = get_visible_account(s, int(primitive["account_id"])) if primitive.get("account_id") else None
+    if account is None or account.id != post.account_id:
+        raise ValueError("平台账号不存在")
     client = make_source(str(primitive["platform"]))
     if primitive.get("use_creator") and account is not None:
         from .douyin_creator_sync import creator_stats_for_post
@@ -1364,6 +1422,8 @@ def _fetch_post_stats_isolated(s: Session, primitive: dict) -> dict:
         str(primitive["platform"]), str(primitive["platform_post_id"]), account
     )
     _charge(s)
+    if get_visible_account(s, account.id) is None:
+        raise ValueError("平台账号不存在")
     _write_stat(s, post, stats, source=str(stats.get("source") or "tikhub"))
     return stats
 
@@ -1373,7 +1433,7 @@ def _fetch_post_comments_isolated(s: Session, primitive: dict) -> dict:
     post = s.get(PlatformPost, int(primitive["post_id"]))
     if post is None:
         raise ValueError("云端作品不存在")
-    account = s.get(CreatorAccount, int(primitive["account_id"])) if primitive.get("account_id") else None
+    account = get_visible_account(s, int(primitive["account_id"])) if primitive.get("account_id") else None
     return sync_post_comments(
         s,
         post,
@@ -1464,7 +1524,7 @@ def _sync_one_post(db: Session, post: PlatformPost, *, reuse_fresh_comments: boo
     R-240 M3：指标与评论是两个**互不依赖**的请求 → 各自独立 Session 并发执行；
     指标失败向上抛（现语义）；评论失败不影响主同步（现语义）。
     """
-    account = db.get(CreatorAccount, post.account_id)
+    account = get_visible_account(db, post.account_id)
     if account is None:
         raise ValueError("平台账号不存在")
     policy = resolve_data_policy(db, account)
@@ -1552,7 +1612,7 @@ def sync_post_data(
     post = db.get(PlatformPost, post_id)
     if post is None:
         raise ValueError("云端作品不存在")
-    account = db.get(CreatorAccount, post.account_id)
+    account = get_visible_account(db, post.account_id)
     if account is None:
         raise ValueError("平台账号不存在")
     policy = resolve_data_policy(db, account)
@@ -1612,18 +1672,22 @@ def sync_items_batch(db: Session, items: list[dict]) -> dict:
             posts: list[PlatformPost] = []
             if kind == "local":
                 video = db.get(Video, ident)
-                if video is None:
+                if video is None or video.library_hidden_at or (video.creator_id and not get_visible_creator(db, video.creator_id)):
                     raise ValueError("素材不存在")
-                posts = db.query(PlatformPost).filter(PlatformPost.local_video_id == video.id).all()
+                posts = _bound_platform_posts(db, video)
+                if not posts:
+                    raise ValueError("没有可同步的关联作品")
                 media = submit_media_task(db, video_id=video.id)
             elif kind == "cloud" and str(item.get("type") or "") == "work":
                 work = db.get(Work, ident)
                 if work is None:
                     raise ValueError("云端作品不存在")
-                posts = db.query(PlatformPost).filter(PlatformPost.work_id == work.id).all()
+                posts = library_posts(db, work.creator_id).filter(PlatformPost.work_id == work.id).all()
+                if not posts:
+                    raise ValueError("没有可同步的关联作品")
                 media = submit_media_task(db, work_id=work.id)
             else:
-                post = db.get(PlatformPost, ident)
+                post = library_posts(db).filter(PlatformPost.id == ident).first()
                 if post is None:
                     raise ValueError("云端作品不存在")
                 posts = [post]
@@ -1643,7 +1707,7 @@ def sync_items_batch(db: Session, items: list[dict]) -> dict:
     from .platform.tikhub import make_client
 
     for account_id, posts in posts_by_account.items():
-        account = db.get(CreatorAccount, account_id) if account_id else None
+        account = get_visible_account(db, account_id) if account_id else None
         if account is None:
             continue
         policy = resolve_data_policy(db, account)
@@ -1705,7 +1769,7 @@ def sync_items_batch(db: Session, items: list[dict]) -> dict:
         if _comments_synced_recently(db, post.id):
             continue
         try:
-            account = db.get(CreatorAccount, post.account_id) if post.account_id else None
+            account = get_visible_account(db, post.account_id) if post.account_id else None
             sync_post_comments(db, post, limit=50, client=make_source(post.platform), account=account, charge=True)
         except BudgetExceeded:
             raise
@@ -1729,8 +1793,10 @@ def sync_single_post(db: Session, post_id: int) -> dict:
     post = db.get(PlatformPost, post_id)
     if post is None:
         raise ValueError("云端作品不存在")
-    account = db.get(CreatorAccount, post.account_id)
-    job = _log_job(db, "single", "post", creator_id=account.creator_id if account else None, account_id=post.account_id, post_id=post.id)
+    account = get_visible_account(db, post.account_id)
+    if account is None:
+        raise ValueError("平台账号不存在")
+    job = _log_job(db, "single", "post", creator_id=account.creator_id, account_id=post.account_id, post_id=post.id)
     try:
         result = sync_post_data(db, post_id)
         stats = result["stats"]
@@ -1760,7 +1826,7 @@ def sync_work_posts(db: Session, work_id: int) -> dict:
     work = db.get(Work, work_id)
     if work is None:
         raise ValueError("云端合并作品不存在")
-    posts = db.query(PlatformPost).filter(PlatformPost.work_id == work_id).all()
+    posts = library_posts(db, work.creator_id).filter(PlatformPost.work_id == work_id).all()
     if not posts:
         raise ValueError("该合并作品下没有平台帖子")
     job = _log_job(db, "single", "work", creator_id=work.creator_id)
@@ -1828,23 +1894,14 @@ def sync_work_posts(db: Session, work_id: int) -> dict:
 
 def _bound_platform_posts(db: Session, video) -> list[PlatformPost]:
     """本地素材绑定的平台作品：local_video_id / work 聚合 / platform_post_id 三路汇总去重。"""
-    posts: dict[int, PlatformPost] = {}
-    for bound in db.query(PlatformPost).filter(PlatformPost.local_video_id == video.id).all():
-        posts[bound.id] = bound
+    matches = [PlatformPost.local_video_id == video.id]
     if video.work_id:
-        for bound in db.query(PlatformPost).filter(PlatformPost.work_id == video.work_id).all():
-            posts[bound.id] = bound
+        matches.append(PlatformPost.work_id == video.work_id)
     key = (video.platform_post_id or "").strip()
     if key and ":" in key:
         platform, ext = key.split(":", 1)
-        found = (
-            db.query(PlatformPost)
-            .filter(PlatformPost.platform == platform, PlatformPost.platform_post_id == ext)
-            .first()
-        )
-        if found is not None:
-            posts[found.id] = found
-    return list(posts.values())
+        matches.append((PlatformPost.platform == platform) & (PlatformPost.platform_post_id == ext))
+    return library_posts(db, video.creator_id).filter(or_(*matches)).all()
 
 
 def _latest_stats_map(db: Session, post_ids: list[int]) -> dict[int, PlatformPostStat]:
@@ -1884,7 +1941,9 @@ def _sync_local_post_isolated(s: Session, job: dict) -> dict:
             "added": 0,
             "updated": 0,
         }
-    account = s.get(CreatorAccount, int(job["account_id"])) if job.get("account_id") else None
+    account = get_visible_account(s, int(job["account_id"])) if job.get("account_id") else None
+    if account is None or account.id != post.account_id:
+        raise ValueError("平台账号不存在")
     used_source = "public"
     try:
         if job.get("use_creator") and account is not None:
@@ -1899,6 +1958,8 @@ def _sync_local_post_isolated(s: Session, job: dict) -> dict:
             client = make_source(post.platform)
             stats = client.fetch_post_stats(post.platform, post.platform_post_id, account)
             _charge(s)
+            if get_visible_account(s, account.id) is None:
+                raise ValueError("平台账号不存在")
             _write_stat(s, post, stats, source=str(stats.get("source") or "tikhub"))
     except BudgetExceeded:
         raise
@@ -1964,9 +2025,11 @@ def sync_local_video_metrics(db: Session, video) -> dict:
     # 主线程做只读策略预判（Cookie 失效账号不发起任何请求）；并发任务只做网络 + 写库
     jobs: list[dict] = []
     for post in posts:
-        account = db.get(CreatorAccount, post.account_id)
-        policy = resolve_data_policy(db, account) if account is not None else None
-        if policy is not None and policy.is_blocked:
+        account = get_visible_account(db, post.account_id)
+        if account is None:
+            continue
+        policy = resolve_data_policy(db, account)
+        if policy.is_blocked:
             nickname = account.nickname if account is not None else post.platform
             blocked_accounts.append(nickname)
             warnings.append(f"{post.platform}: 账号「{nickname}」创作者 Cookie 已失效，已停止数据收集")
@@ -2112,7 +2175,7 @@ def _enabled_account_count(db: Session, creator_id: int) -> int:
     from sqlalchemy import func
 
     return int(
-        db.query(func.count(CreatorAccount.id))
+        visible_accounts(db).with_entities(func.count(CreatorAccount.id))
         .filter(CreatorAccount.creator_id == creator_id, CreatorAccount.enabled.is_(True))
         .scalar()
         or 0
@@ -2120,6 +2183,50 @@ def _enabled_account_count(db: Session, creator_id: int) -> int:
 
 
 SYNC_TOP_N = 7  # R-272/R-273：手动与定时 daily 同步统一只取最新 7 条（weekly 仍 3、initial 仍全量）
+
+
+def start_restore_sync(
+    db: Session, *, creator_id: int, account_id: int | None = None, retry_task_id: int | None = None
+) -> int | None:
+    """只记录本次恢复的账号主键，任务执行时不再依赖当前主博主。"""
+    from ..tasks import start_task
+    from .restore_sync import restore_worker
+
+    creator = get_visible_creator(db, creator_id)
+    if creator is None:
+        raise ValueError("博主不存在")
+    accounts = visible_accounts(db).filter(CreatorAccount.creator_id == creator_id)
+    if account_id is not None:
+        accounts = accounts.filter(CreatorAccount.id == account_id)
+        if not accounts.first():
+            raise ValueError("账号不存在")
+    if retry_task_id is not None:
+        task = db.get(BackgroundTask, retry_task_id)
+        if task is None or task.kind != "platform_sync":
+            raise ValueError("原恢复任务不存在")
+        original = parse_raw(task.payload)
+        previous = original.get("account_ids")
+        if (original.get("reason") != "restore" or original.get("creator_id") != creator_id
+                or original.get("owner_id") != (creator.parent_id or creator.id)
+                or original.get("account_id") != account_id or not isinstance(previous, list)
+                or not previous or any(type(i) is not int or i <= 0 for i in previous)
+                or (account_id is not None and previous != [account_id])):
+            raise ValueError("原恢复任务与当前目标不符")
+        original_count = db.query(CreatorAccount.id).filter(
+            CreatorAccount.creator_id == creator_id, CreatorAccount.id.in_(previous)
+        ).count()
+        if original_count != len(previous):
+            raise ValueError("原恢复任务的账号归属不符")
+        accounts = accounts.filter(CreatorAccount.id.in_(previous))
+    ids = [a.id for a in accounts.filter(CreatorAccount.enabled.is_(True)).order_by(CreatorAccount.id)]
+    if not ids:
+        return None
+    payload = {
+        "reason": "restore", "scope": "daily", "top_n": SYNC_TOP_N,
+        "owner_id": creator.parent_id or creator.id, "creator_id": creator_id,
+        "account_id": account_id, "account_ids": ids,
+    }
+    return start_task("platform_sync", payload, restore_worker)
 
 
 def enqueue_all_top15_sync(db: Session, owner: Creator, *, top_n: int = SYNC_TOP_N) -> dict:
@@ -2271,6 +2378,8 @@ def run_all_top15_sync(db: Session, owner: Creator, entries: list[dict], update=
                 return {"status": "budget", "name": name, "creator_id": creator_id, "reason": str(exc)[:80]}
             except Exception as exc:  # noqa: BLE001 单个博主失败不阻断其余
                 s.rollback()
+                if job is not None and job.status == "running":
+                    _finish_job(s, job, str(exc), failed=True)
                 _fail_creator_task(s, task_id, str(exc))
                 return {"status": "failed", "name": name, "creator_id": creator_id, "reason": str(exc)[:80]}
             # R-262：run_sync 内部「单账号失败」不抛异常，只会写进 accounts[].error；
@@ -2375,10 +2484,10 @@ def all_top15_worker(db: Session, payload: dict, update=None) -> dict:
     oid = payload.get("owner_id")
     if oid:
         try:
-            owner = db.get(Creator, int(oid))
+            owner = get_visible_creator(db, int(oid))
         except (TypeError, ValueError):
             owner = None
-    if owner is None:
+    else:
         owner = get_current_creator(db)
     if owner is None:
         raise ValueError("请先创建并切换到主博主")
@@ -2464,7 +2573,7 @@ def run_daily_sync_all(db: Session) -> dict:
         )
         from ..tasks import find_running_task, start_task
 
-        own_douyin = db.query(CreatorAccount).filter_by(creator_id=owner.id, platform="douyin", enabled=True).all()
+        own_douyin = visible_accounts(db).filter_by(creator_id=owner.id, platform="douyin", enabled=True).all()
         for account in own_douyin:
             policy = resolve_data_policy(db, account)
             if policy.is_blocked:

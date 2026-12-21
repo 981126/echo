@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from ..models.draft import Draft
 from ..models.platform import Creator
 from ..models.video import Transcript, Video
-from .creator_service import current_creator_id
+from .creator_service import current_creator_id, visible_creators
 from .draft_versions import AUTHOR_SOURCES, chains_with_sources
 
 _SPLIT_RE = re.compile(r"[\s，。！？!?,.;:：、|\[\]()（）《》“”\"'…\-—#＃]+")
@@ -156,7 +156,7 @@ def _benchmark_segments(db: Session, cid: int | None, topic_grams: set[str], lim
     if not cid:
         return []
     bm_creators = (
-        db.query(Creator).filter(Creator.kind == "benchmark", Creator.parent_id == cid).all()
+        visible_creators(db).filter(Creator.kind == "benchmark", Creator.parent_id == cid).all()
     )
     if not bm_creators:
         return []

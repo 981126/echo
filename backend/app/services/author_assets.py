@@ -53,7 +53,7 @@ def source_videos(
         query = query.filter(Video.id.in_(list(ids)))
     if published:
         linked = (db.query(PlatformPost.local_video_id).join(CreatorAccount)
-                  .filter(CreatorAccount.creator_id == creator_id, CreatorAccount.enabled.is_(True),
+                  .filter(CreatorAccount.creator_id == creator_id, CreatorAccount.enabled.is_(True), CreatorAccount.deleted_at.is_(None),
                           PlatformPost.is_ad.is_(False)))
         query = query.filter(or_(Video.status == "published", Video.published_at.isnot(None), Video.id.in_(linked)))
     if lock:

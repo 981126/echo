@@ -16,6 +16,7 @@ from ..core.timeutil import now as _app_now
 from ..models.kv import Kv
 from ..models.platform import CreatorAccount, PlatformPost, PlatformPostStat
 from ..models.video_review import DouyinPostMetric
+from .creator_service import get_visible_account, visible_accounts
 from .douyin_account_policy import resolve_data_policy
 from .douyin_creator_sync import CredentialError, _charge_requests, _cookie, _trend
 from .platform.budget import BudgetExceeded
@@ -29,7 +30,7 @@ EMPTY_MARKER_KEY = "trend_empty:{post_id}"
 
 def owner_account(db: Session, owner_id: int) -> CreatorAccount | None:
     return (
-        db.query(CreatorAccount)
+        visible_accounts(db)
         .filter_by(creator_id=owner_id, platform="douyin", enabled=True)
         .order_by(CreatorAccount.id)
         .first()
@@ -144,7 +145,7 @@ def _save_trend(db: Session, post: PlatformPost, current: list, similar: list) -
 
 def run_backfill(db: Session, payload: dict, update=None) -> dict:
     """后台任务：逐条补曲线；单条失败不中断，全失败向上抛（任务判 failed）。"""
-    account = db.get(CreatorAccount, int(payload.get("account_id") or 0))
+    account = get_visible_account(db, int(payload.get("account_id") or 0))
     if account is None:
         raise RuntimeError("抖音账号不存在")
     post_ids = [int(value) for value in payload.get("post_ids") or []]

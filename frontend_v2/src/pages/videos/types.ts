@@ -20,6 +20,8 @@ export interface VideoItem {
 }
 
 export interface LatestStat {
+  unknown_fields?: string[]
+  retained_fields?: string[]
   plays?: number | null
   plays_known?: boolean
   plays_source?: string

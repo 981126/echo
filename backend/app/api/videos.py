@@ -14,7 +14,7 @@ from ..config import get_settings
 from ..core.topics import normalize_platforms, normalize_topics
 from ..db import get_db
 from ..services.creator_service import current_creator_id
-from ..services.video_query import visible_videos_query
+from ..services.video_query import get_visible_video, hide_local_video, library_posts, visible_videos_query
 from ..models.platform import PlatformPost
 from ..models.task import BackgroundTask
 from ..models.video import Transcript, Video
@@ -66,7 +66,7 @@ def _media_kind(video) -> str:
 @router.get("/{video_id}/media-meta", response_model=dict)
 def video_media_meta(video_id: int, db: Session = Depends(get_db)):
     """R-096：判断素材是视频还是纯音频（前端决定显示视频播放器还是音频进度轨）。"""
-    video = db.get(Video, video_id)
+    video = get_visible_video(db, video_id)
     if video is None:
         raise HTTPException(status_code=404, detail="素材不存在")
     return {"kind": _media_kind(video), "exists": bool(video.filename and not video.filename.startswith("__cloud__"))}
@@ -100,7 +100,7 @@ def upload_video(file: UploadFile = File(...), db: Session = Depends(get_db)):
 def transcribe_video(video_id: int, force: bool = False, db: Session = Depends(get_db)):
     """R-033：手动触发语音转文字；R-267 起支持 `force=true` 覆盖已有转写（换服务商重转）。"""
     settings = get_settings()
-    video = db.get(Video, video_id)
+    video = get_visible_video(db, video_id)
     if video is None:
         raise HTTPException(status_code=404, detail="视频不存在")
     if not video.filename:
@@ -156,12 +156,12 @@ def list_videos(
 
 @router.get("/{video_id}", response_model=VideoDetailOut)
 def get_video(video_id: int, db: Session = Depends(get_db)):
-    video = db.get(Video, video_id)
+    video = get_visible_video(db, video_id)
     if video is None:
         raise HTTPException(status_code=404, detail="视频不存在")
     out = VideoDetailOut.model_validate(video)
-    out.platform_links = _platform_links(db, video)
     posts = _bound_platform_posts(db, video)
+    out.platform_links = _platform_links(posts)
     if posts:
         # R-225：抽屉平台勾选与卡片同源——从绑定的 PlatformPost 成员推导
         out.platforms = sorted({p.platform for p in posts if p.platform})
@@ -178,30 +178,10 @@ def get_video(video_id: int, db: Session = Depends(get_db)):
     return out
 
 
-def _platform_links(db: Session, video: Video) -> list[PlatformLinkOut]:
+def _platform_links(posts: list[PlatformPost]) -> list[PlatformLinkOut]:
     """素材绑定的平台作品链接（按跨平台 work 聚合，展示三平台链接）。"""
     from ..core.platform_links import build_platform_page_url
 
-    posts: list[PlatformPost] = []
-    seen_ids: set[int] = set()
-    for bound in db.query(PlatformPost).filter(PlatformPost.local_video_id == video.id).all():
-        if bound.id not in seen_ids:
-            posts.append(bound)
-            seen_ids.add(bound.id)
-    if video.work_id:
-        for bound in db.query(PlatformPost).filter(PlatformPost.work_id == video.work_id).all():
-            if bound.id not in seen_ids:
-                posts.append(bound)
-                seen_ids.add(bound.id)
-    if video.platform_post_id and ":" in video.platform_post_id:
-        platform, external_id = video.platform_post_id.split(":", 1)
-        found = (
-            db.query(PlatformPost)
-            .filter(PlatformPost.platform == platform, PlatformPost.platform_post_id == external_id)
-            .first()
-        )
-        if found is not None and found.id not in seen_ids:
-            posts.append(found)
     seen: list[str] = []
     links: list[PlatformLinkOut] = []
     for post in posts:
@@ -223,7 +203,7 @@ def _platform_links(db: Session, video: Video) -> list[PlatformLinkOut]:
 
 @router.patch("/{video_id}", response_model=VideoOut)
 def update_video(video_id: int, payload: VideoUpdate, db: Session = Depends(get_db)):
-    video = db.get(Video, video_id)
+    video = get_visible_video(db, video_id)
     if video is None:
         raise HTTPException(status_code=404, detail="视频不存在")
     data = payload.model_dump(exclude_unset=True)
@@ -271,7 +251,7 @@ def update_video(video_id: int, payload: VideoUpdate, db: Session = Depends(get_
 @router.post("/{video_id}/video", response_model=VideoOut)
 def attach_video(video_id: int, file: UploadFile = File(...), db: Session = Depends(get_db)):
     """给已有素材上传/替换本地视频文件（不自动转写）。落盘名：标题-视频。"""
-    video = db.get(Video, video_id)
+    video = get_visible_video(db, video_id)
     if video is None:
         raise HTTPException(status_code=404, detail="素材不存在")
     suffix = Path(file.filename or "").suffix.lower()
@@ -298,7 +278,7 @@ def attach_video(video_id: int, file: UploadFile = File(...), db: Session = Depe
 @router.delete("/{video_id}/video", response_model=VideoOut)
 def remove_video_file(video_id: int, db: Session = Depends(get_db)):
     """删除素材的本地视频文件（素材记录保留，回到“未上传视频”）。"""
-    video = db.get(Video, video_id)
+    video = get_visible_video(db, video_id)
     if video is None:
         raise HTTPException(status_code=404, detail="素材不存在")
     settings = get_settings()
@@ -316,7 +296,7 @@ def remove_video_file(video_id: int, db: Session = Depends(get_db)):
 
 @router.post("/{video_id}/cover", response_model=VideoOut)
 def upload_cover(video_id: int, file: UploadFile = File(...), db: Session = Depends(get_db)):
-    video = db.get(Video, video_id)
+    video = get_visible_video(db, video_id)
     if video is None:
         raise HTTPException(status_code=404, detail="视频不存在")
     suffix = Path(file.filename or "").suffix.lower()
@@ -349,7 +329,7 @@ def upload_cover(video_id: int, file: UploadFile = File(...), db: Session = Depe
 
 @router.delete("/{video_id}/cover", response_model=VideoOut)
 def delete_cover(video_id: int, db: Session = Depends(get_db)):
-    video = db.get(Video, video_id)
+    video = get_visible_video(db, video_id)
     if video is None:
         raise HTTPException(status_code=404, detail="视频不存在")
     if video.cover_path:
@@ -364,39 +344,14 @@ def delete_cover(video_id: int, db: Session = Depends(get_db)):
 
 
 @router.delete("/{video_id}", response_model=dict)
-def delete_video(video_id: int, db: Session = Depends(get_db)):
-    """删除本地素材（逻辑清理：删除记录/转写/指标，解除云端作品绑定，本地视频文件一并删除）。"""
-    from ..config import get_settings
-    from ..models.draft import Draft
-    from ..models.metrics import MetricsSnapshot
-    from ..models.platform import PlatformPost
-
-    video = db.get(Video, video_id)
-    if video is None:
-        raise HTTPException(status_code=404, detail="素材不存在")
-    if video.filename:
-        try:
-            (get_settings().videos_dir / video.filename).unlink(missing_ok=True)
-        except OSError:
-            pass
-    if video.cover_path:
-        try:
-            (get_settings().covers_dir / video.cover_path).unlink(missing_ok=True)
-        except OSError:
-            pass
-    db.query(PlatformPost).filter(PlatformPost.local_video_id == video_id).update({"local_video_id": None})
-    db.query(Draft).filter(Draft.video_id == video_id).update({"video_id": None})
-    db.query(MetricsSnapshot).filter(MetricsSnapshot.video_id == video_id).delete()
-    if video.transcript:
-        db.delete(video.transcript)
-    db.delete(video)
-    db.commit()
-    return {"ok": True}
+def delete_video(video_id: int, db: Session = Depends(get_db)) -> dict:
+    """仅隐藏本地卡片，文件、转写、统计及草稿关联原样保留。"""
+    return {"ok": True, "hidden": True, "changed": hide_local_video(db, video_id)}
 
 
 @router.post("/{video_id}/confirm-tags", response_model=VideoOut)
 def confirm_tags(video_id: int, payload: TagConfirmIn, db: Session = Depends(get_db)):
-    video = db.get(Video, video_id)
+    video = get_visible_video(db, video_id)
     if video is None:
         raise HTTPException(status_code=404, detail="视频不存在")
     video.tags_confirmed = payload.tags_confirmed
@@ -416,18 +371,15 @@ def _first_platform(video: Video) -> str:
 
 def _bound_platform_posts(db: Session, video: Video) -> list[PlatformPost]:
     """本地素材绑定的平台帖子（local_video_id 或 work 聚合，去重）。"""
-    seen: dict[int, PlatformPost] = {}
-    for p in db.query(PlatformPost).filter(PlatformPost.local_video_id == video.id).all():
-        seen[p.id] = p
+    from sqlalchemy import and_, or_
+
+    bindings = [PlatformPost.local_video_id == video.id]
     if video.work_id:
-        for p in db.query(PlatformPost).filter(PlatformPost.work_id == video.work_id).all():
-            seen[p.id] = p
+        bindings.append(PlatformPost.work_id == video.work_id)
     if video.platform_post_id and ":" in video.platform_post_id:
         platform, ext = video.platform_post_id.split(":", 1)
-        found = db.query(PlatformPost).filter(PlatformPost.platform == platform, PlatformPost.platform_post_id == ext).first()
-        if found is not None:
-            seen[found.id] = found
-    return list(seen.values())
+        bindings.append(and_(PlatformPost.platform == platform, PlatformPost.platform_post_id == ext))
+    return library_posts(db, video.creator_id).filter(or_(*bindings)).all()
 
 
 def _sync_local_to_posts(db: Session, video: Video) -> None:

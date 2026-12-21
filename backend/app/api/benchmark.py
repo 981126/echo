@@ -17,7 +17,7 @@ from ..services.benchmark import (
     resolve_rewrite_source,
     rewrite_worker,
 )
-from ..services.creator_service import get_current_creator
+from ..services.creator_service import get_current_creator, get_visible_creator
 from ..tasks import find_running_task, start_task
 
 router = APIRouter()
@@ -52,7 +52,7 @@ def benchmark_prepare(payload: PrepareIn, db: Session = Depends(get_db)):
     完成后刷新 `/top` 即可（结果已落库）。
     """
     owner = _owner(db)
-    bm = db.get(Creator, payload.benchmark_id)
+    bm = get_visible_creator(db, payload.benchmark_id)
     if bm is None or bm.kind != "benchmark" or bm.parent_id != owner.id:
         raise HTTPException(status_code=404, detail="对标博主不存在")
     tid = find_running_task("benchmark_prepare", {"benchmark_id": bm.id})

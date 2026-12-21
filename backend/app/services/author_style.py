@@ -37,7 +37,7 @@ def benchmark_context_lines(db: Session) -> str:
         return ""
     rows = (
         db.query(Creator)
-        .filter(Creator.kind == "benchmark", Creator.parent_id == creator.id, Creator.note != "")
+        .filter(Creator.kind == "benchmark", Creator.parent_id == creator.id, Creator.deleted_at.is_(None), Creator.note != "")
         .all()
     )
     return "\n".join(f"- 对标「{c.name}」：{c.note}" for c in rows)

@@ -40,6 +40,7 @@ class ProfileData:
     posts_total: int = 0
     following: int = 0
     raw: dict[str, Any] = field(default_factory=dict)
+    unknown_fields: tuple[str, ...] = ()
 
 
 @dataclass

@@ -13,14 +13,18 @@ import time
 from typing import Callable
 
 from fastapi import HTTPException
-from sqlalchemy import func
+from sqlalchemy import Text, func, or_
+from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.orm import Session, load_only
 
+from ..core.timeutil import now
 from ..core.platform_links import build_platform_page_url_from_data, parse_raw
 from ..models.platform import Creator, CreatorAccount, PlatformPost, PlatformPostStat
 from ..models.video import Video
 from ..models.work import Work
+from .creator_service import visible_accounts, visible_creators
 from .text_tags import strip_hashtags
+from .video_query import library_posts
 
 _SPACE_RE = re.compile(r"\\s+")
 _TAG_RE = re.compile(r"[#＃][^\\s#＃，,。！？!?]*")
@@ -139,57 +143,32 @@ def cards_version(db: Session, creator_id: int | None) -> tuple:
       同日统计原地更新精确失效，且不再任一 creator 新统计就全局失效；
     - `creator_id` 为空时按全量口径（与 `build_cards`/`list_works` 的「无当前博主」行为一致）。
     """
+    posts = library_posts(db, creator_id)
+    videos = db.query(Video).filter(
+        Video.library_hidden_at.is_(None),
+        or_(Video.creator_id.is_(None), Video.creator_id.in_(visible_creators(db).with_entities(Creator.id))),
+    )
+    works = db.query(Work)
+    accounts = visible_accounts(db).join(Creator).filter(CreatorAccount.enabled.is_(True))
     if creator_id:
-        posts_count, posts_max_id, posts_updated = (
-            db.query(
-                func.count(PlatformPost.id),
-                func.max(PlatformPost.id),
-                func.max(PlatformPost.updated_at),
-            )
-            .join(CreatorAccount, CreatorAccount.id == PlatformPost.account_id)
-            .filter(CreatorAccount.creator_id == creator_id, CreatorAccount.enabled.is_(True))
-            .one()
-        )
-        videos_count, videos_max_id, videos_created, videos_updated = (
-            db.query(
-                func.count(Video.id),
-                func.max(Video.id),
-                func.max(Video.created_at),
-                func.max(Video.updated_at),
-            )
-            .filter(Video.creator_id == creator_id)
-            .one()
-        )
-        works_count, works_updated = (
-            db.query(func.count(Work.id), func.max(Work.updated_at))
-            .filter(Work.creator_id == creator_id)
-            .one()
-        )
-        stats_count, stats_updated = (
-            db.query(func.count(PlatformPostStat.id), func.max(PlatformPostStat.updated_at))
-            .join(PlatformPost, PlatformPost.id == PlatformPostStat.post_id)
-            .join(CreatorAccount, CreatorAccount.id == PlatformPost.account_id)
-            .filter(CreatorAccount.creator_id == creator_id, CreatorAccount.enabled.is_(True))
-            .one()
-        )
-    else:
-        posts_count, posts_max_id, posts_updated = db.query(
-            func.count(PlatformPost.id),
-            func.max(PlatformPost.id),
-            func.max(PlatformPost.updated_at),
-        ).one()
-        videos_count, videos_max_id, videos_created, videos_updated = db.query(
-            func.count(Video.id),
-            func.max(Video.id),
-            func.max(Video.created_at),
-            func.max(Video.updated_at),
-        ).one()
-        works_count, works_updated = db.query(
-            func.count(Work.id), func.max(Work.updated_at)
-        ).one()
-        stats_count, stats_updated = db.query(
-            func.count(PlatformPostStat.id), func.max(PlatformPostStat.updated_at)
-        ).one()
+        accounts = accounts.filter(CreatorAccount.creator_id == creator_id)
+        videos = videos.filter(Video.creator_id == creator_id)
+        works = works.filter(Work.creator_id == creator_id)
+    # 复用原作品时条数和更新时间可能完全相同，账号范围与恢复后改名也要立即生效。
+    identity = func.json_build_array(CreatorAccount.id, CreatorAccount.nickname, Creator.id, Creator.kind, Creator.name)
+    scope = accounts.with_entities(func.json_agg(aggregate_order_by(identity, CreatorAccount.id)).cast(Text)).scalar_subquery()
+    posts_count, posts_max_id, posts_updated, account_version = posts.with_entities(
+        func.count(PlatformPost.id), func.max(PlatformPost.id), func.max(PlatformPost.updated_at), scope
+    ).one()
+    videos_count, videos_max_id, videos_created, videos_updated = videos.with_entities(
+        func.count(Video.id), func.max(Video.id), func.max(Video.created_at), func.max(Video.updated_at)
+    ).one()
+    works_count, works_updated = works.with_entities(func.count(Work.id), func.max(Work.updated_at)).one()
+    stats_count, stats_updated = (
+        db.query(func.count(PlatformPostStat.id), func.max(PlatformPostStat.updated_at))
+        .filter(PlatformPostStat.post_id.in_(posts.with_entities(PlatformPost.id)))
+        .one()
+    )
     return (
         creator_id or 0,
         int(posts_count or 0),
@@ -203,6 +182,7 @@ def cards_version(db: Session, creator_id: int | None) -> tuple:
         works_updated,
         int(stats_count or 0),
         stats_updated,
+        account_version,
     )
 
 
@@ -264,6 +244,12 @@ def cached_cards(
             event.set()
 
 
+def stat_field_states(stat: PlatformPostStat) -> dict[str, list[str]]:
+    """旧快照没有逐字段状态，保留原有的平台来源判断。"""
+    extra = parse_raw(getattr(stat, "extra", None) or "")
+    return {key: extra[key] for key in ("unknown_fields", "retained_fields") if isinstance(extra.get(key), list)}
+
+
 def post_item(db: Session, p: PlatformPost, account=None, stat=None, creator=None) -> dict:
     """平台作品统一序列化（works/platform 共用，R-061 收敛）。
 
@@ -310,6 +296,7 @@ def post_item(db: Session, p: PlatformPost, account=None, stat=None, creator=Non
             "shares": stat.shares,
             "comments": stat.comments,
             "extra": getattr(stat, "extra", None),
+            **stat_field_states(stat),
         }
         if stat
         else None,
@@ -317,17 +304,51 @@ def post_item(db: Session, p: PlatformPost, account=None, stat=None, creator=Non
     }
 
 
+def posts_creator_id(db: Session, posts: list[PlatformPost]) -> int:
+    """从作品的原账号确定归属，避免浏览对标素材时误用当前主博主。"""
+    accounts = {p.account_id for p in posts}
+    creators = {cid for (cid,) in db.query(CreatorAccount.creator_id).filter(CreatorAccount.id.in_(accounts))}
+    if len(creators) != 1:
+        raise HTTPException(status_code=409, detail="合并成员归属不一致，请刷新后重试")
+    return creators.pop()
+
+
+def hide_cloud_item(db: Session, item_id: int, kind: str) -> int:
+    """对同一次删除的整组成员只写隐藏时间，避免破坏依赖作品的历史数据。"""
+    query = db.query(PlatformPost)
+    if kind == "work":
+        work = db.get(Work, item_id, with_for_update=True)
+        if work is None:
+            raise HTTPException(status_code=404, detail="作品不存在")
+        query = query.filter(PlatformPost.work_id == item_id)
+    else:
+        work = None
+        query = query.filter(PlatformPost.id == item_id)
+    posts = query.order_by(PlatformPost.id).with_for_update().all()
+    if not posts:
+        raise HTTPException(status_code=404, detail="云端素材不存在")
+    pending = [post for post in posts if post.library_hidden_at is None]
+    if not pending:
+        return 0
+    if not work and posts[0].work_id is not None:
+        raise HTTPException(status_code=409, detail="作品已合并，请刷新后重试")
+    creator_id = posts_creator_id(db, posts)
+    if work and work.creator_id and work.creator_id != creator_id:
+        raise HTTPException(status_code=409, detail="合并成员归属不一致，请刷新后重试")
+    if not library_posts(db).filter(PlatformPost.id.in_([p.id for p in pending])).first():
+        raise HTTPException(status_code=404, detail="云端素材已不可见")
+    hidden_at = now()
+    for post in pending:
+        post.library_hidden_at = hidden_at
+    db.commit()
+    return len(pending)
+
+
 def auto_merge_creator(db: Session, creator_id: int) -> int:
     """自动合并：同创作者 + 规范化标题相同 → 同一 work。返回新建 work 数。"""
-    accounts = (
-        db.query(CreatorAccount).filter(CreatorAccount.creator_id == creator_id).all()
-    )
-    if not accounts:
-        return 0
-    acc_ids = [a.id for a in accounts]
     posts = (
-        db.query(PlatformPost)
-        .filter(PlatformPost.account_id.in_(acc_ids), PlatformPost.title != "")
+        library_posts(db, creator_id)
+        .filter(PlatformPost.title != "")
         .order_by(PlatformPost.id)
         .all()
     )
@@ -376,9 +397,9 @@ def merge_manual(db: Session, platform_post_ids: list[int], creator_id: int | No
     ids = [int(x) for x in (platform_post_ids or []) if x]
     if len(ids) < 2:
         raise HTTPException(status_code=400, detail="至少选择 2 条才能合并为同一作品")
-    posts = db.query(PlatformPost).filter(PlatformPost.id.in_(ids)).all()
+    posts = library_posts(db).filter(PlatformPost.id.in_(ids)).order_by(PlatformPost.id).with_for_update().all()
     if len(posts) != len(ids):
-        raise HTTPException(status_code=400, detail="部分素材不存在")
+        raise HTTPException(status_code=409, detail="部分素材已不可见，请刷新后重试")
     cids = set()
     for p in posts:
         acc = db.get(CreatorAccount, p.account_id)
@@ -421,11 +442,13 @@ def merge_manual(db: Session, platform_post_ids: list[int], creator_id: int | No
 
 def split_work(db: Session, work_id: int, keep_ids: list[int] | None = None) -> dict:
     """拆分作品：未指定的成员移出该 work；全部移出后删除空 work。"""
-    work = db.get(Work, work_id)
+    work = db.get(Work, work_id, with_for_update=True)
     if work is None:
         raise HTTPException(status_code=404, detail="作品不存在")
     keep = set(int(x) for x in (keep_ids or []))
-    members = db.query(PlatformPost).filter(PlatformPost.work_id == work_id).all()
+    members = db.query(PlatformPost).filter(PlatformPost.work_id == work_id).order_by(PlatformPost.id).with_for_update().all()
+    if len(members) != library_posts(db).filter(PlatformPost.work_id == work_id).count():
+        raise HTTPException(status_code=409, detail="合并作品包含已隐藏成员，请刷新后重试")
     touched_videos: set[int] = {p.local_video_id for p in members if p.local_video_id}
     for p in members:
         if p.id not in keep:
@@ -464,10 +487,7 @@ def list_works(db: Session, creator_id: int | None = None) -> list[dict]:
 
 def _list_works(db: Session, creator_id: int | None = None) -> list[dict]:
     """全量构建作品列表（缓存未命中时执行）。"""
-    q = db.query(PlatformPost).options(_LIST_POST_FIELDS)
-    if creator_id:
-        acc_ids = [a.id for a in db.query(CreatorAccount).filter(CreatorAccount.creator_id == creator_id, CreatorAccount.enabled.is_(True)).all()]
-        q = q.filter(PlatformPost.account_id.in_(acc_ids)) if acc_ids else q.filter(PlatformPost.id < 0)
+    q = library_posts(db, creator_id).options(_LIST_POST_FIELDS)
     posts = q.order_by(PlatformPost.publish_time.desc().nullslast(), PlatformPost.id.desc()).all()
 
     work_map: dict[int, list[PlatformPost]] = {}
@@ -531,7 +551,7 @@ def work_item_for_post(db: Session, post_id: int) -> dict | None:
     work 的成员（或单帖）并复用账号/创作者/最新统计批量 map。成员过滤口径与
     `_list_works` 完全一致（同 creator + enabled 账号），work 行缺失/禁用账号 → None。
     """
-    post = db.get(PlatformPost, post_id)
+    post = library_posts(db).filter(PlatformPost.id == post_id).first()
     if post is None or not post.account_id:
         return None
     acc = db.get(CreatorAccount, post.account_id)
@@ -542,7 +562,7 @@ def work_item_for_post(db: Session, post_id: int) -> dict | None:
         if work is None:
             return None
         candidates = (
-            db.query(PlatformPost)
+            library_posts(db, acc.creator_id)
             .options(_LIST_POST_FIELDS)
             .filter(PlatformPost.work_id == post.work_id)
             .order_by(PlatformPost.publish_time.desc().nullslast(), PlatformPost.id.desc())

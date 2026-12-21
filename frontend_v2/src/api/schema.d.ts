@@ -97,7 +97,7 @@ export interface paths {
         post?: never;
         /**
          * Delete Video
-         * @description 删除本地素材（逻辑清理：删除记录/转写/指标，解除云端作品绑定，本地视频文件一并删除）。
+         * @description 仅隐藏本地卡片，文件、转写、统计及草稿关联原样保留。
          */
         delete: operations["delete_video_api_videos__video_id__delete"];
         options?: never;
@@ -1755,6 +1755,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/creators/parse-link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Parse Account Link */
+        post: operations["parse_account_link_api_creators_parse_link_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/creators/{creator_id}/benchmark": {
         parameters: {
             query?: never;
@@ -1806,7 +1823,7 @@ export interface paths {
          * @description R-036：编辑页按平台填写链接 → 解析并绑定各平台作品（支持三平台）。
          *
          *     每个非空链接解析后：若平台作品表已有该作品则直接绑定（local_video_id），
-         *     否则在当前主博主的该平台账号下创建占位作品再绑定。
+         *     否则在素材原博主的该平台账号下创建占位作品再绑定。
          */
         post: operations["bind_video_links_api_platform_videos__video_id__bind_links_post"];
         delete?: never;
@@ -1889,7 +1906,7 @@ export interface paths {
         put?: never;
         /**
          * Post To Material
-         * @description 把云端作品转为本地素材（归属当前主博主；mock 阶段无视频文件，可后补上传）。
+         * @description 把云端作品转为原博主的本地素材（无视频文件时可后补上传）。
          */
         post: operations["post_to_material_api_platform_posts__post_id__to_material_post"];
         delete?: never;
@@ -2247,7 +2264,7 @@ export interface paths {
         post?: never;
         /**
          * Delete Item
-         * @description 删除云端素材：kind=work 删整个合并作品及其平台记录；kind=post 只删单条。
+         * @description 仅从素材库隐藏平台作品或整张合并卡，保留所有成员和引用。
          */
         delete: operations["delete_item_api_works__item_id__delete"];
         options?: never;
@@ -2792,6 +2809,120 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** AccountCreateIn */
+        AccountCreateIn: {
+            /** Platform */
+            platform: string;
+            /**
+             * Nickname
+             * @default
+             */
+            nickname: string;
+            /**
+             * Home Link
+             * @default
+             */
+            home_link: string;
+            /**
+             * Platform User Id
+             * @default
+             */
+            platform_user_id: string;
+            /** Extra Config */
+            extra_config?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Sync Frequency
+             * @default daily
+             */
+            sync_frequency: string;
+            douyin_credential?: components["schemas"]["DouyinCredentialIn"] | null;
+        };
+        /** AccountCreated */
+        AccountCreated: {
+            /** Id */
+            id: number;
+            /** Extra Config */
+            extra_config?: {
+                [key: string]: unknown;
+            };
+            /** Creator Id */
+            creator_id: number;
+            /** Platform */
+            platform: string;
+            /**
+             * Nickname
+             * @default
+             */
+            nickname: string;
+            /**
+             * Home Link
+             * @default
+             */
+            home_link: string;
+            /**
+             * Platform User Id
+             * @default
+             */
+            platform_user_id: string;
+            /**
+             * Avatar Path
+             * @default
+             */
+            avatar_path: string;
+            /**
+             * Avatar Url
+             * @default
+             */
+            avatar_url: string;
+            /** Avatar */
+            avatar?: string | null;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Sync Frequency
+             * @default daily
+             */
+            sync_frequency: string;
+            /** Last Sync At */
+            last_sync_at?: string | null;
+            /**
+             * Sync Status
+             * @default idle
+             */
+            sync_status: string;
+            /**
+             * Sync Message
+             * @default
+             */
+            sync_message: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Restored
+             * @default false
+             */
+            restored: boolean;
+            /** Sync Task Id */
+            sync_task_id?: number | null;
+            /**
+             * Sync Warning
+             * @default
+             */
+            sync_warning: string;
+        };
         /** AccountEnabledIn */
         AccountEnabledIn: {
             /** Enabled */
@@ -3046,6 +3177,67 @@ export interface components {
         ConversationUpdate: {
             /** Title */
             title: string;
+        };
+        /** CreatorCreateIn */
+        CreatorCreateIn: {
+            /**
+             * Kind
+             * @default owner
+             */
+            kind: string;
+            /** Parent Id */
+            parent_id?: number | null;
+            /**
+             * Name
+             * @default
+             */
+            name: string;
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+            account?: components["schemas"]["AccountCreateIn"] | null;
+        };
+        /** CreatorCreated */
+        CreatorCreated: {
+            /** Id */
+            id: number;
+            /** Kind */
+            kind: string;
+            /** Parent Id */
+            parent_id?: number | null;
+            /** Name */
+            name: string;
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+            /**
+             * Is Current
+             * @default false
+             */
+            is_current: boolean;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Account Id */
+            account_id?: number | null;
+            /**
+             * Restored
+             * @default false
+             */
+            restored: boolean;
+            /** Sync Task Id */
+            sync_task_id?: number | null;
+            /**
+             * Sync Warning
+             * @default
+             */
+            sync_warning: string;
         };
         /** CreatorIn */
         CreatorIn: {
@@ -3363,6 +3555,31 @@ export interface components {
              * @default
              */
             direction_note: string;
+        };
+        /** LinkParseIn */
+        LinkParseIn: {
+            /**
+             * Platform
+             * @default
+             */
+            platform: string;
+            /**
+             * Home Link
+             * @default
+             */
+            home_link: string;
+        };
+        /** LinkParseOut */
+        LinkParseOut: {
+            /** Platform */
+            platform: string;
+            /** Platform User Id */
+            platform_user_id: string;
+            /**
+             * Nickname
+             * @default
+             */
+            nickname: string;
         };
         /** MergeIn */
         MergeIn: {
@@ -3798,6 +4015,13 @@ export interface components {
         };
         /** SyncRequest */
         SyncRequest: {
+            /** Retry Task Id */
+            retry_task_id?: number | null;
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
             /**
              * Scope
              * @default daily
@@ -7473,7 +7697,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["CreatorIn"];
+                "application/json": components["schemas"]["CreatorCreateIn"];
             };
         };
         responses: {
@@ -7483,7 +7707,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CreatorOut"];
+                    "application/json": components["schemas"]["CreatorCreated"];
                 };
             };
             /** @description Validation Error */
@@ -7683,7 +7907,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["AccountIn"];
+                "application/json": components["schemas"]["AccountCreateIn"];
             };
         };
         responses: {
@@ -7693,7 +7917,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["AccountOut"];
+                    "application/json": components["schemas"]["AccountCreated"];
                 };
             };
             /** @description Validation Error */
@@ -7842,6 +8066,41 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    parse_account_link_api_creators_parse_link_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-access-token"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LinkParseIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinkParseOut"];
                 };
             };
             /** @description Validation Error */
@@ -8757,7 +9016,7 @@ export interface operations {
     delete_item_api_works__item_id__delete: {
         parameters: {
             query?: {
-                kind?: string;
+                kind?: "work" | "post";
             };
             header?: {
                 "x-access-token"?: string;

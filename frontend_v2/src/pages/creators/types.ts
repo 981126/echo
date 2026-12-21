@@ -21,6 +21,8 @@ export interface AccountMeta {
   avatar_url?: string
   enabled: boolean
   sync_frequency: string
+  unknown_fields?: string[]
+  retained_fields?: string[]
   followers: number
   likes_total: number
   posts_total: number
@@ -48,6 +50,7 @@ export interface CreatorMeta {
 export interface SyncJob {
   id: number
   job_type: string
+  stats?: { task_id?: number; partial?: number; failed?: number }
   scope: string
   status: string
   message: string
@@ -80,10 +83,16 @@ export interface PlatformPostItem {
   page_url?: string
   local_video_id?: number | null
   latest_stat?: {
+    unknown_fields?: string[]
+    retained_fields?: string[]
     plays?: number | null
     likes?: number | null
     favorites?: number | null
     shares?: number | null
     comments?: number | null
   } | null
+}
+
+export function restoreNeedsRetry(job: SyncJob): boolean {
+  return job.job_type === 'restore' && (job.status === 'failed' || !!job.stats?.failed || !!job.stats?.partial)
 }

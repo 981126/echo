@@ -135,7 +135,7 @@ def _comment_rows(db: Session, cid: int, *, ids: set[int] | None = None, day: st
              .join(Creator, Creator.id == TopicIdea.creator_id)
              .outerjoin(PlatformPost, PlatformPost.id == TopicIdea.post_id)
              .outerjoin(CreatorAccount, CreatorAccount.id == PlatformPost.account_id)
-             .filter(TopicIdea.source == "comment",
+             .filter(TopicIdea.source == "comment", Creator.deleted_at.is_(None), CreatorAccount.deleted_at.is_(None),
                      ((Creator.id == cid) & (Creator.kind == "owner")) |
                      ((Creator.kind == "benchmark") & (Creator.parent_id == cid))))
     if ids is not None:

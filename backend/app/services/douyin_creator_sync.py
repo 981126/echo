@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 from ..config import get_settings
 from ..core.log import get_logger
 from ..core.pipeline import today_key
+from ..core.platform_links import parse_raw
 from ..core.timeutil import now as _app_now
 from ..models.kv import Kv
 from ..models.platform import Creator, CreatorAccount, PlatformPost, PlatformPostStat
@@ -36,6 +37,9 @@ from .douyin_account_policy import (
     normalize_status,
     resolve_data_policy,
 )
+from .creator_service import get_current_creator, get_visible_account, get_visible_creator, visible_accounts
+from .platform.base import PostData
+from .platform.readings import count_value, public_stats
 from .platform.budget import _charge
 from .platform.tikhub import TikHubBusinessError, TikHubClient, TikHubError, make_client
 from .text_tags import extract_hashtags
@@ -367,6 +371,20 @@ def _duration_seconds(item: dict) -> int | None:
     return round(value / 1000) if value > 1000 else value
 
 
+def creator_readings(item: dict) -> dict:
+    """保留创作者中心真实的 0，不把空字段转成 0。"""
+    metrics = item.get("metrics") or {}
+    aliases = {
+        "plays": {"view_count", "play_count", "plays"},
+        "likes": {"like_count", "digg_count", "likes"},
+        "comments": {"comment_count", "comments"},
+        "favorites": {"favorite_count", "collect_count", "favorites"},
+        "shares": {"share_count", "shares"},
+    }
+    return {key: value for key, names in aliases.items()
+            if (value := count_value(_metric(metrics, names))) is not None}
+
+
 def stats_from_item(item: dict) -> dict:
     """把创作者接口单条作品映射成标准统计 dict（平台同步/素材库/复盘共用）。"""
     raw_metrics = item.get("metrics")
@@ -379,11 +397,8 @@ def stats_from_item(item: dict) -> dict:
     profile = _int_metric(metrics, {"homepage_visit_count", "profile_visits", "profile_visit_count"})
     follower = _int_metric(metrics, {"subscribe_count", "follower_gain", "fans_increment"})
     return {
-        "plays": int(_metric(metrics, {"view_count", "play_count", "plays"}) or 0),
-        "likes": int(_metric(metrics, {"like_count", "digg_count", "likes"}) or 0),
-        "comments": int(_metric(metrics, {"comment_count", "comments"}) or 0),
-        "favorites": int(_metric(metrics, {"favorite_count", "collect_count", "favorites"}) or 0),
-        "shares": int(_metric(metrics, {"share_count", "shares"}) or 0),
+        "plays": 0, "likes": 0, "comments": 0, "favorites": 0, "shares": 0,
+        **creator_readings(item),
         "source": "tikhub_creator",
         "extra": {
             "source": "douyin_creator_v2",
@@ -434,11 +449,9 @@ def _apply_item_metrics(db: Session, post: PlatformPost, item: dict) -> tuple[Do
     if public is None:
         public = PlatformPostStat(post_id=post.id, stat_date=today, source="tikhub_creator")
         db.add(public)
-    public.plays = int(stats["plays"])
-    public.likes = int(stats["likes"])
-    public.comments = int(stats["comments"])
-    public.shares = int(stats["shares"])
-    public.favorites = int(stats["favorites"])
+    readings = creator_readings(item)
+    for key, value in readings.items():
+        setattr(public, key, value)
     public.source = "tikhub_creator"
     try:
         extra = json.loads(public.extra or "{}")
@@ -446,6 +459,9 @@ def _apply_item_metrics(db: Session, post: PlatformPost, item: dict) -> tuple[Do
         extra = {}
     if not isinstance(extra, dict):
         extra = {}
+    for key in ("unknown_fields", "retained_fields"):
+        if key in extra:
+            extra[key] = [field for field in extra[key] if field not in readings]
     if stats["extra"].get("duration_seconds") is not None:
         extra["duration_seconds"] = stats["extra"]["duration_seconds"]
     extra["creator_metrics"] = {
@@ -473,6 +489,8 @@ def sync_post_creator_data(
     R-244：`with_audience=True` 时额外拉观众画像与受众兴趣/热词（+2 次请求），
     落库到 `douyin_post_metrics.audience_portrait / audience_others`，供数据看板「观众分析」。
     """
+    if account.id != post.account_id or get_visible_account(db, account.id) is None:
+        raise CredentialError("平台账号不存在或作品归属不符")
     policy = resolve_data_policy(db, account)
     if policy.is_blocked:
         raise CredentialError(policy.reason)
@@ -531,6 +549,8 @@ def creator_stats_for_post(
     db: Session, account: CreatorAccount, post: PlatformPost, client: TikHubClient | None = None
 ) -> dict:
     """素材库/单帖同步用的轻量创作者取数：只调 overview（1 次请求），不取流量/趋势。"""
+    if account.id != post.account_id or get_visible_account(db, account.id) is None:
+        raise CredentialError("平台账号不存在或作品归属不符")
     policy = resolve_data_policy(db, account)
     if policy.is_blocked:
         raise CredentialError(policy.reason)
@@ -584,6 +604,28 @@ def _creator_item_publish(item: dict) -> datetime | None:
         return datetime.fromtimestamp(int(float(value)))
     except (OverflowError, OSError, ValueError):
         return None
+
+
+def restore_creator_page(
+    db: Session, account: CreatorAccount, client: TikHubClient, cursor: str
+) -> tuple[list[PostData], str]:
+    """恢复时按创作者中心的时间游标取一页，截断和去重由恢复任务统一处理。"""
+    end = int(cursor) if cursor else int(_app_now().timestamp() * 1000)
+    start = end - 90 * 86400 * 1000
+    raw = client.fetch_douyin_creator_item_list(
+        cookie=_cookie(db, account.id, client), start_time=start, end_time=end, count=100,
+    )
+    data = _data(raw)
+    items = []
+    for item in _items(raw):
+        desc = str(item.get("description") or "")
+        items.append(PostData(
+            platform_post_id=_creator_item_id(item), title=desc, desc=desc,
+            cover_url=_creator_item_cover(item), publish_time=_creator_item_publish(item),
+            stats={**creator_readings(item), "source": "tikhub_creator"}, raw=item,
+        ))
+    nxt = int(_number(data.get("max_cursor")) or 0) if isinstance(data, dict) and data.get("has_more") else 0
+    return items, str(nxt) if 0 < nxt < end else ""
 
 
 def _iter_creator_items(
@@ -705,6 +747,8 @@ def fetch_creator_post_data(
 
 def sync_account_creator_data(db: Session, account: CreatorAccount, limit: int = 30) -> dict:
     """账号级创作者指标同步（每日保鲜）：只同步最近 limit 条已有作品，不新建平台作品。"""
+    if get_visible_account(db, account.id) is None or not account.enabled:
+        return {"synced": 0, "skipped": "disabled", "errors": [], "total": 0, "complete": False}
     policy = resolve_data_policy(db, account)
     if policy.is_blocked:
         raise CredentialError(policy.reason)
@@ -730,6 +774,8 @@ def sync_account_creator_data(db: Session, account: CreatorAccount, limit: int =
                     errors.append(f"{post.title[:30]}：{str(exc)[:100]}")
             return {"synced": synced, "errors": errors, "total": len(posts)}
         items = fetch_creator_items(db, account, full=False, recent_days=120, max_requests=2, client=client)
+        if get_visible_account(db, account.id) is None:
+            return {"synced": 0, "skipped": "deleted", "errors": [], "total": 0}
         index = {_creator_item_id(item): item for item in items if _creator_item_id(item)}
         for post in posts:
             item = index.get(str(post.platform_post_id))
@@ -774,6 +820,8 @@ def _mark_backfill_done(db: Session, account_id: int) -> None:
 
 def backfill_account_creator_data(db: Session, account: CreatorAccount, max_requests: int = 60) -> dict:
     """首次历史回填：把账号全部抖音作品的当天统计补齐；跑完写幂等标记。"""
+    if get_visible_account(db, account.id) is None or not account.enabled:
+        return {"synced": 0, "skipped": "disabled", "errors": [], "total": 0, "complete": False}
     policy = resolve_data_policy(db, account)
     if policy.is_blocked:
         raise CredentialError(policy.reason)
@@ -783,6 +831,8 @@ def backfill_account_creator_data(db: Session, account: CreatorAccount, max_requ
     items, exhausted, _requests = fetch_creator_items(
         db, account, full=True, max_requests=max_requests, client=client, return_meta=True
     )
+    if get_visible_account(db, account.id) is None:
+        return {"synced": 0, "skipped": "deleted", "errors": [], "total": 0, "complete": False}
     posts = db.query(PlatformPost).filter_by(account_id=account.id, platform="douyin").all()
     index = {str(post.platform_post_id): post for post in posts}
     synced = 0
@@ -806,8 +856,8 @@ def backfill_account_creator_data(db: Session, account: CreatorAccount, max_requ
 
 
 def backfill_creator_worker(db: Session, payload: dict, update=None) -> dict:
-    account = db.get(CreatorAccount, int(payload.get("account_id") or 0))
-    if account is None:
+    account = get_visible_account(db, int(payload.get("account_id") or 0))
+    if account is None or not account.enabled or (payload.get("owner_id") and payload["owner_id"] != account.creator_id):
         raise LookupError("账号不存在")
     if update:
         update(10, "检查账号创作者数据")
@@ -873,10 +923,9 @@ def backfill_peer_plays(
         return {"updated": 0, "requests": 0, "remaining": 0, "reused": False, "warnings": []}
     cutoff = _app_now() - timedelta(days=days) if days > 0 else None
     accounts = (
-        db.query(CreatorAccount)
+        visible_accounts(db)
         .join(Creator, CreatorAccount.creator_id == Creator.id)
         .filter(Creator.parent_id == owner.id, Creator.kind == "benchmark", CreatorAccount.platform == "douyin", CreatorAccount.enabled.is_(True))
-        .all()
     )
     today = today_key()
     now = _app_now()
@@ -974,7 +1023,8 @@ def backfill_peer_plays(
     else:
         by_index = {}
     try:
-        # 网络结果回主线程统一写库（减少事务次数、避免跨线程 Session）
+        # 请求期间可能删除账号，回写前一次性重查仍可用的原归属。
+        active_ids = {row[0] for row in accounts.with_entities(CreatorAccount.id)}
         for index, batch in enumerate(batches):
             res = by_index.get(index) or {"raw": None, "attempts": 0, "warning": ""}
             requests += int(res.get("attempts") or 0)
@@ -985,6 +1035,8 @@ def backfill_peer_plays(
                 continue
             stats = _stats_by_aweme(raw)
             for post in batch:
+                if post.account_id not in active_ids:
+                    continue
                 stats_item = stats.get(str(post.platform_post_id))
                 if not stats_item:
                     continue
@@ -998,22 +1050,19 @@ def backfill_peer_plays(
                 if stat_row is None:
                     stat_row = PlatformPostStat(post_id=post.id, stat_date=today, source="tikhub_statistics")
                     db.add(stat_row)
-                plays = int(_number(stats_item.get("play_count")) or 0)
-                if plays > 0:
-                    stat_row.plays = plays
-                if not stat_row.likes:
-                    stat_row.likes = int(_number(stats_item.get("digg_count")) or 0)
-                if not stat_row.comments:
-                    stat_row.comments = int(_number(stats_item.get("comment_count")) or 0)
-                if not stat_row.shares:
-                    stat_row.shares = int(_number(stats_item.get("share_count")) or 0)
-                downloads = int(_number(stats_item.get("download_count")) or 0)
-                if downloads > 0:
-                    try:
-                        extra = json.loads(stat_row.extra or "{}")
-                    except (TypeError, ValueError):
-                        extra = {}
+                readings = public_stats("douyin", stats_item, statistics=True)
+                filled = {k for k in ("plays", "likes", "comments", "shares")
+                          if not getattr(stat_row, k) and k in readings}
+                for field in filled:
+                    setattr(stat_row, field, readings[field])
+                downloads = count_value(stats_item.get("download_count"))
+                extra = parse_raw(stat_row.extra)
+                for key in ("unknown_fields", "retained_fields"):
+                    if key in extra:
+                        extra[key] = [k for k in extra[key] if k not in filled]
+                if downloads:
                     extra["downloads"] = downloads
+                if extra:
                     stat_row.extra = json.dumps(extra, ensure_ascii=False)
                 updated += 1
         db.commit()
@@ -1041,10 +1090,8 @@ def peer_plays_worker(db: Session, payload: dict, update=None) -> dict:
     失败只影响本任务，不改变日更任务状态；`_peer_plays_fresh` 6 小时复用语义不变。
     """
     owner_id = int((payload or {}).get("owner_id") or 0)
-    owner = db.get(Creator, owner_id) if owner_id else None
-    if owner is None:
-        owner = db.query(Creator).filter(Creator.kind == "owner", Creator.is_current.is_(True)).first()
-    if owner is None:
+    owner = get_visible_creator(db, owner_id) if owner_id else get_current_creator(db)
+    if owner is None or owner.kind != "owner":
         raise ValueError("请先创建并切换到主博主")
     concurrency = max(1, min(3, int((payload or {}).get("concurrency") or 3)))
     settings = get_settings()

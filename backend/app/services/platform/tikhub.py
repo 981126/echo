@@ -28,6 +28,7 @@ from ...core.log import get_logger
 from ...core.timeutil import now as _app_now
 from ..text_tags import extract_hashtags
 from .base import CommentData, PostData, ProfileData  # noqa: E402,F401
+from .readings import PROFILE_FIELDS, count_value, public_stats
 from .link_utils import parse_link, parse_post_id  # noqa: F401  re-export：保持旧导入路径
 
 log = get_logger("tikhub")
@@ -844,51 +845,33 @@ class TikHubClient:
     def _real_profile(self, platform: str, user_id: str) -> ProfileData:
         if platform == "douyin":
             data = self._get("/douyin/app/v3/handler_user_profile", {"sec_user_id": user_id})
-            user = ((data.get("data") or {}).get("user") or {})
+            user = (data.get("data") or {}).get("user") or {}
             avatar = ((user.get("avatar_thumb") or {}).get("url_list") or [""])[0]
-            return ProfileData(
-                nickname=user.get("nickname", ""),
-                avatar_url=avatar or "",
-                followers=int(user.get("follower_count") or 0),
-                likes_total=int(user.get("total_favorited") or 0),
-                posts_total=int(user.get("aweme_count") or 0),
-                following=int(user.get("following_count") or 0),
-                raw=data,
-            )
-        if platform == "xiaohongshu":
+            values = [user.get(k) for k in ("follower_count", "total_favorited", "aweme_count", "following_count")]
+        elif platform == "xiaohongshu":
             data = self._get("/xiaohongshu/app_v2/get_user_info", {"user_id": user_id})
-            d = ((data.get("data") or {}).get("data")) or {}
-            posted = ((d.get("note_num_stat") or {}).get("posted")) or 0
-            return ProfileData(
-                nickname=d.get("nickname", ""),
-                avatar_url="",  # 小红书该接口不返回头像，保持空圆框
-                followers=int(d.get("fans") or 0),
-                likes_total=int(d.get("liked") or 0),
-                posts_total=int(posted or 0),
-                following=0,
-                raw=data,
-            )
-        # bilibili：app 用户卡片（name/fans/face）
-        data = self._get("/bilibili/app/fetch_user_info", {"user_id": user_id})
-        inner = ((data.get("data") or {}).get("data")) or {}
-        card = inner.get("card") or {}
-        archive_count = ((inner.get("archive") or {}).get("count")) or 0
-        def _num(v):
-            if isinstance(v, dict):
-                v = v.get("count") or v.get("total") or 0
-            try:
-                return int(v or 0)
-            except (TypeError, ValueError):
-                return 0
-
+            user = (data.get("data") or {}).get("data") or {}
+            avatar = ""
+            values = [user.get("fans"), user.get("liked"), (user.get("note_num_stat") or {}).get("posted"), None]
+        else:
+            data = self._get("/bilibili/app/fetch_user_info", {"user_id": user_id})
+            inner = (data.get("data") or {}).get("data") or {}
+            user = inner.get("card") or {}
+            avatar = user.get("face")
+            videos = user.get("videos")
+            if count_value(videos) is None:
+                videos = (inner.get("archive") or {}).get("count")
+            values = [user.get("fans"), user.get("likes"), videos, user.get("attention")]
+        readings = [count_value(v) for v in values]
         return ProfileData(
-            nickname=card.get("name", ""),
-            avatar_url=card.get("face") or "",
-            followers=_num(card.get("fans")),
-            likes_total=_num(card.get("likes")),
-            posts_total=_num(card.get("videos")) or _num(archive_count),
-            following=_num(card.get("attention")),
+            nickname=user.get("name" if platform == "bilibili" else "nickname") or "",
+            avatar_url=avatar or "",
+            followers=readings[0] or 0,
+            likes_total=readings[1] or 0,
+            posts_total=readings[2] or 0,
+            following=readings[3] or 0,
             raw=data,
+            unknown_fields=tuple(k for k, v in zip(PROFILE_FIELDS, readings) if v is None),
         )
 
     # ---------- 作品列表 ----------
@@ -1075,10 +1058,24 @@ class TikHubClient:
         return out
 
     def _real_posts(self, platform: str, user_id: str, count: int) -> list[PostData]:
+        posts, _ = self.fetch_post_page(platform, user_id, count, restore=False)
+        return posts if platform == "douyin" else posts[:count]
+
+    def fetch_post_page(
+        self, platform: str, user_id: str, count: int, cursor: str = "", *, restore: bool = True
+    ) -> tuple[list[PostData], str]:
+        """恢复时先保留整页候选和下一页游标，调用方去重并按发布时间选取。"""
         out: list[PostData] = []
+        next_cursor = ""
         if platform == "douyin":
-            data = self._get("/douyin/app/v3/fetch_user_post_videos", {"sec_user_id": user_id, "count": min(count, 30)})
-            aweme_list = (data.get("data") or {}).get("aweme_list") or []
+            params = {"sec_user_id": user_id, "count": min(count, 30)}
+            if cursor:
+                params["max_cursor"] = cursor
+            data = self._get("/douyin/app/v3/fetch_user_post_videos", params)
+            inner = data.get("data") or {}
+            aweme_list = inner.get("aweme_list") or []
+            if inner.get("has_more"):
+                next_cursor = str(inner.get("max_cursor") or "")
             for aw in aweme_list:
                 stat = aw.get("statistics") or {}
                 out.append(
@@ -1089,7 +1086,7 @@ class TikHubClient:
                         cover_url=((((aw.get("video") or {}).get("cover") or {}).get("url_list") or [""])[0]),
                         video_url=((((aw.get("video") or {}).get("play_addr") or {}).get("url_list") or [""])[0]),
                         publish_time=_ts(aw.get("create_time")),
-                        stats={
+                        stats=public_stats(platform, stat) if restore else {
                             "plays": int(stat.get("play_count") or 0),
                             "likes": int(stat.get("digg_count") or 0),
                             "favorites": int(stat.get("collect_count") or 0),
@@ -1101,9 +1098,12 @@ class TikHubClient:
                     )
                 )
         elif platform == "xiaohongshu":
-            data = self._get("/xiaohongshu/app_v2/get_user_posted_notes", {"user_id": user_id, "cursor": ""})
-            notes = (((data.get("data") or {}).get("data")) or {}).get("notes") or []
-            for n in notes[:count]:
+            data = self._get("/xiaohongshu/app_v2/get_user_posted_notes", {"user_id": user_id, "cursor": cursor})
+            inner = (data.get("data") or {}).get("data") or {}
+            notes = inner.get("notes") or []
+            if notes and inner.get("has_more"):
+                next_cursor = str(notes[-1].get("cursor") or inner.get("cursor") or "")
+            for n in notes:
                 cover = ""
                 imgs = n.get("images_list") or []
                 if imgs and isinstance(imgs[0], dict):
@@ -1122,7 +1122,7 @@ class TikHubClient:
                         cover_url=cover or "",
                         video_url="",
                         publish_time=_ts(n.get("create_time") or n.get("time")),
-                        stats={
+                        stats=public_stats(platform, n) if restore else {
                             "plays": int(n.get("view_count") or 0),
                             "likes": int(n.get("likes") or 0),
                             "favorites": int(n.get("collected_count") or 0),
@@ -1134,12 +1134,18 @@ class TikHubClient:
                     )
                 )
         else:  # bilibili（web 列表只含 view，其余走单条详情）
-            data = self._get("/bilibili/web/fetch_user_post_videos_v2", {"uid": user_id, "page_num": 1, "page_size": min(count, 30)})
-            vlist = ((((data.get("data") or {}).get("data")) or {}).get("archives")) or []
-            for v in vlist[:count]:
+            page, size = int(cursor or 1), min(count, 30)
+            data = self._get("/bilibili/web/fetch_user_post_videos_v2", {"uid": user_id, "page_num": page, "page_size": size})
+            inner = (data.get("data") or {}).get("data") or {}
+            vlist = inner.get("archives") or []
+            if inner.get("has_more") or (count_value((inner.get("page") or {}).get("total")) or 0) > page * size:
+                next_cursor = str(page + 1)
+            for v in vlist:
                 stat = v.get("stat") or {}
                 stats = {}
-                if "like" in stat:
+                if restore:
+                    stats = public_stats(platform, stat)
+                elif "like" in stat:
                     stats = {
                         "plays": int(stat.get("view") or 0),
                         "likes": int(stat.get("like") or 0),
@@ -1160,7 +1166,7 @@ class TikHubClient:
                         raw=v,
                     )
                 )
-        return out
+        return out, next_cursor
 
     # ---------- 单作品同步 ----------
     def fetch_post_stats(self, platform: str, post_id: str, account=None) -> dict:
@@ -1178,13 +1184,20 @@ class TikHubClient:
             "extra": {"platform_extra": rnd.randint(0, 50)} if platform == "bilibili" else {},
         }
 
-    def _real_post_stats(self, platform: str, post_id: str) -> dict:
+    def _real_post_stats(self, platform: str, post_id: str, *, restore: bool = False) -> dict:
         if platform == "douyin":
             data = self._get("/douyin/app/v3/fetch_one_video_v2", {"aweme_id": post_id})
-            stat = (((data.get("data") or {}).get("aweme_detail") or {}).get("statistics")) or {}
+            detail = (data.get("data") or {}).get("aweme_detail") or {}
+            if restore and str(detail.get("aweme_id") or post_id) != post_id:
+                return {}
+            stat = detail.get("statistics") or {}
         elif platform == "xiaohongshu":
             data = self._get("/xiaohongshu/app_v2/get_video_note_detail", {"note_id": post_id})
             note = _note_payload(data) or {}
+            if restore:
+                if str(note.get("id") or note.get("note_id") or post_id) != post_id:
+                    return {}
+                return public_stats(platform, {**note, **(note.get("interact_info") or {})})
             # App V2：笔记字段直接平铺（liked_count/comments_count/...），旧 interact_info 兜底
             # R-269：App V2 播放量字段是 view_count（pre_view_count 为旧字段兜底）
             stat = note.get("interact_info") or {
@@ -1198,7 +1211,11 @@ class TikHubClient:
             aid = post_id.split(":", 1)[1] if post_id.startswith("aid:") else post_id
             data = self._get("/bilibili/web/fetch_video_detail", {"aid": aid})
             view = ((((data.get("data") or {}).get("data")) or {}).get("View")) or {}
+            if restore and str(view.get("aid") or aid) != aid:
+                return {}
             stat = view.get("stat") or {}
+        if restore:
+            return public_stats(platform, stat)
         return {
             "plays": int(stat.get("play_count") or stat.get("view") or 0),
             "likes": int(stat.get("digg_count") or stat.get("liked_count") or stat.get("like") or 0),

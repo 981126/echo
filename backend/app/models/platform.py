@@ -31,6 +31,7 @@ class Creator(Base):
     name: Mapped[str] = mapped_column(String(100), default="")
     note: Mapped[str] = mapped_column(Text, default="")  # 风格备注（对标风格卡也存这里，作者手写部分）
     is_current: Mapped[bool] = mapped_column(default=False, index=True)  # 仅 owner 可为当前
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_app_now)
 
 
@@ -50,6 +51,7 @@ class CreatorAccount(Base):
     avatar_url: Mapped[str] = mapped_column(String(1000), default="")  # 远端头像 URL（自动同步来源，本地缺失时兜底）
     extra_config: Mapped[str] = mapped_column(Text, default="{}")  # JSON：cookie/share_text 等增强字段
     enabled: Mapped[bool] = mapped_column(default=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     sync_frequency: Mapped[str] = mapped_column(String(10), default="daily")  # daily|weekly|manual
     last_sync_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     sync_status: Mapped[str] = mapped_column(String(20), default="idle")  # idle|running|done|failed
@@ -101,6 +103,7 @@ class PlatformPost(Base):
     account_id: Mapped[int] = mapped_column(ForeignKey("creator_accounts.id"), index=True)
     platform: Mapped[str] = mapped_column(String(20), index=True)
     platform_post_id: Mapped[str] = mapped_column(String(200), index=True)
+    library_hidden_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     title: Mapped[str] = mapped_column(String(500), default="")
     desc: Mapped[str] = mapped_column(Text, default="")
     tags: Mapped[str] = mapped_column(Text, default="[]")  # 解析出的 #标签 JSON 数组

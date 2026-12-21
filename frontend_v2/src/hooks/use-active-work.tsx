@@ -98,13 +98,14 @@ export function syncJobToActiveItem(j: SyncJob): ActiveItem {
 }
 
 interface ActiveWorkCtx {
+  rescan: () => Promise<void>
   items: ActiveItem[]
   tasks: ActiveItem[]
   has: (pred: (t: ActiveItem) => boolean) => boolean
   find: (pred: (t: ActiveItem) => boolean) => ActiveItem | undefined
 }
 
-const fallback: ActiveWorkCtx = { items: [], tasks: [], has: () => false, find: () => undefined }
+const fallback: ActiveWorkCtx = { rescan: async () => {}, items: [], tasks: [], has: () => false, find: () => undefined }
 const Ctx = createContext<ActiveWorkCtx>(fallback)
 
 export function ActiveWorkProvider({ children }: { children: ReactNode }) {
@@ -187,10 +188,11 @@ export function ActiveWorkProvider({ children }: { children: ReactNode }) {
     return {
       items,
       tasks,
+      rescan,
       has: (pred) => items.some(pred),
       find: (pred) => items.find(pred)
     }
-  }, [map])
+  }, [map, rescan])
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>
 }

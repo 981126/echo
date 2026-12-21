@@ -93,6 +93,7 @@ def script_references(
             .outerjoin(PlatformPostStat, and_(PlatformPostStat.post_id == PlatformPost.id,
                                              PlatformPostStat.stat_date == DouyinPostMetric.snapshot_date))
             .filter(Creator.id == creator_id, Creator.kind == "owner", CreatorAccount.enabled.is_(True),
+                    Creator.deleted_at.is_(None), CreatorAccount.deleted_at.is_(None),
                     CreatorAccount.platform == "douyin", PlatformPost.platform == "douyin",
                     PlatformPost.local_video_id.in_(list(videos)), PlatformPost.is_ad.is_(False),
                     DouyinPostMetric.snapshot_date == latest)
