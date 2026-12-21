@@ -21,30 +21,21 @@ function run(patch: Partial<GenerationRun> = {}): GenerationRun {
 }
 
 describe('GenerationRunPanels', () => {
-  it('keeps the new pitch, source and correction together in one closed evidence panel', () => {
+  it.each(['R-284', 'R-283'])('keeps editing actions without duplicate materials or search links (%s)', (version) => {
     const item = run({
-      attempts: { composition_version: 'R-284' }, angles: [], selected_angle: undefined,
+      attempts: { composition_version: version },
       evidence: {
-        pitch: { source: 'model', text: '带着面试官追问', audience: '只会自报姓名', stance: '主动选方向',
-          opening: '为什么老问你不擅长的？', development: '说一句可以追问的话', payoff: '把话题引回来' },
-        voice: { mode: '实用', dimensions: [
-          { label: '判断过程', source_id: 'video:19', quote: '要想办法引导。', purpose: '比较被动和主动' },
-          { label: '本人经历', source_id: '', quote: '', purpose: '无证据' }
-        ] },
-        edit_pair: { before: '旧口吻', after: '本人改句' }
+        pitch: { source: 'model', text: '带着面试官追问' },
+        edit_pair: { before: '旧口吻', after: '本人改句' },
+        online_sources: [{ id: 's1', url: 'https://example.com', title: '一次访谈' }]
       }
     })
-    render(<GenerationRunPanels run={item} onAngle={vi.fn()} reworking={false} />)
-    const panel = screen.getByText(/创作依据/).closest('details')
-    expect(panel).not.toHaveAttribute('open')
-    fireEvent.click(screen.getByText(/创作依据/))
-    expect(panel).toHaveAttribute('open')
-    for (const text of ['只会自报姓名', '主动选方向', '为什么老问你不擅长的？', '说一句可以追问的话', '把话题引回来',
-      '判断过程', '要想办法引导。', '比较被动和主动', '旧口吻', '本人改句']) {
-      expect(panel).toHaveTextContent(text)
-    }
-    expect(panel).not.toHaveTextContent('无证据')
-    expect(screen.queryByText(/本次没有使用作者资产|缺少本人依据/)).not.toBeInTheDocument()
+    const onAngle = vi.fn()
+    render(<GenerationRunPanels run={item} onAngle={onAngle} reworking={false} />)
+    expect(screen.queryByText(/创作依据|素材依据|旧口吻|本人改句|外部来源|一次访谈/)).not.toBeInTheDocument()
+    expect(screen.getByText('创作思路')).toBeInTheDocument()
+    fireEvent.click(screen.getByText('用此角度重新生成'))
+    expect(onAngle).toHaveBeenCalledWith('a2')
   })
 
   it('never uses local replacement on R-284, even for missing metadata or stale, ambiguous text', () => {
@@ -52,7 +43,7 @@ describe('GenerationRunPanels', () => {
       edits: [{ quote: '原句', replacement: '新句', reason: '说清楚' }] }, can_apply_edit: true, current: true })
     const props = { run: item, script: '原句', onAngle: vi.fn(), onApply: vi.fn(), onReviewEdit: vi.fn(), reworking: false }
     const { rerender } = render(<GenerationRunPanels {...props} />)
-    expect(screen.getByText(/缺少本人依据/)).toBeInTheDocument()
+    expect(screen.queryByText(/缺少本人依据/)).not.toBeInTheDocument()
     expect(screen.queryByText(/仅替换这句|采用这处/)).not.toBeInTheDocument()
     const valid = { ...item, base_hash: 'abc', base_version: 3 }
     rerender(<GenerationRunPanels {...props} run={valid} unsaved />)
@@ -118,25 +109,6 @@ describe('GenerationRunPanels', () => {
     fireEvent.click(screen.getByText('用此角度重新生成'))
     expect(onAngle).toHaveBeenCalledWith('a2')
     expect(screen.queryByText(/前 5 秒估读|历史作品参考|未选开场|编辑判断/)).not.toBeInTheDocument()
-  })
-
-  it('shows the original sources and keeps rates distinct from counts per 1,000 plays', () => {
-    const ref = { video_id: 12, post_id: 23, title: '面试追问', quote: '他问我，为什么现在走？',
-      percentile: 82.5, comparison_count: 18, snapshot_date: '2026-12-15' }
-    render(<GenerationRunPanels run={run({ evidence: { references: [
-      { ...ref, focus: 'finish_5s_rate', value: 0.693 },
-      { ...ref, video_id: 13, post_id: 24, title: '作品二', focus: 'finish_rate', value: 0.17 },
-      { ...ref, video_id: 14, post_id: 25, title: '作品三', focus: 'follower_per_1k', value: 2.3467981 },
-      { ...ref, video_id: 15, post_id: 26, title: '作品四', focus: 'comments_per_1k', value: 0 }
-    ] } })} onAngle={vi.fn()} reworking={false} />)
-    expect(screen.getByText('面试追问')).toHaveAttribute('href', '#/videos?edit=12')
-    expect(screen.getByText(/5 秒完播率 69.3%/)).toHaveAttribute('href', '#/video-review?post=23')
-    expect(screen.getByText(/完整播放率 17%/)).toBeInTheDocument()
-    expect(screen.getByText(/每千次播放新增关注 2.35/)).toBeInTheDocument()
-    expect(screen.getByText(/每千次播放评论 0/)).toBeInTheDocument()
-    expect(screen.getAllByText(/18 条.*第 82.5 百分位.*2026-12-15/)).toHaveLength(4)
-    expect(screen.getAllByText(ref.quote)).toHaveLength(4)
-    expect(screen.getByText(/整条作品.*不能.*单句/)).toBeInTheDocument()
   })
 
   it('keeps unused openings read-only and locates the reviewed line', () => {
@@ -209,7 +181,7 @@ describe('GenerationRunPanels', () => {
     expect(screen.getByText('未通过')).toBeInTheDocument()
   })
 
-  it('shows the actual author sample and uses only the selected edit', () => {
+  it('keeps the sample in AI thinking and uses only the selected edit', () => {
     const onApply = vi.fn()
     const onRequest = vi.fn()
     render(<GenerationRunPanels
@@ -217,7 +189,7 @@ describe('GenerationRunPanels', () => {
         evidence: { samples: [{ video_id: 8, title: '原作品', quote: '我先问了一句。', start_char: 42, scene: '还原对话', reason: '场景相同' }] },
         review: { executed: true, edits: [{ quote: '原稿', replacement: '新句', reason: '更口语' }] } })}
       script="开头。原稿。结尾。" onApply={onApply} onRequest={onRequest} onAngle={vi.fn()} reworking={false} />)
-    expect(screen.getByText('我先问了一句。')).toBeInTheDocument()
+    expect(screen.queryByText('我先问了一句。')).not.toBeInTheDocument()
     expect(onApply).not.toHaveBeenCalled()
     fireEvent.click(screen.getByText('仅替换这句'))
     expect(onApply).toHaveBeenCalledWith({ script: '开头。新句。结尾。' })

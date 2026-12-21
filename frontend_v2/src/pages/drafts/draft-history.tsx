@@ -1,6 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { motion, useReducedMotion } from 'framer-motion'
+import { ChevronDown, Globe, Layers, Workflow, type LucideIcon } from 'lucide-react'
+import { cn } from '@/lib/utils'
 import { apiJson } from '@/api/client'
 import { subscribeEvents } from '@/api/sse'
 import { Badge } from '@/components/ui/badge'
@@ -8,6 +10,8 @@ import { Button } from '@/components/ui/button'
 import { ThinkingDots } from '@/components/ui/thinking-dots'
 import { softIn } from '@/lib/motion'
 import { DraftAiStatus } from './draft-ai-status'
+import { HistoryBasis, BasisStatus } from './history-basis'
+import { ReadingContext, useReadingState, type ReadingPosition } from './history-reading'
 import { HistoryDiscussion, Revision } from './history-discussion'
 import { HistorySources } from './history-sources'
 import { isNearBottom } from './discuss-follow'
@@ -20,6 +24,7 @@ import {
   type HistoryIndex,
   type HistoryRecord,
   type HistoryView,
+  type SourcesData,
   type SourceQuote
 } from './history'
 import type { DebateState, Draft } from './types'
@@ -66,6 +71,8 @@ function useHistoryDetail(
       )
       if (result.draft_id !== draft || result.record?.record_key !== key || result.view !== view)
         throw new Error('记录不匹配')
+      if (result.view === 'thinking' && (!result.data?.basis || !result.data.sources || !result.data.discussion))
+        throw new Error('记录不完整')
       return result
     },
     enabled: enabled && !!key,
@@ -83,42 +90,131 @@ function useHistoryDetail(
   return query
 }
 
-function ReadingArea({
-  live,
-  updates,
-  saved,
-  children
+function sourceSummary(data: SourcesData): string {
+  if (data.partial) return '部分渠道未成功'
+  if (data.state === 'searching') return '搜索中'
+  if (data.state === 'not_needed') return '无需联网'
+  if (data.state === 'disabled') return '未开启'
+  if (data.state === 'failed') return '搜索失败'
+  if (data.state === 'empty' || data.state === 'filtered') return '无符合条件的结果'
+  if (data.citation_state === 'pending') return '引用待核实'
+  const label = data.citation_state === 'initial' ? '初稿引用' : '已引用'
+  return data.counts.cited != null ? `${label} ${data.counts.cited} 条` : '引用未记录'
+}
+
+function Section({
+  title,
+  summary,
+  icon: Icon,
+  open,
+  toggle,
+  children,
+  afterOpen
 }: {
-  live: boolean
-  updates: unknown
-  saved: { top?: number }
+  title: string
+  summary: ReactNode
+  icon: LucideIcon
+  open: boolean
+  toggle: () => void
+  afterOpen?: () => void
   children: ReactNode
 }) {
+  const id = useId()
+  const reduced = useReducedMotion()
+  return (
+    <section className="min-w-0 border-b border-border py-2 last:border-b-0">
+      <button
+        type="button"
+        aria-label={title}
+        aria-expanded={open}
+        aria-controls={id}
+        onClick={toggle}
+        className="flex min-h-11 w-full items-center gap-2 rounded-md text-left text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring md:min-h-9"
+      >
+        <Icon className="h-4 w-4 shrink-0 text-accent" />
+        {title}
+        <span className="ml-auto text-right text-xs font-normal text-muted-foreground">{summary}</span>
+        <ChevronDown
+          className={cn(
+            'h-4 w-4 shrink-0 text-muted-foreground motion-safe:transition-transform',
+            !open && '-rotate-90'
+          )}
+        />
+      </button>
+      <motion.div
+        id={id}
+        initial={false}
+        inert={!open}
+        onAnimationComplete={open ? afterOpen : undefined}
+        aria-hidden={!open}
+        animate={{ height: open ? 'auto' : 0, opacity: open ? 1 : 0 }}
+        transition={reduced ? { duration: 0 } : softIn}
+        className="overflow-hidden"
+      >
+        <div className="pb-2 pt-1">{children}</div>
+      </motion.div>
+    </section>
+  )
+}
+
+function ReadingArea({
+  record,
+  data,
+  saved,
+  onLocate,
+  revision,
+  action
+}: {
+  record: HistoryRecord
+  data: Extract<HistoryDetail, { view: 'thinking' }>['data']
+  saved: ReadingPosition
+  onLocate: (id: string, quote: SourceQuote) => Promise<string>
+  revision: ReactNode
+  action: ReactNode
+}) {
+  const { basis, sources, discussion } = data
+  const [closed, setClosed] = useReadingState<string[]>('closed', [])
   const viewport = useRef<HTMLDivElement>(null)
-  const follow = useRef(true)
+  const follow = useRef(false)
   const [pending, setPending] = useState(false)
   const reduced = useReducedMotion()
+  const processOpen = !closed.includes('discussion')
+  const latest = useRef(discussion.steps)
+  const reveal = useRef(false)
   useLayoutEffect(() => {
     const node = viewport.current!
-    if (saved.top != null) node.scrollTop = saved.top
-    else if (live) node.scrollTop = node.scrollHeight
-    follow.current = isNearBottom(node)
+    node.scrollTop = saved.top ?? 0
+    follow.current = node.scrollTop > 0 && isNearBottom(node)
     return () => {
       saved.top = node.scrollTop
     }
-    // 只在进入记录时恢复阅读位置，轮询不重置。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-  const previous = useRef(updates)
+  }, [saved])
   useLayoutEffect(() => {
-    if (previous.current === updates) return
-    previous.current = updates
+    if (latest.current === discussion.steps) return
+    latest.current = discussion.steps
     const node = viewport.current!
-    if (follow.current) node.scrollTop = node.scrollHeight
-    else setPending(true)
-  }, [updates])
+    if (processOpen && follow.current) node.scrollTop = node.scrollHeight
+    else if (!processOpen || !isNearBottom(node)) setPending(true)
+  }, [discussion.steps, processOpen])
+
+  function section(name: string) {
+    return {
+      open: !closed.includes(name),
+      toggle: () => {
+        follow.current = false
+        setClosed((prev) => (prev.includes(name) ? prev.filter((n) => n !== name) : [...prev, name]))
+      }
+    }
+  }
+  function showLatest() {
+    const node = viewport.current!
+    node.scrollTo({ top: node.scrollHeight, behavior: reduced ? 'auto' : 'smooth' })
+    setPending(false)
+  }
+  const stage = record.stage && stageLabels[record.stage]
+  const progress = isLive(record) && stage ? stage : statusLabels[record.status]
   return (
-    <div className="relative">
+    <div className="relative min-h-32 flex-1">
       <motion.div
         ref={viewport}
         role="region"
@@ -127,22 +223,49 @@ function ReadingArea({
         initial={{ opacity: 0.85, y: reduced ? 0 : 5 }}
         animate={{ opacity: 1, y: 0 }}
         transition={softIn}
-        className="max-h-[55dvh] overflow-y-auto overscroll-contain pr-1 outline-none focus-visible:ring-1 focus-visible:ring-accent"
+        className="h-full overflow-y-auto overscroll-contain pr-1 outline-none focus-visible:ring-1 focus-visible:ring-accent"
         onScroll={(e) => {
-          follow.current = isNearBottom(e.currentTarget)
+          follow.current = processOpen && isNearBottom(e.currentTarget)
           if (follow.current) setPending(false)
         }}
       >
-        {children}
+        <Section
+          {...section('basis')}
+          title="创作依据"
+          icon={Layers}
+          summary={<BasisStatus data={basis} running={isLive(record)} />}
+        >
+          <HistoryBasis data={basis} running={isLive(record)} />
+        </Section>
+        <Section {...section('sources')} title="联网搜索" icon={Globe} summary={sourceSummary(sources)}>
+          <HistorySources data={sources} current={record.current} onLocate={onLocate} />
+        </Section>
+        <Section
+          {...section('discussion')}
+          title="AI 创作过程"
+          icon={Workflow}
+          summary={progress}
+          afterOpen={() => {
+            if (reveal.current) {
+              reveal.current = false
+              showLatest()
+            }
+          }}
+        >
+          <HistoryDiscussion data={discussion} record={record} revision={revision} />
+          {action && <div className="mt-3">{action}</div>}
+        </Section>
       </motion.div>
       {pending && (
         <Button
           className="absolute bottom-2 left-1/2 -translate-x-1/2 shadow-md"
           size="sm"
           onClick={() => {
-            const node = viewport.current!
-            node.scrollTo({ top: node.scrollHeight, behavior: reduced ? 'auto' : 'smooth' })
-            setPending(false)
+            if (processOpen) showLatest()
+            else {
+              reveal.current = true
+              section('discussion').toggle()
+            }
           }}
         >
           有新消息 ↓
@@ -154,7 +277,6 @@ function ReadingArea({
 
 interface Props {
   draftId: number
-  view: 'discussion' | 'sources'
   selected?: string
   select: (key: string) => void
   debate: DebateState | null
@@ -163,7 +285,7 @@ interface Props {
   onUnavailable: () => void
   onRunning: () => void
   onLocate: (quote: SourceQuote, saved: Draft) => string
-  positions: Record<string, { top?: number }>
+  positions: Record<string, ReadingPosition>
 }
 
 export function DraftHistory(props: Props) {
@@ -193,7 +315,6 @@ export function DraftHistory(props: Props) {
 function HistoryBody({
   owner,
   draftId,
-  view,
   running,
   debate,
   selected,
@@ -205,7 +326,6 @@ function HistoryBody({
   positions
 }: Props & { owner: number }) {
   const client = useQueryClient()
-  const [expandedKey, setExpandedKey] = useState('')
   const list = useQuery({
     queryKey: ['draft-history', owner, draftId, 'list'],
     queryFn: async ({ signal }) => {
@@ -243,15 +363,13 @@ function HistoryBody({
     notified.current = active ?? null
   }, [active, onRunning, running])
 
-  const detail = useHistoryDetail(owner, draftId, record, view)
-  const expanded = !!record?.has_revision && view === 'discussion' && expandedKey === key
-  const revision = useHistoryDetail(owner, draftId, record, 'revision', expanded)
-  const denied = [list.error, detail.error, revision.error].some(unavailable)
+  const detail = useHistoryDetail(owner, draftId, record, 'thinking')
+  const denied = [list.error, detail.error].some(unavailable)
   useEffect(() => {
     if (denied) onUnavailable()
   }, [denied, onUnavailable])
   const locateRequest = useRef<AbortController | null>(null)
-  useEffect(() => () => locateRequest.current?.abort(), [view, key])
+  useEffect(() => () => locateRequest.current?.abort(), [key])
   async function locate(id: string, quote: SourceQuote): Promise<string> {
     locateRequest.current?.abort()
     const controller = new AbortController()
@@ -262,15 +380,19 @@ function HistoryBody({
         apiJson<Draft>(`/api/drafts/${draftId}`, { signal: controller.signal })
       ])
       if (controller.signal.aborted) return ''
+      if (saved.creator_id != null && saved.creator_id !== owner) {
+        onUnavailable()
+        return ''
+      }
       const result = latest.data
       if (
-        result?.view !== 'sources' ||
+        result?.view !== 'thinking' ||
         !result.record.current ||
-        result.data.citation_state !== 'confirmed' ||
+        result.data.sources.citation_state !== 'confirmed' ||
         saved.id !== draftId
       )
         return '稿件已修改'
-      const source = result.data.items.find((s) => s.id === id && s.cited)
+      const source = result.data.sources.items.find((s) => s.id === id && s.cited)
       const found = source?.quotes.find((q) => q.field === quote.field && q.text === quote.text)
       if (found?.location === 'multiple') return '有多处相同原句'
       if (found?.location !== 'unique') return '未能核对原句'
@@ -283,25 +405,24 @@ function HistoryBody({
 
   if (denied) return null
   if (list.isPending) return <Loading />
-  const result = detail.data
+  const result = detail.data?.view === 'thinking' ? detail.data : null
   const live = isLive(record)
-  const positionKey = `${key}:${view}`
+  const positionKey = `${owner}:${draftId}:${key}`
+  const saved = record && (positions[positionKey] ??= { fields: new Map<string, unknown>() })
   const hasGeneration = items.some((item) => item.kind === 'generation')
-  const action =
-    view === 'discussion' && !hasGeneration && !running && !active && (!items.length || key === latest) && legacyAction
+  const action = !hasGeneration && !running && !active && (!items.length || key === latest) && legacyAction
   return (
-    <div className="min-w-0 space-y-3">
+    <div className="flex h-full min-w-0 flex-col gap-3">
       {running && !active && selected == null && debate && <DraftAiStatus debate={debate} />}
       {list.isError && <LoadError retry={() => void list.refetch()} />}
       {items.length > 0 ? (
         <>
-          <label className="block space-y-1 text-xs text-muted-foreground">
-            <span>创作记录</span>
+          <div className="flex shrink-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
             <select
               aria-label="创作记录"
               value={record?.record_key ?? ''}
               onChange={(e) => select(e.target.value)}
-              className="block h-11 w-full min-w-0 truncate rounded-lg border border-border bg-card px-2 text-sm text-foreground md:h-9"
+              className="h-11 min-w-0 max-w-full flex-1 basis-full truncate sm:basis-60 rounded-lg border border-border bg-card px-2 text-sm text-foreground md:h-9"
             >
               {!record && (
                 <option value="" disabled>
@@ -310,60 +431,52 @@ function HistoryBody({
               )}
               {items.map((item) => (
                 <option key={item.record_key} value={item.record_key}>
-                  {recordLabel(item)}
+                  {recordLabel(item, item.record_key === key)}
                 </option>
               ))}
             </select>
-          </label>
+            {record?.current === true && <Badge>与保存稿一致</Badge>}
+            {record?.current === false && <Badge variant="outline">历史稿</Badge>}
+            {record && (
+              <Badge variant={record.quality_passed ? 'success' : live ? 'default' : 'secondary'}>
+                {live && <ThinkingDots />}
+                {record.quality_passed ? '已通过' : statusLabels[record.status]}
+              </Badge>
+            )}
+          </div>
           {!record && <p className="text-xs text-muted-foreground">无法确认所属轮次，请选择创作记录。</p>}
           {latest && key !== latest && (
             <Button size="sm" variant="outline" onClick={() => select(latest)}>
               {active ? '新任务进行中，查看最新记录' : '查看最新记录'}
             </Button>
           )}
-          {record && (
-            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-              {live && <ThinkingDots />}
-              <Badge variant={record.quality_passed ? 'success' : 'secondary'}>
-                {record.quality_passed ? '已通过' : statusLabels[record.status]}
-              </Badge>
-              {live && record.stage && <span>{stageLabels[record.stage] || '处理中'}</span>}
-              {record.current === false && <Badge variant="outline">历史稿</Badge>}
-              {record.reverted && <Badge variant="warning">已回退</Badge>}
-              {record.notice && record.notice !== result?.data.notice && <span>{record.notice}</span>}
-            </div>
+          {record?.reverted && <Badge variant="warning">已回退</Badge>}
+          {record?.notice && record.notice !== result?.data.discussion.notice && (
+            <p className="text-xs text-muted-foreground">{record.notice}</p>
           )}
           {record && active === key && debate?.state === 'running' && <DraftAiStatus debate={debate} />}
           {record && detail.isPending && <Loading />}
           {record && detail.isError && <LoadError retry={() => void detail.refetch()} />}
-          {record && result && (
-            <ReadingArea key={positionKey} saved={(positions[positionKey] ??= {})} updates={result.data} live={live}>
-              {result.view === 'sources' && (
-                <HistorySources data={result.data} current={result.record.current} onLocate={locate} />
-              )}
-              {result.view === 'discussion' && (
-                <HistoryDiscussion
-                  data={result.data}
-                  revision={
-                    record.has_revision && (
-                      <div className="space-y-2">
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          aria-expanded={expanded}
-                          onClick={() => setExpandedKey(expanded ? '' : record.record_key)}
-                        >
-                          {expanded ? '收起补写前后正文' : '查看补写前后正文'}
-                        </Button>
-                        {expanded && revision.isPending && <Loading />}
-                        {expanded && revision.isError && <LoadError retry={() => void revision.refetch()} />}
-                        {expanded && revision.data?.view === 'revision' && <Revision data={revision.data.data} />}
-                      </div>
-                    )
-                  }
-                />
-              )}
-            </ReadingArea>
+          {saved && result && (
+            <ReadingContext.Provider key={positionKey} value={saved}>
+              <ReadingArea
+                saved={saved}
+                record={result.record}
+                data={result.data}
+                onLocate={locate}
+                action={!list.isError && action}
+                revision={
+                  result.record.has_revision && (
+                    <RevisionDetail
+                      owner={owner}
+                      draftId={draftId}
+                      record={result.record}
+                      onUnavailable={onUnavailable}
+                    />
+                  )
+                }
+              />
+            </ReadingContext.Provider>
           )}
         </>
       ) : (
@@ -371,12 +484,40 @@ function HistoryBody({
         (running ? (
           !debate && <Loading />
         ) : (
-          <p className="py-6 text-center text-sm text-muted-foreground">
-            {view === 'sources' ? '暂无联网记录' : '暂无讨论记录'}
-          </p>
+          <p className="py-6 text-center text-sm text-muted-foreground">这篇文案还没有创作记录</p>
         ))
       )}
-      {!list.isError && action}
+      {!list.isError && !items.length && action}
+    </div>
+  )
+}
+
+function RevisionDetail({
+  owner,
+  draftId,
+  record,
+  onUnavailable
+}: {
+  owner: number
+  draftId: number
+  record: HistoryRecord
+  onUnavailable: () => void
+}) {
+  const [expanded, setExpanded] = useReadingState('revision', false)
+  const revision = useHistoryDetail(owner, draftId, record, 'revision', expanded)
+  const denied = unavailable(revision.error)
+  useEffect(() => {
+    if (denied) onUnavailable()
+  }, [denied, onUnavailable])
+  if (denied) return null
+  return (
+    <div className="space-y-2">
+      <Button variant="outline" size="sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        {expanded ? '收起补写前后正文' : '查看补写前后正文'}
+      </Button>
+      {expanded && revision.isPending && <Loading />}
+      {expanded && revision.isError && <LoadError retry={() => void revision.refetch()} />}
+      {expanded && revision.data?.view === 'revision' && <Revision data={revision.data.data} />}
     </div>
   )
 }

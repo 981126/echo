@@ -1,12 +1,20 @@
-import { useState, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import { motion, useReducedMotion } from 'framer-motion'
-import { ChevronDown } from 'lucide-react'
+import { Check, ChevronDown, CircleAlert, CornerDownRight, Minus } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { ThinkingDots } from '@/components/ui/thinking-dots'
 import { softIn } from '@/lib/motion'
 import { cn } from '@/lib/utils'
-import { historyTime, stageLabels, type DiscussionData, type RevisionData } from './history'
+import {
+  historyTime,
+  stageLabels,
+  type DiscussionData,
+  type HistoryRecord,
+  type HistoryStep,
+  type RevisionData
+} from './history'
+import { useReadingState } from './history-reading'
 import type { ScriptDuration } from '../prompter/prompter-text'
 import type { GenerationReview } from './generation-run-panels'
 
@@ -15,8 +23,8 @@ const stepStates = {
   running: '进行中',
   failed: '失败',
   interrupted: '中断',
-  reused: '沿用上次',
-  unknown: ''
+  reused: '沿用',
+  unknown: '状态未记录'
 }
 const reviewDimensions: Record<string, string> = {
   first5: '五秒留人',
@@ -46,8 +54,8 @@ function Duration({ value }: { value?: ScriptDuration | null }) {
   )
 }
 
-function StepText({ text }: { text: string }) {
-  const [expanded, setExpanded] = useState(false)
+function StepText({ text, stateKey }: { text: string; stateKey: string }) {
+  const [expanded, setExpanded] = useReadingState('process-text-' + stateKey, false)
   const reduced = useReducedMotion()
   const long = text.length > 260 || text.split('\n').length > 8
   return (
@@ -61,9 +69,9 @@ function StepText({ text }: { text: string }) {
         {text}
       </motion.p>
       {long && (
-        <Button variant="ghost" size="sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        <Button type="button" variant="ghost" size="sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
           {expanded ? '收起正文' : '展开正文'}{' '}
-          <ChevronDown className={cn('h-3 w-3 transition-transform', expanded && 'rotate-180')} />
+          <ChevronDown className={cn('h-3 w-3 motion-safe:transition-transform', expanded && 'rotate-180')} />
         </Button>
       )}
     </div>
@@ -128,7 +136,7 @@ function Review({ review }: { review: GenerationReview }) {
 
 export function Revision({ data }: { data: RevisionData }) {
   return (
-    <div className="space-y-3 rounded-md border border-border bg-card p-3">
+    <div className="space-y-3 border-l-2 border-border pl-3">
       {data.state && (
         <p>
           {data.state === 'running' && <ThinkingDots />} {revisionStates[data.state]}
@@ -139,79 +147,180 @@ export function Revision({ data }: { data: RevisionData }) {
         <div className="space-y-1">
           <b>补写前的初稿</b>
           <Duration value={data.original_duration} />
-          <StepText text={data.original_script} />
+          <StepText stateKey="original" text={data.original_script} />
         </div>
       )}
       {data.expanded_script && (
         <div className="space-y-1">
           <b>补写稿</b>
           <Duration value={data.expanded_duration} />
-          <StepText text={data.expanded_script} />
+          <StepText stateKey="expanded" text={data.expanded_script} />
         </div>
       )}
     </div>
   )
 }
 
-export function HistoryDiscussion({ data, revision }: { data: DiscussionData; revision?: ReactNode }) {
-  const { configured, steps } = data
+function outcome(step: HistoryStep, duration?: ScriptDuration | null, lastReview?: HistoryRecord): string {
+  if (step.kind === 'writing' && duration?.chars != null && duration.seconds != null) {
+    return duration.chars + ' 字 · 预计 ' + duration.seconds + ' 秒'
+  }
+  if (step.kind === 'review') {
+    const review = step.review
+    if (review?.executed === false) return '未审稿'
+    if (step.status !== 'completed') return ''
+    if (
+      review?.executed &&
+      review.logic_passed !== false &&
+      lastReview?.status === 'succeeded' &&
+      lastReview.quality_passed
+    ) {
+      return '质量通过'
+    }
+    if (review?.executed && lastReview?.status === 'needs_review') return '待修改'
+    if (review?.logic_passed != null) return review.logic_passed ? '逻辑与事实通过' : '逻辑与事实未通过'
+    return '未记录审稿结论'
+  }
+  const first = step.text?.trim().split('\n', 1)[0] || ''
+  return first.replace(/^(.{30}).+$/u, '$1…')
+}
+
+function ProcessStep({
+  step,
+  stateKey,
+  duration,
+  lastReview,
+  revision
+}: {
+  step: HistoryStep
+  stateKey: string
+  duration?: ScriptDuration | null
+  lastReview?: HistoryRecord
+  revision?: ReactNode
+}) {
+  const [open, setOpen] = useReadingState('process-step-' + stateKey, false)
+  const reduced = useReducedMotion()
+  const stage = stageLabels[step.kind] || step.actor || '记录'
+  const running = step.status === 'running'
+  const warning = step.status === 'failed' || step.status === 'interrupted'
+  const Icon = warning
+    ? CircleAlert
+    : step.status === 'reused'
+      ? CornerDownRight
+      : step.status === 'completed'
+        ? Check
+        : Minus
+  const speaks = ['writing', 'expand', 'review', 'draft', 'critique', 'revise'].includes(step.kind)
+  const model =
+    step.status !== 'reused' && step.review?.executed !== false
+      ? step.model_label || (speaks && !running ? '历史未记录模型' : '')
+      : ''
+  const summary = outcome(step, duration, lastReview)
+  const actor = step.actor && step.actor !== stage ? step.actor : null
   return (
-    <div className="space-y-3 text-xs leading-relaxed [overflow-wrap:anywhere]">
+    <li className="relative before:absolute before:inset-y-0 before:left-2.5 before:border-l before:border-border first:before:top-5 last:before:bottom-auto last:before:h-5 only:before:hidden">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="group relative flex min-h-11 w-full items-start gap-2 rounded-md py-2.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <span
+          className={cn(
+            'mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-border bg-card',
+            warning ? 'text-warning' : 'text-muted-foreground'
+          )}
+        >
+          {running ? <ThinkingDots className="scale-75 text-accent" /> : <Icon aria-hidden className="h-3 w-3" />}
+        </span>
+        <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+          <span className="font-medium group-hover:text-accent">
+            {step.round != null && step.round > 0 && <>第 {step.round} 轮 · </>}
+            {stage}
+          </span>
+          {summary && <span className="tnum min-w-0 text-muted-foreground">{summary}</span>}
+          <span className="ml-auto flex min-w-0 flex-wrap items-baseline gap-x-2 text-xs text-muted-foreground">
+            {actor && !['系统', '写稿方', '审稿方'].includes(actor) && <span>{actor}</span>}
+            {model && <span>{model}</span>}
+            <span className={cn(warning && 'text-warning', running && 'text-accent')}>{stepStates[step.status]}</span>
+          </span>
+        </span>
+        <ChevronDown
+          aria-hidden
+          className={cn(
+            'mt-1 h-4 w-4 shrink-0 text-muted-foreground motion-safe:transition-transform',
+            open && 'rotate-180'
+          )}
+        />
+      </button>
+      {open && (
+        <motion.div
+          initial={reduced ? false : { opacity: 0.85 }}
+          animate={{ opacity: 1 }}
+          transition={softIn}
+          className="space-y-2 pb-3 pl-7"
+        >
+          <p className="text-xs text-muted-foreground">
+            {actor && <>{actor} · </>}
+            <time>{historyTime(step.created_at)}</time>
+          </p>
+          {step.text && step.text !== summary && <StepText stateKey={stateKey} text={step.text} />}
+          {step.kind === 'writing' && duration && <Duration value={duration} />}
+          {step.kind === 'writing' && !step.text && revision && <p>可在补写记录中查看初稿。</p>}
+          {step.review && step.review.executed !== false && <Review review={step.review} />}
+          {step.kind === 'expand' && revision}
+        </motion.div>
+      )}
+    </li>
+  )
+}
+
+export function HistoryDiscussion({
+  data,
+  record,
+  revision
+}: {
+  data: DiscussionData
+  record?: HistoryRecord
+  revision?: ReactNode
+}) {
+  const { configured, steps } = data
+  const hasExpansion = steps.some((step) => step.kind === 'expand')
+  const lastReview = steps.map((step) => step.kind).lastIndexOf('review')
+  return (
+    <div className="space-y-2 text-sm leading-relaxed [overflow-wrap:anywhere]">
       {(configured?.gen || configured?.critic) && (
-        <p className="text-muted-foreground">
+        <p className="text-xs text-muted-foreground">
           当时配置 · 生成方 {configured.gen || '未记录'} · 评审方 {configured.critic || '未记录'}
         </p>
       )}
       {data.rounds_done != null && (
-        <p>
+        <p className="tnum text-xs text-muted-foreground">
           已完成 {data.rounds_done}
-          {data.rounds != null && `/${data.rounds}`} 轮讨论
+          {data.rounds != null && <>/{data.rounds}</>} 轮讨论
         </p>
       )}
       {data.degraded && <Badge variant="warning">曾切换到备用模型</Badge>}
-      {data.notice && <p>{data.notice}</p>}
+      {data.notice && <p className="text-xs text-muted-foreground">{data.notice}</p>}
       {!steps.length && !data.notice && <p className="text-muted-foreground">本次暂无讨论记录</p>}
-      {steps.map((step, i) => {
-        const speaks =
-          ['writing', 'expand', 'review', 'draft', 'critique', 'revise'].includes(step.kind) &&
-          step.status !== 'reused' &&
-          step.review?.executed !== false
-        const stage =
-          step.kind === 'writing' && step.status === 'reused'
-            ? '沿用已保存正文'
-            : stageLabels[step.kind] || step.actor || '记录'
-        return (
-          <motion.article
-            key={i}
-            initial={{ opacity: 0.85 }}
-            animate={{ opacity: 1 }}
-            transition={softIn}
-            className="space-y-2 rounded-lg border border-border p-3"
-          >
-            <div className="flex flex-wrap items-center gap-2">
-              <b>
-                {step.round != null && step.round > 0 && `第 ${step.round} 轮 · `}
-                {stage}
-              </b>
-              {step.actor && step.actor !== stage && <span>{step.actor}</span>}
-              {step.model_label ? (
-                <Badge variant="secondary">{step.model_label}</Badge>
-              ) : (
-                speaks && step.status !== 'running' && <span className="text-muted-foreground">历史未记录模型</span>
-              )}
-              {step.status === 'running' && <ThinkingDots />}
-              <span className="ml-auto text-muted-foreground">{stepStates[step.status]}</span>
-              {step.created_at && <time className="text-muted-foreground">{historyTime(step.created_at)}</time>}
-            </div>
-            {step.kind === 'writing' && !step.text && revision && <span>可在补写记录中查看初稿。</span>}
-            {step.text && <StepText text={step.text} />}
-            {step.review && <Review review={step.review} />}
-            {step.kind === 'expand' && revision}
-          </motion.article>
-        )
-      })}
-      {!steps.some((s) => s.kind === 'expand') && revision}
-      <Duration value={data.duration} />
+      {steps.length > 0 && (
+        <ol aria-label="创作步骤">
+          {steps.map((step, i) => {
+            const key = step.kind + '-' + i
+            return (
+              <ProcessStep
+                key={key}
+                stateKey={key}
+                step={step}
+                lastReview={i === lastReview ? record : undefined}
+                duration={hasExpansion || revision || record?.has_revision ? undefined : data.duration}
+                revision={revision}
+              />
+            )
+          })}
+        </ol>
+      )}
+      {!hasExpansion && revision}
     </div>
   )
 }

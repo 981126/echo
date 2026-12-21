@@ -1,4 +1,5 @@
 import type { ScriptDuration } from '../prompter/prompter-text'
+import type { BasisData } from './history-basis'
 import type { GenerationReview } from './generation-run-panels'
 
 export const actionLabels = {
@@ -10,7 +11,7 @@ export const actionLabels = {
   discuss: '原文讨论',
   legacy: '历史讨论',
   orphan: '历史记录，轮次不详',
-  snapshot: '历史来源，未记录所属轮次'
+  snapshot: '历史资料，未记录所属轮次'
 }
 export const statusLabels = {
   queued: '排队中',
@@ -41,7 +42,7 @@ export const stageLabels: Record<string, string> = {
   opening_check: '检查开场',
   done: '完成'
 }
-export type HistoryView = 'discussion' | 'sources' | 'revision'
+export type HistoryView = 'thinking' | 'revision'
 export interface HistoryRecord {
   record_key: string
   action: keyof typeof actionLabels
@@ -135,9 +136,8 @@ export type HistoryDetail = {
   draft_id: number
   record: HistoryRecord
 } & (
-  | { view: 'discussion'; data: DiscussionData }
+  | { view: 'thinking'; data: { basis: BasisData; sources: SourcesData; discussion: DiscussionData } }
   | { view: 'revision'; data: RevisionData }
-  | { view: 'sources'; data: SourcesData }
 )
 
 export function safeSourceUrl(input?: string | null): string | null {
@@ -159,8 +159,9 @@ export function isLive(record?: HistoryRecord): boolean {
   return record?.status === 'running' || record?.status === 'queued'
 }
 
-export function recordLabel(record: HistoryRecord): string {
+export function recordLabel(record: HistoryRecord, compact = false): string {
   const action = actionLabels[record.action] ?? (record.kind === 'generation' ? '生成' : '历史讨论')
+  if (compact) return [historyTime(record.created_at), action].join(' · ')
   const match = record.current === false ? '历史稿' : record.current ? '与保存稿一致' : '稿件未核对'
   return [historyTime(record.created_at), action, statusLabels[record.status] ?? '状态未记录', match].join(' · ')
 }

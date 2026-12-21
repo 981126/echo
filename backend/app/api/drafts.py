@@ -231,7 +231,7 @@ def history(draft_id: int, db: Session = Depends(get_db)) -> dict:
 
 @router.get("/{draft_id}/history/{record_key}", response_model=dict)
 def history_record(
-    draft_id: int, record_key: str, view: Literal["discussion", "sources", "revision"] = "discussion",
+    draft_id: int, record_key: str, view: Literal["discussion", "sources", "revision", "thinking"] = "discussion",
     db: Session = Depends(get_db),
 ) -> dict:
     draft = draft_history.visible_draft(db, draft_id)

@@ -5928,7 +5928,7 @@ export interface operations {
     history_record_api_drafts__draft_id__history__record_key__get: {
         parameters: {
             query?: {
-                view?: "discussion" | "sources" | "revision";
+                view?: "discussion" | "sources" | "revision" | "thinking";
             };
             header?: {
                 "x-access-token"?: string;

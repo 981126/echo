@@ -19,7 +19,6 @@ import {
 } from 'lucide-react'
 import MarkdownIt from 'markdown-it'
 import { apiJson } from '@/api/client'
-import { EvidencePanel } from '@/components/evidence-panel'
 import { cn } from '@/lib/utils'
 import { fmtDate, fmtTime } from '@/lib/format'
 import { Drawer, DrawerHeader, DrawerTitle, DrawerBody, DrawerFooter } from '@/components/ui/drawer'
@@ -44,6 +43,7 @@ import { editSnapshot, revisionHeaders, PublishRevision } from './draft-revision
 import { operationOwner } from '@/api/operations'
 import { DraftHistory } from './draft-history'
 import type { SourceQuote } from './history'
+import type { ReadingPosition } from './history-reading'
 import { buildDiff } from './diff'
 import { softIn } from '@/lib/motion'
 import {
@@ -179,7 +179,7 @@ export function DraftEditDrawer({
   const [unavailable, setUnavailable] = useState(false)
   const tabsRef = useRef<HTMLDivElement>(null)
   const tabScroll = useRef<Record<string, number>>({})
-  const historyScroll = useRef<Record<string, { top?: number }>>({})
+  const historyScroll = useRef<Record<string, ReadingPosition>>({})
   function selectTab(next: string) {
     const body = tabsRef.current?.parentElement
     if (body) tabScroll.current[tab] = body.scrollTop
@@ -930,11 +930,14 @@ export function DraftEditDrawer({
   const info = draft ? discussionModelInfo([], draft) : ''
   const q = draft?.quality || {}
   const modern = generationRun && generationRun.status !== 'legacy'
+  const hasSnapshot = q.outline || q.outlines?.length || q.station?.author?.length || q.station?.benchmark?.length ||
+    q.sources?.length || q.references?.length || q.online_sources?.length || q.search_queries?.length
   const linkedKey = modern ? `generation:${generationRun.run_id}`
-    : typeof q.discussion_header_id === 'number' ? `discussion:${q.discussion_header_id}` : ''
-  function openRecord(next: string) {
+    : typeof q.discussion_header_id === 'number' ? `discussion:${q.discussion_header_id}`
+    : hasSnapshot ? 'snapshot' : undefined
+  function openRecord() {
     setHistoryKey(linkedKey)
-    selectTab(next)
+    selectTab('thinking')
   }
 
   if (unavailable) return (
@@ -1044,12 +1047,12 @@ export function DraftEditDrawer({
           )}
         </AnimatePresence>
         <MotionConfig reducedMotion="user">
-        <Tabs ref={tabsRef} value={tab} onValueChange={selectTab} className="min-w-0">
-          <div className="overflow-x-auto">
+        <Tabs ref={tabsRef} value={tab} onValueChange={selectTab}
+          className={cn('min-w-0', tab === 'thinking' && 'flex h-full flex-col [&>[role=tabpanel]]:min-h-0 [&>[role=tabpanel]]:flex-1')}>
+          <div className="shrink-0 overflow-x-auto">
             <TabsList className="max-md:flex-nowrap max-md:[&>button]:px-2">
               <TabsTrigger value="edit">编辑</TabsTrigger>
-              <TabsTrigger value="discuss">模型讨论</TabsTrigger>
-              <TabsTrigger value="sources">联网来源</TabsTrigger>
+              <TabsTrigger value="thinking">AI思考</TabsTrigger>
               <TabsTrigger value="compare">正文对比</TabsTrigger>
               <TabsTrigger value="versions">版本{versions.length ? ` (${versions.length})` : ''}</TabsTrigger>
             </TabsList>
@@ -1215,14 +1218,8 @@ export function DraftEditDrawer({
             )}
 
             {editConflict && <p role="alert" className="text-xs text-warning">{editConflict}</p>}
-            {(generationRun || info || q.sources || q.online_sources || q.discussion_header_id != null) && (
-              <div className="flex flex-wrap items-center gap-2">
-                <Button size="sm" variant="outline" onClick={() => openRecord('discuss')}>查看模型讨论</Button>
-                <Button size="sm" variant="outline" onClick={() => openRecord('sources')}>查看联网来源</Button>
-              </div>
-            )}
-            {!modern && !!(q.outline || q.outlines?.length || q.station) && (
-              <EvidencePanel outlines={q.outlines} outline={q.outline} station={q.station} outlineDrift={!!q.outline_drift} />
+            {(generationRun || info || linkedKey) && (
+              <Button size="sm" variant="outline" onClick={openRecord}>查看AI思考</Button>
             )}
             {/* R-207：生成自检（红线=硬问题；口癖/高频词覆盖率/AI 腔词=只诊断、不触发重写） */}
             {!!draft?.quality?.diagnostics && (
@@ -1305,12 +1302,12 @@ export function DraftEditDrawer({
             )}
           </TabsContent>
 
-          {(tab === 'discuss' || tab === 'sources') && open && (
-            <TabsContent value={tab}>
-              <DraftHistory key={id} draftId={id} view={tab === 'discuss' ? 'discussion' : 'sources'}
+          {tab === 'thinking' && open && (
+            <TabsContent value={tab} className="h-full">
+              <DraftHistory key={id} draftId={id}
                 selected={historyKey} select={setHistoryKey} positions={historyScroll.current}
                 running={discussing} debate={debate}
-                onUnavailable={() => { autoSaver.reset(); setUnavailable(true) }}
+                onUnavailable={() => { historyScroll.current = {}; autoSaver.reset(); setUnavailable(true) }}
                 onRunning={() => { void refreshDebate(id); void refreshGenerationRun(id) }}
                 onLocate={locateSource}
                 legacyAction={!modern && canDiscuss && (

@@ -315,3 +315,212 @@ def test_correct_source_cannot_be_borrowed_from_foreign_parent(client: Client) -
     assert c.get(HISTORY + "/generation:1").status_code == 404
     sources = detail(c, "generation:2", "sources")
     assert sources["reused_from"] is None and not sources["items"]
+
+
+def test_thinking_reads_one_generation_and_reuses_existing_views(client: Client) -> None:
+    from sqlalchemy import event
+
+    c, db, d = client
+    data = {"title": d.title, "cover_text": d.cover_text, "script": d.script,
+            "claims": [{"text": "原句", "evidence_ids": ["online:1"]}],
+            "duration_revision": {"state": "accepted", "original_script": "原始稿勿提前返回"}}
+    common = {"draft_json": json.dumps(data), "attempts_json": '{"stages":{"facts":{"status":"completed"}}}'}
+    search = {"state": "ready", "mode": "live", "complete": True,
+              "providers": [{"provider": "A", "state": "ok"}, {"provider": "B", "state": "timeout"}],
+              "candidates": [{"id": i, "title": f"第一轮资料{i}"} for i in range(1, 6)],
+              "selected": [{"id": 3, "evidence_id": "online:1"}, {"id": 2, "evidence_id": "online:2"}]}
+    run(db, **common, evidence_json=json.dumps({"pitch": {"text": "第一轮讲法"}, "search": search,
+        "online_sources": [{"id": "online:1", "summary": "原网页勿提前返回"}, {"id": "online:2"}]}),
+        reviews_json=json.dumps([{"content_hash": draft_hash(d), "author_score": 4}]))
+    run(db, **common, evidence_json=json.dumps({"pitch": {"text": "第二轮讲法"}, "search": {"state": "not_needed"}}))
+    db.commit()
+    statements: list[str] = []
+    event.listen(db.connection(), "before_cursor_execute", lambda _c, _cur, sql, *_: statements.append(sql))
+    index = c.get(HISTORY).json()
+    assert [s["current"] for s in index["items"]] == [True, True]
+    first = detail(c, "generation:1", "thinking")
+    for view in ("sources", "discussion"):
+        assert first[view] == detail(c, "generation:1", view)
+    assert first["basis"]["pitch"] == {"text": "第一轮讲法"}
+    assert first["sources"]["counts"] == {"candidate": 5, "selected": 2, "cited": 1}
+    assert first["sources"]["partial"] and first["sources"]["items"][0]["quotes"][0]["location"] == "unique"
+    assert "第二轮" not in str(first) and "勿提前返回" not in str(first)
+    second = detail(c, "generation:2", "thinking")
+    assert "第一轮" not in str(second) and second["sources"]["state"] == "not_needed"
+    assert first == detail(c, "generation:1", "thinking")
+    assert statements and all(sql.lstrip().upper().startswith("SELECT") for sql in statements)
+    assert not db.new and not db.dirty and not db.deleted
+
+
+def test_thinking_public_basis_filters_nested_data_and_keeps_valid_zeroes(client: Client) -> None:
+    c, db, _ = client
+    origin = {"kind": "topic", "angle": "角度", "source_id": "PRIVATE", "evidence": {
+        "reason": "选题理由", "sources": [
+            {"kind": "comment", "id": 7, "title": "作品", "url": "https://name:PRIVATE@host.test"},
+            {"kind": "hot", "id": 2, "url": "https://host.test/news", "raw": "PRIVATE"}],
+        "quotes": [{"idea_id": 7, "text": "评论", "side": "mine", "prompt": "PRIVATE"}],
+        "author_refs": [{"kind": "asset", "id": 1, "text": "本人话语", "secret": "PRIVATE"}]}}
+    evidence = {
+        "pitch": {"source": "model", "question": "怎么做", "answer": "这样做", "analysis": "PRIVATE"},
+        "voice": {"mode": "亲历", "dimensions": [1, {}, {"label": "缺少作品编号", "quote": "无出处"},
+            {"label": "表达", "source_id": "video:3", "quote": "举例", "raw": "PRIVATE"}]},
+        "edit_pair": {"before": "甲", "after": "乙", "raw": "PRIVATE"},
+        "references": [None, {"video_id": 3, "post_id": 1, "value": 0, "comparison_count": True, "title": "参考"}],
+        "samples": [{"video_id": 3, "quote": "开场", "start_char": 0}, {"video_id": -1, "quote": "下文"}],
+        "author_assets": [{"kind": "fact", "id": 9, "content": "事实", "context": "PRIVATE",
+                           "evidence_refs": [{"video_id": 3, "quote": "当时", "internal": "PRIVATE"}]}],
+        "limitations": ["限制", " ", {}, "api_key=PRIVATE"], "questions": ["待补充", False],
+    }
+    row = run(db, input_context=json.dumps({"origin": origin, "prompt": "PRIVATE"}),
+              selected_angle_json='{"title":"本轮标题","promise":"本轮收获","raw":"PRIVATE"}',
+              evidence_json=json.dumps(evidence))
+    db.commit()
+    response = detail(c, "generation:1", "thinking")
+    assert "PRIVATE" not in str(response)
+    basis = response["basis"]
+    assert basis["pitch"] == {"source": "model", "text": "本轮标题", "question": "怎么做", "answer": "这样做"}
+    assert basis["selected_angle"] == {"title": "本轮标题", "promise": "本轮收获"}
+    assert basis["voice"]["dimensions"] == [{"label": "表达", "source_id": "video:3", "quote": "举例"}]
+    assert basis["references"] == [{"video_id": 3, "post_id": 1, "value": 0, "title": "参考"}]
+    assert basis["samples"] == [{"video_id": 3, "quote": "开场", "start_char": 0}, {"quote": "下文"}]
+    assert basis["author_assets"][0]["evidence_refs"] == [{"video_id": 3, "quote": "当时"}]
+    assert basis["edit_pair"] == {"before": "甲", "after": "乙"}
+    assert basis["questions"] == ["待补充"] and basis["limitations"][0] == "限制"
+    topic = basis["origin"]["evidence"]
+    assert "url" not in topic["sources"][0] and topic["sources"][1]["url"] == "https://host.test/news"
+    assert topic["quotes"] == [{"idea_id": 7, "text": "评论", "side": "mine"}]
+    assert topic["author_refs"] == [{"kind": "asset", "id": 1, "text": "本人话语"}]
+    row.input_context = json.dumps({"origin": {"kind": "review", "experiment": "换开头",
+        "evidence": {"start_ms": 0, "end_ms": 4300, "observation": "观察", "limitations": ["限制"]}}})
+    row.evidence_json = '{"edit_pair":{"before":"只有一边"}}'
+    db.commit()
+    basis = detail(c, "generation:1", "thinking")["basis"]
+    assert basis["origin"]["evidence"] == {"start_ms": 0, "end_ms": 4300, "observation": "观察", "limitations": ["限制"]}
+    assert basis["edit_pair"] is None
+
+
+def test_thinking_legacy_quality_only_belongs_to_exact_visible_header(client: Client) -> None:
+    c, db, d = client
+    for owner in (1, 1, 2):
+        db.add(DraftDiscussion(draft_id=1, actor="system", kind="run", content=json.dumps({"creator_id": owner})))
+    db.flush()
+    quality = {"outlines": [{"claim": "初稿", "support": "亲历", "raw": "PRIVATE"}, None, {"claim": " "}],
+               "outline": "单条", "outline_drift": True, "station": {"benchmark": [{"title": "同行", "blogger": "甲"}]}}
+    d.quality = json.dumps({"discussion_header_id": 1, **quality})
+    db.commit()
+    legacy = detail(c, "discussion:1", "thinking")["basis"]["legacy"]
+    assert legacy["outlines"] == [{"claim": "初稿", "support": "亲历"}] and legacy["outline_drift"]
+    assert legacy["station"]["benchmark"] == [{"title": "同行", "blogger": "甲"}]
+    assert detail(c, "discussion:2", "thinking")["basis"]["legacy"] is None
+    assert c.get(HISTORY + "/discussion:3?view=thinking").status_code == 404
+    for bad in (3, 999, "1", True, -1):
+        d.quality = json.dumps({"discussion_header_id": bad, **quality})
+        db.commit()
+        assert "snapshot" not in c.get(HISTORY).text
+        assert detail(c, "discussion:1", "thinking")["basis"]["legacy"] is None
+
+
+def test_thinking_unassigned_basis_shares_one_snapshot_without_inventing_search(client: Client) -> None:
+    c, db, d = client
+    for raw in ({"outline": "旧论点"}, {"station": {"author": [{"kind": "fact", "title": "旧事例"}]}}):
+        d.quality = json.dumps(raw)
+        db.commit()
+        assert [r["record_key"] for r in c.get(HISTORY).json()["items"]] == ["snapshot"]
+        data = detail(c, "snapshot", "thinking")
+        assert "旧" in str(data["basis"]["legacy"]) and "未记录所属轮次" in data["basis"]["notice"]
+        assert not data["discussion"]["steps"] and data["sources"]["state"] == "unknown"
+        assert data["sources"]["counts"] == {"candidate": None, "selected": None, "cited": None}
+    d.quality = json.dumps({"outline": "旧论点", "unassigned_search": {"sources": [{"title": "旧选文"}]}})
+    db.commit()
+    assert len(c.get(HISTORY).json()["items"]) == 1
+    data = detail(c, "snapshot", "thinking")
+    assert data["basis"]["legacy"]["outline"] == "旧论点" and "同轮" in data["basis"]["notice"]
+    assert data["sources"]["items"][0]["title"] == "旧选文"
+    d.quality = json.dumps({"outlines": [{"claim": 1}], "outline": "  ", "outline_drift": True,
+                            "station": {"benchmark": [None, {}]}, "references": [{"raw": "PRIVATE"}], "online_sources": [None]})
+    db.commit()
+    assert c.get(HISTORY).json()["items"] == []
+    assert c.get(HISTORY + "/snapshot?view=thinking").status_code == 404
+
+
+def test_thinking_bad_parent_and_permissions(client: Client) -> None:
+    c, db, d = client
+    db.add(Creator(kind="owner", name="别的博主"))
+    db.flush()
+    db.add(GenerationRun(draft_id=d.id, creator_id=2, topic="别的博主", status="succeeded"))
+    db.flush()
+    run(db, status="failed", stage="writing", error="PRIVATE", input_context='{"parent_run_id":1,"review_only":true}',
+        evidence_json='{"search":{"mode":"reuse","parent_run_id":1,"candidates":[{"id":1,"title":"PRIVATE"}]}}')
+    d.quality = '{"error":"PRIVATE"}'
+    db.commit()
+    key = "generation:2"
+    assert c.get(HISTORY + "/generation:1?view=thinking").status_code == 404
+    assert c.get(HISTORY + "/generation:9223372036854775808?view=thinking").status_code == 422
+    assert c.get(HISTORY + "/generation:2?view=bogus").status_code == 422
+    data = detail(c, key, "thinking")
+    assert data["sources"]["items"] == [] and "PRIVATE" not in str(data)
+    assert data["basis"]["notice"] == "本次未记录创作依据"
+    assert "AI思考" in c.get(ROOT + "/generation-runs/latest").json()["error"]
+    assert "AI思考" in c.get(ROOT).json()["quality"]["error"]
+    d.creator_id = 2
+    db.commit()
+    assert c.get(HISTORY + "/generation:2?view=thinking").status_code == 403
+    d.status = "deleted"
+    db.commit()
+    assert c.get(HISTORY + "/generation:2?view=thinking").status_code == 404
+
+
+def test_thinking_reuse_requires_agreeing_parent_and_keeps_only_own_material(client: Client) -> None:
+    c, db, _ = client
+    run(db, evidence_json='{"pitch":{"text":"上次讲法"}}')
+    row = run(db, input_context='{"review_only":true,"parent_run_id":1}', draft_json='{"script":"复核稿"}',
+              attempts_json='{"stages":{"writing":{"reused_from":88}}}',
+              evidence_json='{"search":{"mode":"reuse","parent_run_id":"1","candidates":[{"id":1,"title":"错误资料"}]}}')
+    db.commit()
+    data = detail(c, "generation:2", "thinking")
+    assert data["basis"]["pitch"] is None and "上次讲法" not in str(data)
+    assert data["sources"]["items"] == []
+    step = data["discussion"]["steps"][0]
+    assert step["reused_from"] is None and step["status"] != "reused"
+    row.attempts_json = '{"stages":{"writing":{"reused_from":1}}}'
+    db.commit()
+    assert detail(c, "generation:2", "thinking")["discussion"]["steps"][0]["reused_from"] == "generation:1"
+
+
+def test_thinking_migrated_and_orphan_records_stay_separate(client: Client) -> None:
+    c, db, d = client
+    db.add(DraftDiscussion(draft_id=d.id, actor="model1", kind="draft", content="旧片段"))
+    migrated = [
+        {"id": 1, "kind": "draft", "content": "旧片段"},
+        {"id": 3, "kind": "run", "content": "{}"},
+        {"id": 4, "kind": "revise", "content": "历史修订"},
+    ]
+    run(db, status="legacy", attempts_json=json.dumps({"legacy_discussions": migrated}))
+    d.quality = json.dumps({"outline": "无主论点"})
+    db.commit()
+    keys = [r["record_key"] for r in c.get(HISTORY).json()["items"]]
+    assert keys == ["orphan:1", "legacy:1:3", "snapshot"]
+    for key, text in [("orphan:1", "旧片段"), ("legacy:1:3", "历史修订")]:
+        data = detail(c, key, "thinking")
+        assert data["basis"]["legacy"] is None
+        assert [s["text"] for s in data["discussion"]["steps"]] == [text]
+        assert data["discussion"] == detail(c, key)
+
+
+def test_thinking_duplicate_migrated_header_cannot_expose_foreign_messages(client: Client) -> None:
+    c, db, d = client
+    hidden = '{"creator_id":2,"message_ids":[3]}'
+    for head in ("{}", hidden):
+        db.add(DraftDiscussion(draft_id=d.id, actor="system", kind="run", content=head))
+    migrated = [
+        {"id": 1, "kind": "run", "content": "{}"},
+        {"id": 2, "kind": "run", "content": hidden},
+        {"id": 3, "kind": "revise", "content": "其他博主的旧发言"},
+        {"id": 4, "kind": "run", "content": "{}"},
+        {"id": 5, "kind": "draft", "content": "自己的旧发言"},
+    ]
+    run(db, status="legacy", attempts_json=json.dumps({"legacy_discussions": migrated}))
+    db.commit()
+    assert c.get(HISTORY + "/legacy:1:3?view=thinking").status_code == 404
+    assert [r["record_key"] for r in c.get(HISTORY).json()["items"]] == ["discussion:1", "legacy:1:4"]
+    assert detail(c, "legacy:1:4", "thinking")["discussion"]["steps"][0]["text"] == "自己的旧发言"

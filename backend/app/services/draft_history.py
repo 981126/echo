@@ -17,6 +17,7 @@ from ..models.task import BackgroundTask
 from .creator_service import current_creator_id
 from .discussion_service import matches_discussion_task, model_label
 from .generation_validators import content_hash, draft_hash, json_dict, json_list
+from .history_basis import basis_view, legacy_basis
 from .history_safety import array, as_dict, number, objects, public_note, safe_text
 from .history_sources import source_view
 from .script_duration import duration
@@ -91,6 +92,7 @@ class _Record:
     header: dict = field(default_factory=dict)
     messages: list[dict] = field(default_factory=list)
     old: dict = field(default_factory=dict)
+    legacy: dict | None = None
 
 
 def _summary(key: str, kind: str, created: str | None, status: str = "unknown") -> dict:
@@ -207,30 +209,51 @@ def _records(db: Session, draft: Draft, *, discussions_only: bool = False) -> li
             continue
         migrated = objects(json_dict(run.attempts_json).get("legacy_discussions"))
         historical = []
+        repeated_heads: set[str] = set()
         for row in migrated:
             mid = number(row.get("id"))
-            signature = (mid or 0, safe_text(row.get("content")))
+            content = row.get("content")
+            signature = (mid or 0, content if isinstance(content, str) else "")
             if mid and signature in seen:
-                continue
+                if row.get("kind") != "run":
+                    continue
+                # 重复的头仍参与分组，避免把他人名下仅在迁移副本中的发言当作无头消息。
+                repeated_heads.add(f"legacy:{run.id}:{mid}")
             if mid:
                 seen.add(signature)
             historical.append(row)
         if historical and all(number(row.get("id")) for row in historical):
             historical.sort(key=lambda row: row["id"])
-        result.extend(_groups(historical, draft.creator_id, run.id))
+        result.extend(group for group in _groups(historical, draft.creator_id, run.id)
+                      if group.messages or group.summary["record_key"] not in repeated_heads)
         if not migrated:
             summary = _summary(f"legacy:{run.id}:empty", "legacy", None)
             summary["notice"] = "历史消息未记录或无法读取"
             result.append(_Record(summary))
 
     quality = json_dict(draft.quality)
+    header_id = quality.get("discussion_header_id")
+    legacy = legacy_basis(quality)
+    if header_id is not None:
+        # 明确的归属失效时不能退到未归属资料，也不能套到迁移前同号消息上。
+        target = f"discussion:{number(header_id)}"
+        for entry in result:
+            if entry.summary["record_key"] == target:
+                entry.legacy = legacy
+                break
+        legacy = None
     old = as_dict(quality.get("unassigned_search"))
-    if not old and not quality.get("discussion_header_id") and any(k in quality for k in _OLD_SOURCES):
+    if not old and header_id is None:
         old = quality
-    if old:
+    if not any(any(public_search_row(row, key == "search_queries").values())
+               for key in _OLD_SOURCES for row in objects(old.get(key))):
+        old = {}
+    if legacy or old:
         summary = _summary("snapshot", "snapshot", None)
-        summary["notice"] = "历史来源，未记录所属轮次"
-        result.append(_Record(summary, old=old))
+        summary["notice"] = "历史资料，未记录所属轮次" if legacy else "历史来源，未记录所属轮次"
+        if legacy and old:
+            summary["notice"] += "，无法确认创作依据和联网来源是否属于同轮"
+        result.append(_Record(summary, old=old, legacy=legacy))
 
     pending = [row for row in result if row.summary["status"] == "running" and number(row.header.get("task_id"))]
     if pending:
@@ -298,20 +321,22 @@ def _pitch_text(run: GenerationRun, pitch: dict, stage: dict) -> str:
     return "\n".join(lines)
 
 
-def _generation_steps(record: _Record, run: GenerationRun, parent: str | None) -> dict:
+def _generation_steps(record: _Record, run: GenerationRun, parent: str | None, evidence: dict) -> dict:
     attempts, data = json_dict(run.attempts_json), json_dict(run.draft_json)
-    evidence, trace = json_dict(run.evidence_json), json_dict(run.model_trace_json)
+    trace = json_dict(run.model_trace_json)
     stages = as_dict(attempts.get("stages"))
     inputs = json_dict(run.input_context)
     writing = as_dict(stages.get("writing"))
     reused = inputs.get("review_only") or writing.get("reused_from")
+    if "reused_from" in writing and parent != f"generation:{number(writing['reused_from'])}":
+        parent = None
     reviews = objects(json_list(run.reviews_json))
     revision = as_dict(data.get("duration_revision")) if record.summary["has_revision"] else {}
     steps: list[dict] = []
 
     def add(kind: str, text: str, role: str, *, review: dict | None = None, reuse: bool = False) -> None:
         stage = as_dict(stages.get(kind))
-        status = "reused" if reuse else "completed"
+        status = ("reused" if parent else "unknown") if reuse else "completed"
         if not reuse and run.stage == kind and record.summary["status"] in ("failed", "interrupted", "running"):
             status = record.summary["status"]
         steps.append(_step(kind, text, actor=role, status=status,
@@ -376,6 +401,22 @@ def _revision(run: GenerationRun | None) -> dict:
     return result
 
 
+def _sources(record: _Record, parent: str | None, evidence: dict) -> dict:
+    run = record.run
+    if not run:
+        return source_view(as_dict(record.header.get("search")), legacy=record.old,
+                           running=record.summary["status"] in _RUNNING)
+    search = as_dict(evidence.get("search"))
+    if search.get("mode") == "reuse" and parent != f"generation:{number(search.get('parent_run_id'))}":
+        return source_view({})
+    stages = as_dict(json_dict(run.attempts_json).get("stages"))
+    reviews = objects(json_list(run.reviews_json))
+    return source_view(search, evidence=evidence, data=json_dict(run.draft_json),
+                       facts_done=as_dict(stages.get("facts")).get("status") == "completed",
+                       review=reviews[-1] if reviews else None, current=record.summary["current"],
+                       parent_key=parent, running=run.status in _RUNNING)
+
+
 def history_detail(db: Session, draft: Draft, key: str, view: str) -> dict:
     if not _KEY.fullmatch(key) or any(int(part) > 2**63 - 1 for part in re.findall(r"\d+", key)):
         raise HTTPException(422, "无效的创作记录编号")
@@ -397,28 +438,18 @@ def history_detail(db: Session, draft: Draft, key: str, view: str) -> dict:
             raise HTTPException(404, "未找到本篇创作记录")
         record = found
     run = record.run
+    evidence = json_dict(run.evidence_json) if run and view != "revision" else {}
     if view == "revision":
         data = _revision(run if record.summary["has_revision"] else None)
     elif view == "sources":
-        if run:
-            evidence = json_dict(run.evidence_json)
-            search = as_dict(evidence.get("search"))
-            if search.get("mode") == "reuse" and parent != f"generation:{search.get('parent_run_id')}":
-                evidence, search = {}, {}
-            stages = as_dict(json_dict(run.attempts_json).get("stages"))
-            reviews = objects(json_list(run.reviews_json))
-            data = source_view(search, evidence=evidence, data=json_dict(run.draft_json),
-                               facts_done=as_dict(stages.get("facts")).get("status") == "completed",
-                               review=reviews[-1] if reviews else None, current=record.summary["current"],
-                               parent_key=parent if parent == f"generation:{search.get('parent_run_id')}" else None,
-                               running=run.status in _RUNNING)
-        else:
-            data = source_view(as_dict(record.header.get("search")), legacy=record.old,
-                               running=record.summary["status"] in _RUNNING)
-    elif run:
-        data = _generation_steps(record, run, parent)
+        data = _sources(record, parent, evidence)
     else:
-        data = _discussion(record)
+        data = _generation_steps(record, run, parent, evidence) if run else _discussion(record)
+        if view == "thinking":
+            basis = basis_view(evidence, json_dict(run.input_context) if run else {},
+                               json_dict(run.selected_angle_json) if run else {}, record.legacy,
+                               record.summary["notice"] if key == "snapshot" else None)
+            data = {"basis": basis, "sources": _sources(record, parent, evidence), "discussion": data}
     return {"draft_id": draft.id, "record": record.summary, "view": view, "data": data}
 
 
@@ -435,7 +466,7 @@ def public_quality(quality: dict) -> dict:
     if number(quality.get("discussion_header_id")):
         result["discussion_header_id"] = quality["discussion_header_id"]
     if quality.get("error"):
-        result["error"] = "本次创作未完成，请查看模型讨论"
+        result["error"] = "本次创作未完成，请查看AI思考"
     for key in _OLD_SOURCES:
         if key in quality:
             result[key] = [public_search_row(s, key == "search_queries") for s in objects(quality[key])]
@@ -476,7 +507,7 @@ def public_latest(result: dict) -> dict:
     }
     if result.get("status") == "failed":
         result["error"] = ("补写失败，初稿已保留" if result.get("stage") == "expand"
-                           else "本次创作未完成，请查看模型讨论")
+                           else "本次创作未完成，请查看AI思考")
     else:
         result["error"] = public_note(result.get("error"))
     return result

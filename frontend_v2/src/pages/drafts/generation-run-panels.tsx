@@ -1,11 +1,10 @@
 import { useState } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
-import { CircleAlert, ExternalLink, FileText, Lightbulb, LoaderCircle, ShieldCheck } from 'lucide-react'
+import { CircleAlert, FileText, Lightbulb, LoaderCircle, ShieldCheck } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { softIn } from '@/lib/motion'
-import { safeSourceUrl } from './history'
-import { TopicEvidence, type TopicEvidenceData } from '../topic-evidence'
+import type { TopicEvidenceData } from '../topic-evidence'
 import { Textarea } from '@/components/ui/textarea'
 import { spokenLengthLabel, type ScriptDuration } from '../prompter/prompter-text'
 
@@ -48,16 +47,8 @@ export interface GenerationAsset {
   score?: number
 }
 
-const REFERENCE_LABELS = {
-  finish_5s_rate: '5 秒完播率',
-  finish_rate: '完整播放率',
-  follower_per_1k: '每千次播放新增关注',
-  comments_per_1k: '每千次播放评论'
-}
-
 const WATCH_LABELS = { first5: '五秒留人', hold: '中段推进', follow: '关注理由', response: '讨论或共鸣' }
 const PITCH_LABELS = { model: '本次构思', selected: '已选角度', origin: '指定讲法', fallback: '按题直写' }
-const PITCH_FIELDS = { audience: '观众的困惑', stance: '这次的判断', opening: '开头', development: '中段新信息', payoff: '后文兑现' }
 
 export interface GenerationReview {
   executed?: boolean
@@ -110,11 +101,20 @@ export interface GenerationRun {
     ending?: string
   }
   evidence?: {
-    pitch?: { text?: string; question?: string; source?: keyof typeof PITCH_LABELS } & Partial<Record<keyof typeof PITCH_FIELDS, string>>
+    pitch?: { text?: string; question?: string; source?: keyof typeof PITCH_LABELS } & Partial<
+      Record<'audience' | 'stance' | 'opening' | 'development' | 'payoff', string>
+    >
     voice?: { mode: string; dimensions: { label: string; source_id: string; quote: string; purpose: string }[] }
     references?: {
-      video_id: number; post_id: number; title: string; quote: string; focus: keyof typeof REFERENCE_LABELS
-      value: number; percentile: number; comparison_count: number; snapshot_date: string
+      video_id: number
+      post_id: number
+      title: string
+      quote: string
+      focus: 'finish_5s_rate' | 'finish_rate' | 'follower_per_1k' | 'comments_per_1k'
+      value: number
+      percentile: number
+      comparison_count: number
+      snapshot_date: string
     }[]
     author_assets?: GenerationAsset[]
     samples?: { video_id: number; title: string; quote: string; reason: string; scene: string; start_char: number }[]
@@ -127,14 +127,6 @@ export interface GenerationRun {
   quality_passed: boolean
   legacy_unverified?: boolean
   error?: string
-}
-
-const KIND_LABELS: Record<string, string> = {
-  fact: '事实',
-  viewpoint: '观点',
-  experience: '经历',
-  structure: '结构',
-  expression: '表达'
 }
 
 function formatValue(value: unknown): string {
@@ -179,7 +171,6 @@ export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onAppl
 }) {
   const [supplement, setSupplement] = useState('')
   const [adding, setAdding] = useState(false)
-  const origin = run.origin
   const current = !changed && run.current !== false
   const running = run.status === 'running' || run.status === 'queued'
   const busy = reworking || running || editing
@@ -190,9 +181,6 @@ export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onAppl
   const canApply = versioned && !undoId && run.current && run.can_apply_edit
   const reviewFailed = run.status === 'failed' && run.stage === 'review'
   const pitch = run.evidence?.pitch
-  const voice = run.evidence?.voice
-  const dimensions = voice?.dimensions?.filter(d => d.label && d.source_id && d.quote?.trim()) ?? []
-  const pitchFields = (Object.keys(PITCH_FIELDS) as (keyof typeof PITCH_FIELDS)[]).filter(key => pitch?.[key]?.trim())
   const { warnings = [], preview } = run.attempts?.stages?.opening_check ?? {}
   const openings = run.blueprint?.hook?.alternatives
   const selected = run.selected_angle?.angle_id
@@ -283,94 +271,6 @@ export function GenerationRunPanels({ run, onAngle, reworking, onRequest, onAppl
           </div>
         )}
       </Section>}
-      <Section title={revised ? '创作依据' : '素材依据'} icon={<FileText className="h-3.5 w-3.5 text-accent" />}>
-        {revised && (pitch?.text || pitchFields.length > 0 || pitch?.question) && <div className="space-y-1">
-          <b>{pitch?.source ? PITCH_LABELS[pitch.source] : '选中的讲法'}{voice?.mode && ` · ${voice.mode}`}</b>
-          {pitch?.text && <p className="whitespace-pre-line">{pitch.text}</p>}
-          {pitchFields.map(key => <p key={key}><span className="text-muted-foreground">{PITCH_FIELDS[key]} · </span>{pitch?.[key]}</p>)}
-          {pitch?.question && <p>观众可能会问 · {pitch.question}</p>}
-          {pitch?.source === 'model' && <p className="text-muted-foreground">以上是本次构思与推测，不能当作本人经历或观众原话。</p>}
-        </div>}
-        {revised && dimensions.map((d, i) => (
-          <div key={i} className="space-y-1">
-            <b>{d.label}</b>
-            <span className="ml-2 text-muted-foreground">{d.source_id.replace(/^video:/, '作品 #').replace(/^asset:/, '素材 #')}</span>
-            <blockquote className="whitespace-pre-line border-l-2 border-accent/40 pl-2">{d.quote}</blockquote>
-            {d.purpose && <p className="text-muted-foreground">{d.purpose}</p>}
-          </div>
-        ))}
-        {revised && !running && !dimensions.length && !run.evidence?.samples?.length && !run.evidence?.references?.length && !run.evidence?.author_assets?.length &&
-          !run.evidence?.limitations?.some(text => text.includes('缺少本人依据')) && <p className="text-warning">缺少本人依据</p>}
-        {origin && <div className="space-y-2 border-b border-border/60 pb-2">
-          <b>{origin.kind === 'topic' ? '来自选题' : '来自复盘'} · {origin.evidence.title}</b>
-          <p>选定讲法 · {origin.angle}</p>
-          {origin.kind === 'topic' ? <>
-            <p>{origin.evidence.reason}</p>
-            <TopicEvidence evidence={origin.evidence} />
-          </> : <>
-            <p>{origin.evidence.observation}</p>
-            {origin.evidence.quote && <blockquote className="border-l-2 border-accent/40 pl-2">
-              {origin.evidence.start_ms != null && origin.evidence.end_ms != null && <span>第 {origin.evidence.start_ms / 1000}–{origin.evidence.end_ms / 1000} 秒 · </span>}
-              {origin.evidence.quote}
-            </blockquote>}
-            {origin.experiment && <p>待验证改动 · {origin.experiment}</p>}
-            {origin.evidence.target_metric && <p>观察指标 · {origin.evidence.target_metric}</p>}
-            {origin.evidence.limitations?.map(text => <p key={text} className="text-muted-foreground">{text}</p>)}
-          </>}
-        </div>}
-        {run.evidence?.limitations?.map(text => <p key={text} className="text-muted-foreground">{text}</p>)}
-        {!!run.evidence?.references?.length && <div className="space-y-2">
-          <b>历史作品参考</b>
-          <p className="text-muted-foreground">数据反映整条作品的表现，不能归因于单句。评论多也可能是批评。</p>
-          {run.evidence.references.map(ref => (
-            <div key={ref.post_id}>
-              <a href={`#/videos?edit=${ref.video_id}`} className="text-accent hover:underline">{ref.title || `原视频 #${ref.video_id}`}</a>
-              {' · '}
-              <a href={`#/video-review?post=${ref.post_id}`} className="text-accent hover:underline">
-                {REFERENCE_LABELS[ref.focus]} {ref.focus.endsWith('_rate') ? Number((ref.value * 100).toFixed(1)) + '%' : Number(ref.value.toFixed(2))}
-              </a>
-              <p className="text-muted-foreground">同账号可比作品 {ref.comparison_count} 条 · 第 {ref.percentile} 百分位 · {ref.snapshot_date}</p>
-              <blockquote className="mt-1 whitespace-pre-line border-l-2 border-accent/40 pl-2">{ref.quote}</blockquote>
-            </div>
-          ))}
-        </div>}
-        {!!run.evidence?.samples?.length && <b>本人连续口播 · 仅参考表达和节奏</b>}
-        {run.evidence?.samples?.map(sample => <div key={sample.video_id}>
-          <a href={`#/videos?edit=${sample.video_id}`} className="text-accent hover:underline">{sample.title || `原视频 #${sample.video_id}`}</a>
-          <span className="text-muted-foreground"> · {sample.scene} · {sample.reason} · 第 {sample.start_char + 1} 字起</span>
-          <blockquote className="mt-1 whitespace-pre-line border-l-2 border-accent/40 pl-2">{sample.quote}</blockquote>
-        </div>)}
-        {run.evidence?.edit_pair && <div className="space-y-1">
-          <b>你曾经这样修改</b>
-          <p className="text-muted-foreground">{run.evidence.edit_pair.before}</p>
-          <p>{run.evidence.edit_pair.after}</p>
-        </div>}
-        {run.evidence?.author_assets?.length ? run.evidence.author_assets.map((asset) => (
-          <div key={asset.id} className="rounded-md border border-border/60 p-2">
-            <Badge variant="secondary">{KIND_LABELS[asset.kind] || asset.kind}</Badge>
-            <p className="mt-1">{formatValue(asset.content)}</p>
-            {(asset.evidence_refs || []).map((ref, index) => (
-              <blockquote key={index} className="mt-1 border-l-2 border-accent/40 pl-2 text-muted-foreground">
-                “{ref.quote}”
-                {ref.video_id && <a className="ml-1 inline-flex items-center text-accent" href={`#/videos?edit=${ref.video_id}`}>原 ASR #{ref.video_id}</a>}
-              </blockquote>
-            ))}
-          </div>
-        )) : !revised && <p className="text-muted-foreground">本次没有使用作者资产；不会把外部素材冒充作者经历。</p>}
-        {!!run.evidence?.online_sources?.length && (
-          <div className="space-y-1 border-t border-border/60 pt-2">
-            <span className="text-muted-foreground">外部来源</span>
-            {run.evidence.online_sources.map((source) => {
-              const href = safeSourceUrl(source.url)
-              return href ? (
-                <a key={source.id} href={href} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1 text-accent hover:underline">
-                  <ExternalLink className="h-3 w-3" />{source.title || source.site || href}
-                </a>
-              ) : <p key={source.id}>{source.title || source.site}（未记录可打开的原文链接）</p>
-            })}
-          </div>
-        )}
-      </Section>
       <Section title="质量检查" icon={<ShieldCheck className="h-3.5 w-3.5 text-accent" />}>
         <div className="flex flex-wrap items-center gap-2">
           {!current && review.executed ? <Badge variant="warning">稿件已变更，以下为上次审稿结果</Badge> : running ? <Badge variant="secondary">进行中</Badge> : run.status === 'succeeded' && review.executed && run.quality_passed ? <Badge variant="success">质量通过</Badge> : <Badge variant="secondary">未通过</Badge>}
