@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
+from ..models.inspiration import InspirationNote
 from . import llm_router
 from .prompt_service import get_prompt
 
@@ -12,6 +13,18 @@ _SYSTEM = (
     "具体、有钩子、贴合作者（求职/面试/赚钱/知识）赛道，不超过 30 字。"
     "只输出这一个标题本身，不要解释、不要引号、不要多余文字。"
 )
+
+
+def note_payload(n: InspirationNote) -> dict:
+    return {
+        "id": n.id,
+        "text": n.text,
+        "image_url": n.image_url,
+        "source": n.source,
+        "status": n.status,
+        "draft_id": n.draft_id,
+        "created_at": n.created_at.isoformat() if n.created_at else None,
+    }
 
 
 def refine_topic(db: Session, text: str) -> str:

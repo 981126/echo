@@ -14,8 +14,10 @@ R-179 把这段口径从 `frontend_v2/src/pages/videos/types.ts` 的 `buildCards
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, load_only
 
 from ..models.platform import CreatorAccount, PlatformPost
@@ -23,14 +25,15 @@ from ..models.video import Video
 from ..models.work import Work
 from .creator_service import current_creator_id
 from .text_tags import extract_hashtags, strip_hashtags
-from .video_query import library_posts, visible_videos_query
+from .video_query import display_posts, library_posts, visible_videos_query
 from .works_service import _LIST_WORK_FIELDS, cached_cards, cards_version, latest_stats_map, stat_field_states
 
 # R-226：卡片标签与标题的固定顺序（抖音→小红书→B站，其余排最后）
 _PLATFORM_ORDER = {"douyin": 0, "xiaohongshu": 1, "bilibili": 2}
 
 # S5（R-240）：卡片快照缓存（数据版本键 + 20s TTL，版本键/锁/单飞见 works_service）
-_CARD_CACHE: dict[tuple, tuple[float, list[dict]]] = {}
+_Snapshot = tuple[list[dict], list[str]]
+_CARD_CACHE: dict[tuple, tuple[float, _Snapshot]] = {}
 
 # R-241 S5：素材库卡片不输出 page_url，云端帖查询可排除 raw（约 19KB/行）等大字段
 _CLOUD_POST_FIELDS = load_only(
@@ -188,9 +191,8 @@ def _slim_post(p: PlatformPost, stat) -> dict:
 
 def _cloud_cards(db: Session, creator_id: int) -> tuple[list[dict], set[int]]:
     """云端作品 → 卡片；同时返回被绑定的本地素材 id（本地卡片要剔除它们）。"""
-    cid = creator_id or current_creator_id(db)
-    q = library_posts(db, cid).options(_CLOUD_POST_FIELDS)
-    posts = q.order_by(PlatformPost.publish_time.desc().nullslast(), PlatformPost.id.desc()).all()
+    q = library_posts(db, creator_id, for_display=True).options(_CLOUD_POST_FIELDS)
+    posts = display_posts(q.order_by(PlatformPost.publish_time.desc().nullslast(), PlatformPost.id.desc()))
 
     work_map: dict[int, list[PlatformPost]] = {}
     singles: list[PlatformPost] = []
@@ -205,7 +207,10 @@ def _cloud_cards(db: Session, creator_id: int) -> tuple[list[dict], set[int]]:
         if work_map
         else {}
     )
-    account_map = {a.id: a for a in db.query(CreatorAccount).all()}
+    owners = {
+        aid: cid for aid, cid in db.query(CreatorAccount.id, CreatorAccount.creator_id)
+        .filter(CreatorAccount.id.in_({p.account_id for p in singles}))
+    } if singles else {}
     stat_map = latest_stats_map(db, [p.id for p in posts])
     linked = {p.local_video_id for p in posts if p.local_video_id}
     bound_videos = (
@@ -222,8 +227,7 @@ def _cloud_cards(db: Session, creator_id: int) -> tuple[list[dict], set[int]]:
         members.sort(key=lambda m: m.platform)
         groups.append(("work", wid, members, work.creator_id, work.title or members[0].title))
     for p in singles:
-        acc = account_map.get(p.account_id)
-        groups.append(("post", p.id, [p], acc.creator_id if acc else None, p.title))
+        groups.append(("post", p.id, [p], owners.get(p.account_id), p.title))
 
     out: list[dict] = []
     for kind, gid, members, owner_id, title in groups:
@@ -269,25 +273,33 @@ def _cloud_cards(db: Session, creator_id: int) -> tuple[list[dict], set[int]]:
     return out, linked
 
 
-def build_cards(db: Session, creator_id: int = 0) -> list[dict]:
-    """素材库全量卡片（已合并去重、按日期倒序）。
+def _snapshot(db: Session, creator_id: int) -> _Snapshot:
+    # 当前博主可能在另一个窗口切换。只在入口解析一次，未选中时也要沿用该范围。
+    cid = creator_id or current_creator_id(db) or 0
 
-    S5（R-240）：按数据版本键 + 20s TTL 缓存卡片快照，命中直接返回浅拷贝，
-    翻页/筛选不再全量重建；版本查询失败时降级直算（fail-open 到原逻辑）。
-    """
+    def build() -> _Snapshot:
+        cards = _build_cards(db, cid)
+        return cards, facets(cards)["tags"]
+
     try:
-        # 与 _cloud_cards/_local_cards 同口径：creator_id=0 时按当前主博主取版本
-        key = cards_version(db, creator_id or current_creator_id(db))
-    except Exception:  # noqa: BLE001 缓存版本查询失败 → fail-open 到原逻辑
-        return _build_cards(db, creator_id)
-    return cached_cards(_CARD_CACHE, key, lambda: _build_cards(db, creator_id))
+        key = cards_version(db, cid)
+    except Exception as exc:  # noqa: BLE001 版本失败时回到同范围的无缓存查询
+        if isinstance(exc, DBAPIError):
+            db.rollback()
+        return build()
+    return cached_cards(_CARD_CACHE, key, build)
+
+
+def build_cards(db: Session, creator_id: int = 0) -> list[dict]:
+    """需要完整卡片时返回独立副本，分页请求直接读取内部快照。"""
+    return deepcopy(_snapshot(db, creator_id)[0])
 
 
 def _build_cards(db: Session, creator_id: int = 0) -> list[dict]:
     """全量构建卡片（缓存未命中时执行）。"""
     cloud, linked = _cloud_cards(db, creator_id)
     videos = (
-        visible_videos_query(db, creator_id, standalone=True)
+        visible_videos_query(db, creator_id, standalone=True, resolve_current=False)
         .order_by(Video.created_at.desc())
         .all()
     )
@@ -300,7 +312,7 @@ def _likes_of(card: dict) -> list[int]:
     out: list[int] = []
     for p in card.get("cloudPosts") or []:
         stat = p.get("latest_stat") or {}
-        if stat.get("likes") is not None:
+        if stat.get("likes") is not None and "likes" not in (stat.get("unknown_fields") or []):
             out.append(int(stat["likes"]))
     return out
 
@@ -340,12 +352,7 @@ def apply_filters(cards: list[dict], f: CardFilters) -> list[dict]:
 
 def facets(cards: list[dict]) -> dict:
     """筛选项候选（标签来自**全部**卡片，不受当前筛选影响）。"""
-    tags: list[str] = []
-    for c in cards:
-        for t in c.get("tags") or []:
-            if t and t not in tags:
-                tags.append(t)
-    return {"tags": sorted(tags)}
+    return {"tags": sorted({t for c in cards for t in (c.get("tags") or []) if t})}
 
 
 def _sort_key(card: dict) -> tuple[str, str, int]:
@@ -364,21 +371,24 @@ def page(
 
     `cursor` 是上一页最后一条的 `(date, kind, id)`：滚动期间后台同步插入新条目也**不会重复/漏条**。
     """
-    cards = build_cards(db, creator_id)
-    f = filters or CardFilters()
-    filtered = apply_filters(cards, f)
-    filtered_total = len(filtered)
+    cards, tags = _snapshot(db, creator_id)
+    filtered = apply_filters(cards, filters) if filters and filters != CardFilters() else cards
+    start, end = 0, len(filtered)
     if cursor is not None:
-        # 与排序同序（日期倒序）→ 只取严格排在游标之后的
-        filtered = [c for c in filtered if _sort_key(c) < cursor]
+        # 降序有序数组中第一个组合键严格小于游标的位置。游标对应卡已被删除也适用。
+        while start < end:
+            mid = (start + end) // 2
+            if _sort_key(filtered[mid]) >= cursor:
+                start = mid + 1
+            else:
+                end = mid
     limit = max(1, min(int(limit or 20), 100))
-    items = filtered[: limit + 1]
-    has_more = len(items) > limit
-    items = items[:limit]
+    items = deepcopy(filtered[start:start + limit])
+    has_more = start + limit < len(filtered)
     return {
         "total": len(cards),
-        "filtered_total": filtered_total,
-        "facets": facets(cards),
+        "filtered_total": len(filtered),
+        "facets": {"tags": tags.copy()},
         "items": items,
         "next_cursor": _encode_cursor(items[-1]) if has_more and items else None,
         "has_more": has_more,

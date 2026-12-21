@@ -56,6 +56,10 @@ class LLMError(RuntimeError):
     """LLM 不可用（未配置 Key、网络/HTTP 失败等）或输出不可用。"""
 
 
+class LLMUnknownResult(LLMError):
+    """请求可能已受理，禁止自动重发或改走备用模型。"""
+
+
 class LLMUnusableOutput(LLMError):
     """拿到了响应但输出不可用（空正文 / 思考吃光预算 / 非法 JSON）。
 
@@ -214,6 +218,8 @@ class OpenAIClient:
                 with client.stream(
                     "POST", url, headers=headers, json=payload, timeout=timeout
                 ) as resp:
+                    if resp.status_code == 408 or resp.status_code >= 500:
+                        raise LLMUnknownResult(f"HTTP {resp.status_code}，模型调用超时，结果待核对")
                     if resp.status_code >= 300:
                         reason = {
                             401: "请检查服务端凭据", 403: "请检查访问权限",
@@ -226,16 +232,18 @@ class OpenAIClient:
                     for chunk in resp.iter_bytes():
                         chunks.append(chunk)
                         if time.monotonic() > deadline:
-                            raise LLMError(
-                                f"调用超过 {self.timeout_seconds}s 仍未返回（模型：{self.model}），按超时处理"
+                            raise LLMUnknownResult(
+                                f"结果待核对，调用超过 {self.timeout_seconds}s 仍未返回（模型：{self.model}），按超时处理"
                             )
-            except httpx.TimeoutException as exc:
+            except (httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
                 raise LLMError(f"调用超时（模型：{self.model}）：{type(exc).__name__}") from exc
+            except (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError, httpx.TimeoutException) as exc:
+                raise LLMUnknownResult(f"模型调用超时或中断，结果待核对（{type(exc).__name__}）") from exc
         finally:
             if fallback_client is not None:
                 fallback_client.close()
         if time.monotonic() > deadline:
-            raise LLMError(f"调用超过 {self.timeout_seconds}s 仍未返回（模型：{self.model}），按超时处理")
+            raise LLMUnknownResult(f"结果待核对，调用超过 {self.timeout_seconds}s 仍未返回（模型：{self.model}），按超时处理")
         try:
             data = json.loads(b"".join(chunks).decode("utf-8", "replace"))
         except json.JSONDecodeError as exc:

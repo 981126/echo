@@ -96,6 +96,8 @@ def apply_edit(
         raise HTTPException(404, "草稿不存在")
     if not draft.creator_id or draft.creator_id != current_creator_id(db):
         raise HTTPException(403, "无权访问该草稿")
+    from .operations import check_revision
+    check_revision(draft, required=False)
     run = db.get(GenerationRun, run_id, populate_existing=True)
     if not run or run.draft_id != draft_id or run.creator_id != draft.creator_id:
         raise HTTPException(404, "未找到本篇审稿")
@@ -124,6 +126,6 @@ def apply_edit(
                                 "quality_passed": False, "review_executed": False}, ensure_ascii=False)
     db.flush()
     result = {"script": draft.script, "version": draft.version, "version_id": version.id,
-              "hash": draft_hash(draft), "quality_passed": False}
+              "hash": draft_hash(draft), "quality_passed": False, "edit_revision": draft.edit_revision}
     db.commit()
     return result

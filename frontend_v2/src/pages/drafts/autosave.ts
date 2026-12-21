@@ -9,8 +9,9 @@
 //
 // R-213（断网兜底）：改动**先落本地副本**再谈服务器；网络/5xx 失败按退避重试（`online` 时立刻重试），
 //   只有服务器确认落库才清副本；4xx 是请求本身有问题，重试没意义，直接报失败。
+import { randomUuid } from '@/lib/uuid'
 import type { DraftEditState } from './edit-state'
-import { localCopyStorage } from './local-copy'
+import { createDraftCopies } from './local-copy'
 
 /** 距最后一次改动多久落库（短到几乎无感，长到不会一字一请求） */
 export const AUTOSAVE_DELAY = 900
@@ -19,7 +20,7 @@ export const AUTOSAVE_DELAY = 900
 export const RETRY_BASE = 1000
 export const RETRY_MAX = 30000
 
-export type AutoSaveStatus = 'idle' | 'dirty' | 'saving' | 'saved' | 'offline' | 'error'
+export type AutoSaveStatus = 'idle' | 'dirty' | 'saving' | 'saved' | 'offline' | 'error' | 'conflict'
 
 /** `POST/PATCH /api/drafts` 的请求体（与 `ensureSaved()` 同一口径） */
 export interface AutoSavePayload {
@@ -60,18 +61,19 @@ export function draftFingerprint(s: DraftEditState): string {
 export interface AutoSaveEnv {
   /** 读当前编辑器内容（组件里用 ref，保证回调拿到最新值） */
   read: () => DraftEditState
-  create: (body: AutoSavePayload) => Promise<{ id: number }>
-  update: (id: number, body: AutoSavePayload) => Promise<void>
+  create: (body: AutoSavePayload, operation: string) => Promise<{ id: number; edit_revision?: string }>
+  update: (id: number, body: AutoSavePayload, revision: string, operation: string) => Promise<{ edit_revision?: string } | void>
+  onConflict?: (error: unknown) => void
   /** 首次自动保存建出了草稿（页面据此记住 id / 刷新列表） */
   onCreate: (id: number) => void
   /** 自动建出的稿被清空 → 请页面逻辑删除它 */
-  onDiscard: (id: number) => void
+  onDiscard: (id: number, revision: string) => void
   /** `attempt` 仅离线重试时给（状态位显示「重试 N」） */
   onStatus: (status: AutoSaveStatus, at?: Date, attempt?: number) => void
   /** 防抖时长（测试用，默认 `AUTOSAVE_DELAY`） */
   delay?: number
   /** 本地兜底（R-213）：默认写 localStorage，单测注入假的 */
-  storage?: { write: (state: DraftEditState, id: number) => void; clear: () => void }
+  storage?: { write: (state: DraftEditState, id: number, revision?: string, operation?: string) => void; clear: () => void }
 }
 
 export interface AutoSaver {
@@ -86,16 +88,27 @@ export interface AutoSaver {
   /** 网络恢复（`online` 事件）时调用：立刻重试还没落库的内容 */
   retryNow: () => void
   /** 手动【保存】/服务端已写（讨论完成回填）后调用：记下已落库内容，避免重复写 */
-  markSaved: (s: DraftEditState) => void
+  markSaved: (s: DraftEditState, revision?: string) => void
   /** 打开草稿时调用：把服务端内容记为「已保存基线」——打开本身不算改动，不写库、不留本地副本 */
-  baseline: (s: DraftEditState) => void
+  baseline: (s: DraftEditState, revision?: string) => void
+  revision: () => string
+  saveNow: () => Promise<number>
+  pause: () => void
+  keepLocal: () => void
+  resume: (copy: DraftEditState, operation?: string) => void
   /** 组件卸载：清定时器与队列（在飞的请求与本地副本都保留） */
   dispose: () => void
 }
 
 export function createAutoSaver(env: AutoSaveEnv): AutoSaver {
   const delay = env.delay ?? AUTOSAVE_DELAY
-  const storage = env.storage ?? localCopyStorage
+  const storage = env.storage ?? createDraftCopies(0, 0)
+  let session = 0
+  let revision = ''
+  let paused = false
+  let failure: unknown
+  let flight: Promise<void> | null = null
+  let retry: { state: DraftEditState; operation: string } | null = null
   let timer: ReturnType<typeof setTimeout> | null = null
   let retryTimer: ReturnType<typeof setTimeout> | null = null
   let attempt = 0 // 连续失败次数（退避用；成功即归零）
@@ -104,7 +117,6 @@ export function createAutoSaver(env: AutoSaveEnv): AutoSaver {
   let pending: DraftEditState | null = null // 最新一份还没确认落库的内容（断网重试用它，不读已重置的编辑态）
   let queue: DraftEditState | null = null // 待落库内容（后写覆盖先写）
   let lastSnapshot: DraftEditState | null = null // 最近一次排期/落库/基线的 state 对象（R-243：O(1) 变化判断）
-  let pumping = false
   let discardOnCreate = false // 极端：建稿那一次还在飞，作者已清空并关了抽屉
 
   function clearTimer() {
@@ -129,14 +141,20 @@ export function createAutoSaver(env: AutoSaveEnv): AutoSaver {
     pending = null
     lastSnapshot = null
     storage.clear()
-    env.onDiscard(id)
+    env.onDiscard(id, revision)
   }
 
   /** 请求失败：4xx 是请求本身有问题（重试没意义）→ 报失败；其余（断网/超时/5xx）→ 退避重试 */
   function handleFailure(error: unknown) {
+    failure = error
     const status = Number((error as { status?: number } | null)?.status || 0)
     if (status >= 400 && status < 500) {
-      env.onStatus('error')
+      retry = null
+      if ([403, 404, 409].includes(status)) {
+        pause()
+        env.onConflict?.(error)
+        env.onStatus('conflict')
+      } else env.onStatus('error')
       return
     }
     attempt += 1
@@ -148,70 +166,121 @@ export function createAutoSaver(env: AutoSaveEnv): AutoSaver {
     }, Math.min(RETRY_BASE * 2 ** (attempt - 1), RETRY_MAX))
   }
 
-  async function persist(snap: DraftEditState) {
-    if (isBlankDraft(snap)) return
-    const fp = draftFingerprint(snap)
-    if (fp === savedFp) return
-    env.onStatus('saving')
-    try {
-      const body = draftBody(snap)
+  async function pump(opened: number) {
+    while (queue && session === opened && !paused) {
+      // 未确认的新建必须先核对原动作，确认编号后才能 PATCH 后续编辑。
+      const snap = retry?.state ?? queue
+      const operation = retry?.operation ?? randomUuid()
+      if (snap === queue) queue = null
+      const fp = draftFingerprint(snap)
+      if (isBlankDraft(snap) || fp === savedFp) continue
       const id = snap.id || createdId
-      if (id) {
-        await env.update(id, body)
-      } else {
-        const row = await env.create(body)
-        createdId = row.id
-        env.onCreate(row.id)
-        if (discardOnCreate) {
-          // 保存期间作者清空并关了抽屉：刚建出来的空稿立刻丢掉
-          discardOnCreate = false
-          discard()
-          return
+      failure = null
+      env.onStatus('saving')
+      retry = {state:snap, operation}
+      if (!pending || pending === snap) storage.write(snap, id, revision, operation)
+      try {
+        const body = draftBody(snap)
+        if (id) {
+          const result = await env.update(id, body, revision, operation)
+          if (session !== opened || paused) return
+          revision = result?.edit_revision ?? revision
+        } else {
+          const row = await env.create(body, operation)
+          if (session !== opened || paused) return
+          createdId = row.id
+          revision = row.edit_revision ?? ''
+          env.onCreate(row.id)
+          if (discardOnCreate) {
+            discardOnCreate = false
+            retry = null
+            discard()
+            return
+          }
         }
+      } catch (error) {
+        if (session === opened) handleFailure(error)
+        return
       }
+      retry = null
       savedFp = fp
       attempt = 0
       clearRetry()
-      // 只有「没有更新的未落库内容」时才清本地副本，否则会把并发期间的改动一起清掉
-      if (!pending || draftFingerprint(pending) === fp) {
+      const latest = lastSnapshot ?? pending
+      if (latest && draftFingerprint(latest) !== fp) {
+        pending = latest
+        storage.write(latest, latest.id || createdId, revision)
+        env.onStatus('dirty')
+      } else {
         pending = null
         storage.clear()
+        env.onStatus('saved', new Date())
       }
-      env.onStatus('saved', new Date())
-    } catch (error) {
-      handleFailure(error)
-    }
-  }
-
-  async function pump() {
-    if (pumping) return
-    pumping = true
-    try {
-      while (queue) {
-        const snap = queue
-        queue = null
-        await persist(snap)
-      }
-    } finally {
-      pumping = false
     }
   }
 
   function enqueue(snap: DraftEditState) {
+    if (paused) return
     queue = snap
-    void pump()
+    if (flight) return
+    const opened = session
+    flight = pump(opened).finally(() => {
+      if (session !== opened) return
+      flight = null
+      if (queue && !failure && !paused) enqueue(queue)
+    })
+  }
+
+  function pause() {
+    paused = true
+    clearTimer()
+    clearRetry()
+    queue = null
+    retry = null
+    keepLocal()
+  }
+
+  function keepLocal() {
+    const snap = lastSnapshot ?? pending
+    if (!snap || isBlankDraft(snap) || draftFingerprint(snap) === savedFp) return
+    storage.write(snap, snap.id || createdId, revision, retry?.operation)
+  }
+
+  function resume(copy: DraftEditState, operation?: string) {
+    paused = false
+    failure = null
+    if (operation) retry = {state:copy, operation}
+  }
+
+  async function saveNow() {
+    const opened = session
+    const snap = env.read()
+    if (paused) throw new Error('请先核对最新稿')
+    flush()
+    await flight
+    if (opened !== session) throw new Error('稿件已切换')
+    if (failure) throw failure
+    if (paused || draftFingerprint(snap) !== savedFp || draftFingerprint(env.read()) !== savedFp) {
+      throw new Error('内容有新修改，请确认后再试')
+    }
+    return snap.id || createdId
   }
 
   /** 记下「这份还没落库」并写本地副本（R-213：先留本地，再谈服务器；R-243：只在防抖回调/flush 调用） */
   function remember(snap: DraftEditState) {
     pending = snap
     lastSnapshot = snap
-    storage.write(snap, snap.id || createdId)
+    if (flight || retry) storage.write(snap, snap.id || createdId, revision, retry?.operation)
   }
 
   function schedule() {
     clearTimer()
     const cur = env.read()
+    if (paused) {
+      lastSnapshot = cur
+      timer = setTimeout(keepLocal, delay)
+      return
+    }
     if (isBlankDraft(cur)) {
       // 空稿不留本地副本（关闭时会走「空稿自动删除」）
       if (!createdId) return
@@ -235,7 +304,7 @@ export function createAutoSaver(env: AutoSaveEnv): AutoSaver {
         storage.clear()
         return
       }
-      if (draftFingerprint(snap) === savedFp) {
+      if (!flight && !retry && draftFingerprint(snap) === savedFp) {
         // 服务器已经有了这份内容（例如改回原内容 / 自动建稿后 id 回填只换了对象引用），副本没用了；
         // 刚置的 dirty 收回 saved，保持状态条与「服务端已是最新」一致（不额外发请求）。
         pending = null
@@ -251,21 +320,23 @@ export function createAutoSaver(env: AutoSaveEnv): AutoSaver {
   /** 不等防抖，立刻保存一次（内容为空则什么都不做） */
   function flush() {
     clearTimer()
+    if (paused) return keepLocal()
     const cur = env.read()
-    if (isBlankDraft(cur)) return
+    if (isBlankDraft(cur) || (!flight && !retry && draftFingerprint(cur) === savedFp)) return
     remember(cur)
     enqueue(cur)
   }
 
   function closeOut() {
     clearTimer()
+    if (paused) return keepLocal()
     const cur = env.read()
     if (isBlankDraft(cur)) {
       pending = null
       if (createdId) {
         queue = null
         discard()
-      } else if (pumping) {
+      } else if (flight) {
         discardOnCreate = true
       }
       return
@@ -274,13 +345,18 @@ export function createAutoSaver(env: AutoSaveEnv): AutoSaver {
   }
 
   function retryNow() {
+    if (paused) return
     clearRetry()
     attempt = 0
     if (!pending && !queue) return
     enqueue((pending ?? queue) as DraftEditState)
   }
 
-  function markSaved(s: DraftEditState) {
+  function markSaved(s: DraftEditState, next?: string) {
+    if (paused) return
+    revision = next ?? revision
+    retry = null
+    failure = null
     clearTimer()
     clearRetry()
     queue = null
@@ -293,7 +369,8 @@ export function createAutoSaver(env: AutoSaveEnv): AutoSaver {
   }
 
   /** 打开草稿：把当前内容当作「服务器已保存」的基线（不清本地副本，留给 R-213 兜底判断） */
-  function baseline(s: DraftEditState) {
+  function baseline(s: DraftEditState, next?: string) {
+    revision = next ?? revision
     clearTimer()
     pending = null
     lastSnapshot = s
@@ -301,6 +378,8 @@ export function createAutoSaver(env: AutoSaveEnv): AutoSaver {
   }
 
   function dispose() {
+    keepLocal()
+    session++
     clearTimer()
     clearRetry()
     queue = null
@@ -308,6 +387,12 @@ export function createAutoSaver(env: AutoSaveEnv): AutoSaver {
   }
 
   function reset() {
+    session++
+    revision = ''
+    paused = false
+    flight = null
+    retry = null
+    failure = null
     clearTimer()
     clearRetry()
     queue = null
@@ -319,5 +404,5 @@ export function createAutoSaver(env: AutoSaveEnv): AutoSaver {
     discardOnCreate = false
   }
 
-  return { reset, schedule, flush, closeOut, retryNow, markSaved, baseline, dispose }
+  return { reset, schedule, flush, closeOut, retryNow, markSaved, baseline, dispose, saveNow, pause, keepLocal, resume, revision: () => revision }
 }

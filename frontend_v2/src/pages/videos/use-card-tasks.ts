@@ -9,6 +9,7 @@ export interface CardTaskState {
   note: string
   taskId?: number
   local?: boolean
+  failed?: boolean
 }
 
 export interface TaskRow {
@@ -64,21 +65,26 @@ export function claimPool(
 // 卡片同步进度：点击即时本地过渡 → 服务端任务接管（SSE 为主、5s 轮询兜底）
 export function useCardTasks(cards: CardItem[], onSettled?: () => void) {
   const [tasks, setTasks] = useState<Record<string, CardTaskState>>({})
+  const active = useRef(false)
+  const claimed = useRef(new Map<string, number>())
   const tasksRef = useRef(tasks)
   tasksRef.current = tasks
   const cardsRef = useRef(cards)
   cardsRef.current = cards
   const timersRef = useRef<Record<string, ReturnType<typeof setInterval>>>({})
-  const rampsRef = useRef<Record<string, ReturnType<typeof setInterval>>>({})
+  const rampsRef = useRef(new Set<string>())
+  const rampTimer = useRef<ReturnType<typeof setInterval> | null>(null)
   const onSettledRef = useRef(onSettled)
   onSettledRef.current = onSettled
   // R-220：未认领池——恢复扫描/SSE 收到但卡片还没加载的任务（taskId → TaskRow）
   const poolRef = useRef<Map<number, TaskRow>>(new Map())
 
   const stopRamp = useCallback((key: string) => {
-    const t = rampsRef.current[key]
-    if (t) clearInterval(t)
-    delete rampsRef.current[key]
+    rampsRef.current.delete(key)
+    if (!rampsRef.current.size && rampTimer.current) {
+      clearInterval(rampTimer.current)
+      rampTimer.current = null
+    }
   }, [])
 
   const clearKey = useCallback(
@@ -87,8 +93,11 @@ export function useCardTasks(cards: CardItem[], onSettled?: () => void) {
       const t = timersRef.current[key]
       if (t) clearInterval(t)
       delete timersRef.current[key]
+      claimed.current.delete(key)
       setTimeout(() => {
+        if (!active.current) return
         setTasks((prev) => {
+          if (prev[key]?.progress !== 100 || prev[key].failed || claimed.current.has(key)) return prev
           const next = { ...prev }
           delete next[key]
           return next
@@ -101,11 +110,12 @@ export function useCardTasks(cards: CardItem[], onSettled?: () => void) {
   const applyTask = useCallback(
     (key: string, t: TaskRow): boolean => {
       if (t.status === 'running' || t.status === 'pending') {
+        claimed.current.set(key, t.id)
         stopRamp(key) // 服务端任务接管后停掉本地过渡
         setTasks((prev) => ({
           ...prev,
           [key]: {
-            progress: Math.max(prev[key]?.progress ?? 2, Math.min(99, Number(t.progress) || 2)),
+            progress: Math.max(prev[key]?.taskId === t.id ? prev[key].progress : 2, Math.min(99, Number(t.progress) || 2)),
             note: t.note || prev[key]?.note || '同步中…',
             taskId: t.id
           }
@@ -117,7 +127,7 @@ export function useCardTasks(cards: CardItem[], onSettled?: () => void) {
       if (t.status === 'done') {
         setTasks((prev) => ({ ...prev, [key]: { progress: 100, note: '同步完成', taskId: t.id } }))
       } else {
-        setTasks((prev) => ({ ...prev, [key]: { progress: prev[key]?.progress ?? 0, note: '同步失败', taskId: t.id } }))
+        setTasks((prev) => ({ ...prev, [key]: { progress: 100, note: t.error || '同步失败', failed: true } }))
       }
       clearKey(key)
       onSettledRef.current?.()
@@ -128,10 +138,12 @@ export function useCardTasks(cards: CardItem[], onSettled?: () => void) {
 
   const pollTask = useCallback(
     (key: string, taskId: number) => {
+      if (!active.current) return
       if (timersRef.current[key]) clearInterval(timersRef.current[key])
       timersRef.current[key] = setInterval(async () => {
         try {
           const t = await apiJson<TaskRow>(`/api/tasks/${taskId}`)
+          if (!active.current || claimed.current.get(key) !== taskId) return
           if (applyTask(key, t)) {
             clearInterval(timersRef.current[key])
             delete timersRef.current[key]
@@ -144,30 +156,43 @@ export function useCardTasks(cards: CardItem[], onSettled?: () => void) {
     [applyTask]
   )
 
-  // 点击同步后立刻调用：本地过渡动画（不等服务端任务注册）
-  const begin = useCallback(
-    (key: string, note = '数据/评论同步中…') => {
-      stopRamp(key)
-      setTasks((prev) => ({ ...prev, [key]: { progress: Math.max(prev[key]?.progress ?? 0, 5), note, local: true } }))
-      rampsRef.current[key] = setInterval(() => {
-        setTasks((prev) => {
+  // 一批卡片共用一个过渡计时器，每帧只更新一次状态。
+  const begin = useCallback((keys: string | string[], note = '数据/评论同步中…') => {
+    const started = Array.isArray(keys) ? keys : [keys]
+    for (const key of started) rampsRef.current.add(key)
+    setTasks(prev => {
+      const next = { ...prev }
+      for (const key of started) next[key] = { progress: 5, note, local: true }
+      return next
+    })
+    if (rampTimer.current) return
+    rampTimer.current = setInterval(() => {
+      const pending = [...rampsRef.current].filter(key => {
+        if ((tasksRef.current[key]?.progress ?? 0) < 60) return true
+        stopRamp(key)
+        return false
+      })
+      if (!pending.length) return
+      setTasks(prev => {
+        const next = { ...prev }
+        for (const key of pending) {
           const cur = prev[key]
-          if (!cur || cur.taskId) return prev // 服务端接管即停
-          if (cur.progress >= 60) return prev
-          return { ...prev, [key]: { ...cur, progress: cur.progress + Math.max(0.5, (60 - cur.progress) * 0.04) } }
-        })
-      }, 200)
-    },
-    [stopRamp]
-  )
+          if (cur?.local) next[key] = { ...cur, progress: Math.min(60, cur.progress + Math.max(0.5, (60 - cur.progress) * 0.04)) }
+        }
+        return next
+      })
+    }, 200)
+  }, [stopRamp])
 
   // 服务端任务接管（同步接口返回的 media.task_id 直接传入）
   const claim = useCallback(
     (key: string, taskId: number, progress = 2, note = '同步中…') => {
+      if (!active.current) return
+      claimed.current.set(key, taskId)
       stopRamp(key)
       setTasks((prev) => ({
         ...prev,
-        [key]: { progress: Math.max(prev[key]?.progress ?? 0, progress), note, taskId }
+        [key]: { progress: Math.max(prev[key]?.taskId === taskId ? prev[key].progress : 0, progress), note, taskId }
       }))
       pollTask(key, taskId)
     },
@@ -176,11 +201,12 @@ export function useCardTasks(cards: CardItem[], onSettled?: () => void) {
 
   // 无需补齐（skip）或同步请求结束：完成并清除
   const finish = useCallback(
-    (key: string, ok = true, note?: string) => {
+    (key: string, ok = true, note?: string, refresh = true) => {
+      if (!active.current || claimed.current.has(key)) return
       stopRamp(key)
-      setTasks((prev) => ({ ...prev, [key]: { progress: 100, note: note ?? (ok ? '同步完成' : '同步失败') } }))
+      setTasks((prev) => ({ ...prev, [key]: { progress: 100, failed: !ok, note: note ?? (ok ? '同步完成' : '同步失败') } }))
       clearKey(key)
-      onSettledRef.current?.()
+      if (refresh) onSettledRef.current?.()
     },
     [clearKey, stopRamp]
   )
@@ -238,19 +264,23 @@ export function useCardTasks(cards: CardItem[], onSettled?: () => void) {
   const refreshActive = useCallback(async () => {
     try {
       const list = await apiJson<TaskRow[]>('/api/tasks?status=pending,running&kind=platform_media,card_sync&limit=200')
-      for (const t of list || []) ingestTask(t)
+      if (active.current) for (const t of list || []) ingestTask(t)
     } catch {
       /* 静默 */
     }
   }, [ingestTask])
 
   useEffect(() => {
+    active.current = true
     void refreshActive()
     const timers = timersRef.current
     const ramps = rampsRef.current
     return () => {
+      active.current = false
       Object.values(timers).forEach(clearInterval)
-      Object.values(ramps).forEach(clearInterval)
+      ramps.clear()
+      if (rampTimer.current) clearInterval(rampTimer.current)
+      rampTimer.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -269,7 +299,7 @@ export function useCardTasks(cards: CardItem[], onSettled?: () => void) {
     }
   }, [cards, applyTask, pollTask])
 
-  const hasTask = useCallback((key: string) => !!tasksRef.current[key]?.taskId, [])
+  const hasTask = useCallback((key: string) => claimed.current.has(key), [])
 
   return { tasks, begin, claim, finish, refreshActive, hasTask }
 }

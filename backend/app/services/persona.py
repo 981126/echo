@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+from contextvars import copy_context
+
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -490,7 +492,8 @@ class PersonaService:
             with ThreadPoolExecutor(
                 max_workers=min(_MERGE_PARALLEL, len(chunks)), thread_name_prefix="echo-persona"
             ) as pool:
-                merged_parts = list(pool.map(_merge_chunk, chunks))
+                futures = [pool.submit(copy_context().run, _merge_chunk, chunk) for chunk in chunks]
+                merged_parts = [f.result() for f in futures]
             reduced = collect_profile(merged_parts)
             if _profile_size(reduced) >= _profile_size(profile):
                 break

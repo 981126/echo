@@ -23,6 +23,7 @@ from .author_assets import validate_asset_evidence
 from .generation_validators import json_list, matches_experience, script_hash
 from ..models.platform import CreatorAccount, PlatformPost, PlatformPostStat
 from ..models.video import Video
+from .video_query import display_posts, post_bindings_match_creator
 from ..models.video_review import DouyinPostMetric
 from .creator_service import current_creator_id, get_visible_account, visible_accounts
 from .video_review_comparison import build_comparison
@@ -78,10 +79,9 @@ def candidates(db: Session, query: str = "", limit: int = 20) -> list[dict]:
     q = db.query(PlatformPost).filter(PlatformPost.account_id.in_(account_ids))
     if query.strip():
         q = q.filter(PlatformPost.title.contains(query.strip()))
-    rows = (
+    rows = display_posts(
         q.order_by(PlatformPost.publish_time.desc().nulls_last(), PlatformPost.id.desc())
         .limit(max(1, min(int(limit), 50)))
-        .all()
     )
     post_ids = [row.id for row in rows]
     stats: dict[int, PlatformPostStat] = {}
@@ -116,7 +116,9 @@ def bind(
     publish_url: str = "",
 ) -> dict:
     """绑定作品并立即回填；返回 performance。"""
-    post = db.get(PlatformPost, post_id, with_for_update=True)
+    post = db.query(PlatformPost).filter(
+        PlatformPost.id == post_id, post_bindings_match_creator(),
+    ).with_for_update().first()
     db.refresh(draft, with_for_update=True)
     if post is None:
         raise ValueError("作品不存在")
@@ -250,6 +252,8 @@ def _adoption(db: Session, draft: Draft, post: PlatformPost, metric: dict, versi
     run = runs[0]
     result["run_id"] = run.id
     video = db.get(Video, post.local_video_id) if post.local_video_id else None
+    if video and video.creator_id != draft.creator_id:
+        video = None
     if not video or video.creator_id != draft.creator_id or not video.transcript or video.transcript.asr_provider == "mock":
         return {**result, "reason": "缺少该作品对应的本人口播转写"}
     tr = video.transcript

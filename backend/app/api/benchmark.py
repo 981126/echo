@@ -20,7 +20,9 @@ from ..services.benchmark import (
 from ..services.creator_service import get_current_creator, get_visible_creator
 from ..tasks import find_running_task, start_task
 
-router = APIRouter()
+from .operation_route import OperationRoute
+
+router = APIRouter(route_class=OperationRoute)
 
 
 def _owner(db: Session) -> Creator:

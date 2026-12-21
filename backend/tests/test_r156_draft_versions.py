@@ -220,8 +220,8 @@ def test_finalize_updates_and_snapshots(db, monkeypatch):
 
 def test_finalize_pure_manual_never_triggers_diff(db, monkeypatch):
     """R-210：纯手写稿（链中无 AI 侧版本）多次定稿也不触发差异分析——手写稿只学正文。"""
-    _owner(db)
-    d = Draft(title="手写", script="旧正文")
+    owner = _owner(db)
+    d = Draft(creator_id=owner.id, title="手写", script="旧正文")
     db.add(d)
     db.commit()
     kinds: list[str] = []

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from fastapi import HTTPException
-from sqlalchemy import ColumnElement, or_
+from sqlalchemy import ColumnElement, and_, or_, select
 from sqlalchemy.orm import Query, Session
 
 from ..core.timeutil import now
 from ..models.platform import Creator, CreatorAccount, PlatformPost
 from ..models.video import Video
+from ..models.work import Work
 from .creator_service import current_creator_id, visible_accounts, visible_creators
 
 
@@ -19,19 +20,63 @@ def visible_platform_posts(db: Session) -> Query[PlatformPost]:
     )
 
 
-def library_posts(db: Session, creator_id: int | None = None) -> Query[PlatformPost]:
-    accounts = visible_accounts(db).filter(CreatorAccount.enabled.is_(True))
-    if creator_id:
-        accounts = accounts.filter(CreatorAccount.creator_id == creator_id)
-    return db.query(PlatformPost).filter(
-        PlatformPost.library_hidden_at.is_(None),
-        PlatformPost.account_id.in_(accounts.with_entities(CreatorAccount.id)),
+def post_binding_checks() -> tuple[ColumnElement[bool], ColumnElement[bool]]:
+    """只认原帖账号归属。旧作品或视频未填归属时继续兼容。"""
+    owner = (
+        select(CreatorAccount.creator_id).where(CreatorAccount.id == PlatformPost.account_id)
+        .correlate(PlatformPost).scalar_subquery()
+    )
+    foreign_work = select(Work.id).where(
+        Work.id == PlatformPost.work_id, Work.creator_id != owner,
+    ).correlate(PlatformPost).exists()
+    foreign_video = select(Video.id).where(
+        Video.id == PlatformPost.local_video_id, Video.creator_id != owner,
+    ).correlate(PlatformPost).exists()
+    return (
+        or_(PlatformPost.work_id.is_(None), ~foreign_work),
+        or_(PlatformPost.local_video_id.is_(None), ~foreign_video),
     )
 
 
-def visible_videos_query(db: Session, creator_id: int = 0, *, standalone: bool = False) -> Query[Video]:
+def post_bindings_match_creator() -> ColumnElement[bool]:
+    """写入和后台执行只接受归属一致的关联。"""
+    return and_(*post_binding_checks())
+
+
+def display_post(post: PlatformPost, work_ok: bool, video_ok: bool) -> PlatformPost:
+    """历史错绑只遮掉错误的关联，原帖仍可见，不能修改会话里的 ORM 实体。"""
+    if work_ok and video_ok:
+        return post
+    loaded = vars(post)
+    view = PlatformPost(**{c.name: loaded[c.name] for c in PlatformPost.__table__.columns if c.name in loaded})
+    if not work_ok:
+        view.work_id = None
+    if not video_ok:
+        view.local_video_id = None
+    return view
+
+
+def display_posts(query: Query[PlatformPost]) -> list[PlatformPost]:
+    return [display_post(p, work_ok, video_ok) for p, work_ok, video_ok in query.add_columns(*post_binding_checks())]
+
+
+def library_posts(db: Session, creator_id: int | None = None, *, for_display: bool = False) -> Query[PlatformPost]:
+    accounts = visible_accounts(db).filter(CreatorAccount.enabled.is_(True))
+    if creator_id:
+        accounts = accounts.filter(CreatorAccount.creator_id == creator_id)
+    query = db.query(PlatformPost).filter(
+        PlatformPost.library_hidden_at.is_(None),
+        PlatformPost.account_id.in_(accounts.with_entities(CreatorAccount.id)),
+    )
+    # 只读列表由 display_posts 单独核验每种关联。其余入口不允许利用错绑继续写入。
+    return query if for_display else query.filter(post_bindings_match_creator())
+
+
+def visible_videos_query(
+    db: Session, creator_id: int = 0, *, standalone: bool = False, resolve_current: bool = True,
+) -> Query[Video]:
     """视频列表保留可用的绑定视频。素材墙把绑定素材统一交给云端组卡，隐藏时不退回本地卡。"""
-    cid = creator_id or current_creator_id(db)
+    cid = creator_id or (current_creator_id(db) if resolve_current else None)
     owners = visible_creators(db).with_entities(Creator.id)
     q = db.query(Video).filter(Video.library_hidden_at.is_(None))
     if cid:

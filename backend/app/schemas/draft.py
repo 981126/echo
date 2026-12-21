@@ -12,6 +12,8 @@ class DraftOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    creator_id: int | None = None
+    edit_revision: str = ""
     video_id: Optional[int] = None
     work_id: Optional[int] = None
     post_id: Optional[int] = None

@@ -197,7 +197,7 @@ def _rework_reference(draft: Draft, latest: GenerationRun | None) -> dict[str, A
 
 def start_rework(db: Session, draft_id: int, angle_id: str = "", *, supplement: str | None = None, retry: bool = False, review_only: bool = False) -> tuple[int, int]:
     draft = db.get(Draft, draft_id, with_for_update=True, populate_existing=True)
-    if draft is None:
+    if draft is None or draft.status == "deleted":
         raise ValueError("草稿不存在")
     latest = (
         db.query(GenerationRun)
@@ -297,7 +297,11 @@ def discussion_task(db: Session, payload: dict) -> dict:
         raise ValueError("草稿不存在")
     creator_id = payload.get("creator_id", draft.creator_id)
     record = DiscussionRun(db, "discuss", creator_id, payload.get("task_id"), draft_id)
-    record.check()
+    record.check(lock=True)
+    db.refresh(draft)
+    if payload.get("base_edit_revision", draft.edit_revision) != draft.edit_revision:
+        draft_status.set_failed(db, draft_id, "稿件已更新，请核对原稿", kind="discuss")
+        raise ValueError("稿件已更新，请核对原稿")
     if not list_versions(db, draft.id):
         finalize_version(db, draft, source="ai_discuss", note="讨论前")
     source_text = str(payload.get("source_text") or "")
@@ -329,7 +333,8 @@ def start_discussion(db: Session, draft_id: int) -> int:
     draft_status.set_running(db, draft.id, "正在准备讨论…", kind="discuss", phase="queued")
     return start_task(
         "draft_discuss",
-        {"draft_id": draft.id, "creator_id": draft.creator_id, "source_text": source_text, "source_title": source_title},
+        {"draft_id": draft.id, "creator_id": draft.creator_id, "base_edit_revision": draft.edit_revision,
+         "source_text": source_text, "source_title": source_title},
         discussion_task,
     )
 

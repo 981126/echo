@@ -1418,7 +1418,9 @@ def prepare_transcribe(db: Session, post_id: int) -> dict:
     transcript = db.query(Transcript).filter_by(video_id=video.id).first()
     if transcript is not None and transcript.asr_status == "done" and (transcript.transcript_text or transcript.corrected_text):
         raise RuntimeError("该作品已有转写文案")
-    return {"video_id": video.id}
+    from .ingest import import_plan
+
+    return import_plan(db, video)
 
 
 def prepare_post_refresh(db: Session, post_id: int, force: bool) -> dict:

@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from contextvars import copy_context
+
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Iterable
@@ -65,7 +67,7 @@ def gather(
     if not items:
         return results
     with ThreadPoolExecutor(max_workers=max(1, min(int(workers), len(items))), thread_name_prefix="echo-sync") as ex:
-        future_map = {ex.submit(fn, it): it for it in items}
+        future_map = {ex.submit(copy_context().run, fn, it): it for it in items}
         for fut in as_completed(future_map):
             item = future_map[fut]
             try:
@@ -125,7 +127,7 @@ def gather_media(
         return results
     try:
         executor = _media_executor()
-        future_map = {executor.submit(fn, it): it for it in items}
+        future_map = {executor.submit(copy_context().run, fn, it): it for it in items}
     except Exception:  # noqa: BLE001 执行器异常 → 退化为串行（保持既有行为，不丢任务）
         for item in items:
             try:

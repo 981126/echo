@@ -17,6 +17,7 @@ from ..models.draft_version import DraftVersion
 from ..schemas.draft import DraftCreate, DraftOut, DraftPublishIn, DraftUpdate
 from ..services import draft_flow, draft_history, draft_status
 from ..services.llm import LLMError
+from ..services.operations import check_revision
 from ..services.creator_service import current_creator_id
 from ..services.draft_meta_suggest import suggest_meta_task
 from ..services.draft_selection_rewrite import rewrite_selection_text
@@ -34,7 +35,9 @@ from ..services.feedback import add_feedback
 from ..services.generation_pipeline import generation_run_payload
 from ..tasks import find_running_task, start_task
 
-router = APIRouter()
+from .operation_route import OperationRoute
+
+router = APIRouter(route_class=OperationRoute)
 
 
 def _persona_version(db: Session) -> int:
@@ -154,13 +157,7 @@ def rewrite_selection(payload: RewriteSelectionIn, db: Session = Depends(get_db)
 @router.post("/{draft_id}/suggest-meta", response_model=dict)
 def suggest_meta(draft_id: int, db: Session = Depends(get_db)):
     """基于脚本正文 + 人设生成标题/封面字/素材标签候选（R-224）。"""
-    from ..services.creator_service import current_creator_id
-
-    draft = db.get(Draft, draft_id)
-    if draft is None:
-        raise HTTPException(status_code=404, detail="草稿不存在")
-    if draft.creator_id != current_creator_id(db):
-        raise HTTPException(status_code=403, detail="无权访问该草稿")
+    draft_history.visible_draft(db, draft_id)
     tid = find_running_task("draft_suggest_meta", {"draft_id": draft_id})
     if tid:
         return {"task_id": tid}
@@ -171,9 +168,7 @@ def suggest_meta(draft_id: int, db: Session = Depends(get_db)):
 @router.get("/{draft_id}/check", response_model=dict)
 def draft_check(draft_id: int, db: Session = Depends(get_db)):
     """脚本体检（R-030⑦）：红线/钩子/结尾引导/篇幅。"""
-    draft = db.get(Draft, draft_id)
-    if draft is None:
-        raise HTTPException(status_code=404, detail="草稿不存在")
+    draft = draft_history.visible_draft(db, draft_id)
     from ..core.draft_check import check_script
     from ..models.persona import PersonaTag
     from ..services.creator_service import current_creator_id
@@ -190,7 +185,8 @@ def draft_check(draft_id: int, db: Session = Depends(get_db)):
 @router.post("/{draft_id}/rework", response_model=dict)
 def draft_rework(draft_id: int, payload: ReworkIn | None = None, db: Session = Depends(get_db)):
     """按原选题重跑，或从最近运行的备选角度重建；覆盖前先保存版本。"""
-    draft = draft_history.visible_draft(db, draft_id)
+    draft = draft_history.visible_draft(db, draft_id, lock=True)
+    check_revision(draft)
     running_id = find_running_task("generate_draft", {"draft_id": draft_id})
     if running_id:
         latest = db.query(GenerationRun).filter(GenerationRun.draft_id == draft_id, GenerationRun.creator_id == draft.creator_id).order_by(GenerationRun.id.desc()).first()
@@ -245,7 +241,8 @@ def history_record(
 @router.post("/{draft_id}/discuss", response_model=dict)
 def draft_discuss(draft_id: int, db: Session = Depends(get_db)):
     """仅为洗稿和历史原文讨论保留；新普通生成使用重新生成。"""
-    draft = draft_history.visible_draft(db, draft_id)
+    draft = draft_history.visible_draft(db, draft_id, lock=True)
+    check_revision(draft, required=False)
     latest = (
         db.query(GenerationRun)
         .filter(GenerationRun.draft_id == draft_id, GenerationRun.creator_id == draft.creator_id, GenerationRun.status != "legacy")
@@ -297,9 +294,7 @@ def list_discussions(draft_id: int, db: Session = Depends(get_db)):
 
 @router.post("/{draft_id}/feedback", response_model=dict)
 def feedback(draft_id: int, payload: FeedbackIn, db: Session = Depends(get_db)):
-    draft = db.get(Draft, draft_id)
-    if draft is None:
-        raise HTTPException(status_code=404, detail="草稿不存在")
+    draft = draft_history.visible_draft(db, draft_id, lock=True)
     row = add_feedback(
         db,
         draft_id,
@@ -368,6 +363,20 @@ def list_drafts(
     return out
 
 
+def _check_links(db: Session, owner: int | None, video_id: int | None, work_id: int | None = None) -> None:
+    from ..models.video import Video
+    from ..models.work import Work
+
+    if video_id is not None:
+        video = db.get(Video, video_id)
+        if not video or video.creator_id not in (None, owner):
+            raise HTTPException(403, "无法关联其他博主的视频")
+    if work_id is not None:
+        work = db.get(Work, work_id)
+        if not work or work.creator_id not in (None, owner):
+            raise HTTPException(403, "无法关联其他博主的作品")
+
+
 @router.post("", response_model=DraftOut)
 def create_draft(payload: DraftCreate, db: Session = Depends(get_db)):
     data = payload.model_dump()
@@ -383,6 +392,7 @@ def create_draft(payload: DraftCreate, db: Session = Depends(get_db)):
     data["platform_shells"] = json.dumps(data.get("platform_shells") or {}, ensure_ascii=False)
     data["tags"] = json.dumps(data.get("tags") or [], ensure_ascii=False)  # R-154：新建也可带标签
     data["creator_id"] = current_creator_id(db)
+    _check_links(db, data["creator_id"], payload.video_id)
     draft = Draft(**data)
     db.add(draft)
     db.commit()
@@ -434,18 +444,15 @@ def publish_draft(draft_id: int, payload: DraftPublishIn, db: Session = Depends(
     """R-267：绑定作品（+ 可选本地视频）并立即回填发布效果。"""
     from ..services import draft_publish
 
-    draft = db.get(Draft, draft_id)
-    if draft is None:
-        raise HTTPException(status_code=404, detail="草稿不存在")
-    if not draft.creator_id or draft.creator_id != current_creator_id(db):
-        raise HTTPException(status_code=403, detail="无权访问该草稿")
+    draft = draft_history.visible_draft(db, draft_id, lock=True)
+    check_revision(draft)
     try:
         performance = draft_publish.bind(
             db, draft, post_id=payload.post_id, video_id=payload.video_id, publish_url=payload.publish_url
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"draft_id": draft.id, "post_id": draft.post_id, "performance": performance}
+    return {"draft_id": draft.id, "post_id": draft.post_id, "performance": performance, "edit_revision": draft.edit_revision}
 
 
 @router.delete("/{draft_id}/publish", response_model=dict)
@@ -453,13 +460,10 @@ def unpublish_draft(draft_id: int, db: Session = Depends(get_db)):
     """R-267：解除绑定（幂等）。"""
     from ..services import draft_publish
 
-    draft = db.get(Draft, draft_id)
-    if draft is None:
-        raise HTTPException(status_code=404, detail="草稿不存在")
-    if not draft.creator_id or draft.creator_id != current_creator_id(db):
-        raise HTTPException(status_code=403, detail="无权访问该草稿")
+    draft = draft_history.visible_draft(db, draft_id, lock=True)
+    check_revision(draft)
     draft_publish.unbind(db, draft)
-    return {"draft_id": draft.id, "unbound": True}
+    return {"draft_id": draft.id, "unbound": True, "edit_revision": draft.edit_revision}
 
 
 @router.get("/{draft_id}/publish", response_model=dict)
@@ -467,11 +471,7 @@ def get_publish(draft_id: int, refresh: bool = False, db: Session = Depends(get_
     """R-267：绑定信息 + 发布效果（refresh=true 忽略 6h 缓存）。"""
     from ..services import draft_publish
 
-    draft = db.get(Draft, draft_id)
-    if draft is None:
-        raise HTTPException(status_code=404, detail="草稿不存在")
-    if not draft.creator_id or draft.creator_id != current_creator_id(db):
-        raise HTTPException(status_code=403, detail="无权访问该草稿")
+    draft = draft_history.visible_draft(db, draft_id)
     if not draft.post_id:
         return {"draft_id": draft.id, "post_id": None, "performance": None}
     performance = draft_publish.refresh(db, draft, force=refresh)
@@ -494,6 +494,8 @@ def update_draft(draft_id: int, payload: DraftUpdate, db: Session = Depends(get_
     draft = draft_history.visible_draft(db, draft_id, lock=True)
     before = draft_hash(draft)
     data = payload.model_dump(exclude_unset=True)
+    check_revision(draft, required=bool(data.keys() - {"status"}))
+    _check_links(db, draft.creator_id, payload.video_id, payload.work_id)
     if "platform_shells" in data:
         data["platform_shells"] = json.dumps(data["platform_shells"] or {}, ensure_ascii=False)
     if "tags" in data:
@@ -534,17 +536,15 @@ def draft_performance(draft_id: int, db: Session = Depends(get_db)):
 
     未关联素材 / 无平台数据时返回 platforms=[]，前端提示「先关联素材并同步」。
     """
-    draft = db.get(Draft, draft_id)
-    if draft is None:
-        raise HTTPException(status_code=404, detail="草稿不存在")
+    draft = draft_history.visible_draft(db, draft_id)
     if not draft.video_id:
         return {"draft_id": draft_id, "video_id": None, "platforms": [], "totals": None}
     from ..models.video import Video
     from ..services.metrics import _platform_breakdown
 
     video = db.get(Video, draft.video_id)
-    if video is None:
-        return {"draft_id": draft_id, "video_id": draft.video_id, "platforms": [], "totals": None}
+    if video is None or video.creator_id not in (None, draft.creator_id):
+        return {"draft_id": draft_id, "video_id": None, "platforms": [], "totals": None}
     rows = _platform_breakdown(db, video)
     totals = {"plays": 0, "likes": 0, "favorites": 0, "comments": 0}
     for r in rows:
@@ -571,9 +571,8 @@ def draft_versions(draft_id: int, db: Session = Depends(get_db)):
 @router.post("/{draft_id}/finalize", response_model=dict)
 def draft_finalize(draft_id: int, payload: FinalizeIn, db: Session = Depends(get_db)):
     """R-156：定稿——先保存当前编辑，再记一条版本（正文+标题+封面字+标签），并异步分析版本链偏好。"""
-    draft = db.get(Draft, draft_id, with_for_update=True, populate_existing=True)
-    if draft is None:
-        raise HTTPException(status_code=404, detail="草稿不存在")
+    draft = draft_history.visible_draft(db, draft_id, lock=True)
+    check_revision(draft)
     if not (
         (payload.title or "").strip()
         or (payload.cover_text or "").strip()
@@ -583,6 +582,7 @@ def draft_finalize(draft_id: int, payload: FinalizeIn, db: Session = Depends(get
     ):
         raise HTTPException(status_code=400, detail="草稿内容为空，未定稿")
     before = draft_hash(draft)
+    _check_links(db, draft.creator_id, payload.video_id)
     draft.title = payload.title
     draft.cover_text = payload.cover_text
     draft.script = payload.script
@@ -598,7 +598,7 @@ def draft_finalize(draft_id: int, payload: FinalizeIn, db: Session = Depends(get
         from ..services.generation_feedback import generation_feedback_task
 
         start_task("generation_feedback", {"draft_id": draft.id}, generation_feedback_task)
-    return {"ok": True, "draft_id": draft.id, "version": version_payload(version)}
+    return {"ok": True, "draft_id": draft.id, "version": version_payload(version), "edit_revision": draft.edit_revision}
 
 
 @router.post("/{draft_id}/versions/{version_id}/rollback", response_model=dict)
@@ -609,9 +609,8 @@ def draft_version_rollback(draft_id: int, version_id: int, db: Session = Depends
     版本链终点反映真实内容——否则差异分析/改稿样本会把 AI 讨论的产出错当「作者定稿」。
     若回退跨过了 AI 侧版本（= 否定了 AI 的产出），同时把最近讨论运行头回填 `reverted: true`。
     """
-    draft = db.get(Draft, draft_id, with_for_update=True, populate_existing=True)
-    if draft is None:
-        raise HTTPException(status_code=404, detail="草稿不存在")
+    draft = draft_history.visible_draft(db, draft_id, lock=True)
+    check_revision(draft)
     ver = db.get(DraftVersion, version_id)
     if ver is None or ver.draft_id != draft_id:
         raise HTTPException(status_code=404, detail="版本不存在")
@@ -635,4 +634,4 @@ def draft_version_rollback(draft_id: int, version_id: int, db: Session = Depends
         from ..services.discussion_service import mark_latest_run_reverted
 
         mark_latest_run_reverted(db, draft_id)
-    return {"ok": True, "draft_id": draft.id, "rolled_back_to": ver.id, "version": version_payload(new_ver)}
+    return {"ok": True, "draft_id": draft.id, "rolled_back_to": ver.id, "version": version_payload(new_ver), "edit_revision": draft.edit_revision}

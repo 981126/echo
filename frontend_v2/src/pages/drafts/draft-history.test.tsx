@@ -22,7 +22,7 @@ vi.mock('./focus-writer', () => ({ FocusWriter: () => null }))
 vi.mock('./publish-panel', () => ({ PublishPanel: () => null }))
 
 const api = vi.mocked(apiJson)
-const draft = { id: 3, title: '今天的选题', script: '一段正文', quality: {}, tags: [] } as unknown as Draft
+const draft = { id: 3, edit_revision: 'r1', creator_id: 7, title: '今天的选题', script: '一段正文', quality: {}, tags: [] } as unknown as Draft
 const current = {
   record_key: 'generation:9',
   kind: 'generation',
@@ -343,5 +343,46 @@ describe('R-287 文案抽屉', () => {
     expect(screen.getByText('之前的封面')).toBeInTheDocument()
     expect(screen.getByText('稿件已修改')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '定位原句' })).toBeNull()
+  })
+
+  it('旧稿保存冲突保留手改和选区，查看差异不提交，确认使用最新稿才替换', async () => {
+    api.mockImplementation(async (path, options) => {
+      if (options?.method === 'PATCH') throw Object.assign(new Error('草稿已有变化'), { status: 409 })
+      if (path === '/api/drafts/3') return { ...draft, script: '另一个窗口的正文', edit_revision: 'r2' }
+      return response(path)
+    })
+    const user = setup()
+    const body = (await screen.findByLabelText('正文')) as HTMLTextAreaElement
+    await user.type(body, '我的改动')
+    body.setSelectionRange(1, 3)
+    await user.click(screen.getByRole('button', {name:'保存'}))
+    expect(await screen.findByText(/这篇文案已在其他地方更新/)).toBeInTheDocument()
+    expect(body.value).toContain('我的改动')
+    expect([body.selectionStart, body.selectionEnd]).toEqual([1,3])
+    const writes = () => api.mock.calls.filter(([,opts]) => opts?.method === 'PATCH')
+    expect(writes()[0][1]?.headers).toMatchObject({'X-Expected-Draft-Revision':'r1'})
+    await user.click(screen.getByText('查看差异'))
+    expect(await screen.findByText('另一个窗口的正文')).toBeInTheDocument()
+    await user.click(screen.getByText('取消'))
+    window.dispatchEvent(new Event('online'))
+    expect(writes()).toHaveLength(1)
+    await user.click(screen.getByText('使用最新稿'))
+    expect(body.value).toContain('我的改动')
+    await user.click(screen.getByText('确认替换'))
+    expect(body.value).toBe('另一个窗口的正文')
+    expect(writes()).toHaveLength(1)
+  })
+
+  it('定稿沿用刚确认的修订标识，不能使用打开时的旧值', async () => {
+    api.mockImplementation(async (path, options) => {
+      if (options?.method === 'PATCH') return { ...draft, edit_revision:'r2' }
+      if (path.endsWith('/finalize')) return { ok:true,edit_revision:'r3' }
+      return response(path)
+    })
+    const user=setup()
+    await user.type(await screen.findByLabelText('正文'),'新内容')
+    await user.click(screen.getByRole('button',{name:'定稿'}))
+    await waitFor(()=>expect(api.mock.calls.find(([p])=>p.endsWith('/finalize'))?.[1]?.headers)
+      .toMatchObject({'X-Expected-Draft-Revision':'r2'}))
   })
 })

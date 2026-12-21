@@ -6,12 +6,13 @@ import json
 from urllib.parse import parse_qs, urlsplit
 
 from fastapi import HTTPException
-from sqlalchemy import and_, or_, text
+from sqlalchemy import ColumnElement, and_, or_, select, text
 from sqlalchemy.orm import Query, Session, aliased
 
 from ..core.platform_links import parse_raw
 from ..core.timeutil import now
 from ..models.platform import Creator, CreatorAccount, CreatorAccountSnapshot
+from ..models.video_review import DouyinCreatorCredential
 from ..schemas.platform import (
     AccountCreated, AccountCreateIn, AccountIn, CreatorCreated, CreatorCreateIn, DouyinCredentialIn,
 )
@@ -19,14 +20,18 @@ from .platform.link_utils import parse_link
 from .platform.readings import PROFILE_FIELDS
 
 
-def visible_creators(db: Session) -> Query[Creator]:
-    """独立删除与上级隐藏分开处理，恢复上级时无需重写任何下级。"""
+def visible_creator_condition() -> ColumnElement[bool]:
+    """博主列表与卡片版本共用的可见条件。独立删除与上级隐藏分开处理。"""
     parent = aliased(Creator)
-    owners = db.query(parent.id).filter(parent.kind == "owner", parent.deleted_at.is_(None))
-    return db.query(Creator).filter(
+    owners = select(parent.id).where(parent.kind == "owner", parent.deleted_at.is_(None))
+    return and_(
         Creator.deleted_at.is_(None),
         or_(Creator.kind == "owner", and_(Creator.kind == "benchmark", Creator.parent_id.in_(owners))),
     )
+
+
+def visible_creators(db: Session) -> Query[Creator]:
+    return db.query(Creator).filter(visible_creator_condition())
 
 
 def visible_accounts(db: Session) -> Query[CreatorAccount]:
@@ -44,18 +49,19 @@ def get_visible_account(db: Session, account_id: int) -> CreatorAccount | None:
     return visible_accounts(db).filter(CreatorAccount.id == account_id).first()
 
 
-def get_current_creator(db: Session) -> Creator | None:
-    """当前主博主（kind=owner 且 is_current）；未创建时返回 None。"""
-    return (
-        visible_creators(db)
-        .filter(Creator.kind == "owner", Creator.is_current.is_(True))
-        .first()
+def _current_owner(db: Session) -> Query[Creator]:
+    return db.query(Creator).filter(
+        Creator.deleted_at.is_(None), Creator.kind == "owner", Creator.is_current.is_(True),
     )
 
 
+def get_current_creator(db: Session) -> Creator | None:
+    """当前主博主（kind=owner 且 is_current）；未创建时返回 None。"""
+    return _current_owner(db).first()
+
+
 def current_creator_id(db: Session) -> int | None:
-    c = get_current_creator(db)
-    return c.id if c else None
+    return _current_owner(db).with_entities(Creator.id).limit(1).scalar()
 
 
 def _lock_owners(db: Session) -> list[Creator]:
@@ -125,7 +131,10 @@ def account_meta(db: Session, a: CreatorAccount) -> dict:
     """单个账号的展示信息：头像 + 最新粉丝/作品数（主页快照）+ 抖音创作者凭据状态。"""
     from .douyin_account_policy import credential_summary
 
-    snap = latest_account_snapshot(db, a.id)
+    return _account_meta(a, latest_account_snapshot(db, a.id), credential_summary(db, a))
+
+
+def _account_meta(a: CreatorAccount, snap: CreatorAccountSnapshot | None, credential: dict | None) -> dict:
     flags = parse_raw(snap.raw).get("_echo") if snap else {"unknown_fields": list(PROFILE_FIELDS)}
     fields = {
         key: flags[key] for key in ("unknown_fields", "retained_fields")
@@ -151,23 +160,51 @@ def account_meta(db: Session, a: CreatorAccount) -> dict:
         "last_sync_at": a.last_sync_at.isoformat() if a.last_sync_at else None,
         "sync_status": a.sync_status,
         "sync_message": a.sync_message,
-        "douyin_credential": credential_summary(db, a),
+        "douyin_credential": credential,
     }
 
 
-def list_accounts_meta(db: Session, creator_id: int) -> list[dict]:
+def _accounts_by_creator(db: Session, creator_ids: list[int]) -> dict[int, list[dict]]:
+    from .douyin_account_policy import credential_summary_from_row
+
+    if not creator_ids:
+        return {}
     accounts = (
         visible_accounts(db)
-        .filter(CreatorAccount.creator_id == creator_id)
+        .filter(CreatorAccount.creator_id.in_(creator_ids))
         .order_by(CreatorAccount.id)
         .all()
     )
-    return [account_meta(db, a) for a in accounts]
+    if not accounts:
+        return {}
+    snapshots = {
+        s.account_id: s for s in db.query(CreatorAccountSnapshot)
+        .filter(CreatorAccountSnapshot.account_id.in_([a.id for a in accounts]))
+        .distinct(CreatorAccountSnapshot.account_id)
+        .order_by(CreatorAccountSnapshot.account_id, CreatorAccountSnapshot.snapshot_date.desc())
+    }
+    douyin = [a.id for a in accounts if a.platform == "douyin"]
+    credentials = {
+        row.account_id: row for row in db.query(DouyinCreatorCredential)
+        .filter(DouyinCreatorCredential.account_id.in_(douyin))
+    } if douyin else {}
+    grouped: dict[int, list[dict]] = {}
+    for a in accounts:
+        credential = credential_summary_from_row(a, credentials.get(a.id))
+        grouped.setdefault(a.creator_id, []).append(_account_meta(a, snapshots.get(a.id), credential))
+    return grouped
+
+
+def list_accounts_meta(db: Session, creator_id: int) -> list[dict]:
+    return _accounts_by_creator(db, [creator_id]).get(creator_id, [])
 
 
 def creator_public_meta(db: Session, c: Creator) -> dict:
-    """博主卡片数据：账号列表 + 全网粉丝数（各平台粉丝独立累计，仅粉丝可汇总）+ 代表头像（粉丝最多平台）。"""
-    accounts = list_accounts_meta(db, c.id)
+    return _creator_meta(c, list_accounts_meta(db, c.id))
+
+
+def _creator_meta(c: Creator, accounts: list[dict]) -> dict:
+    """账号列表 + 全网粉丝数 + 代表头像。粉丝数相同时保留首个有头像的账号。"""
     followers_total = sum(int(a["followers"] or 0) for a in accounts)
     rep = None
     for a in accounts:
@@ -190,10 +227,9 @@ def creator_public_meta(db: Session, c: Creator) -> dict:
 
 
 def list_creators_with_meta(db: Session) -> list[dict]:
-    out = []
-    for c in visible_creators(db).order_by(Creator.id).all():
-        out.append(creator_public_meta(db, c))
-    return out
+    creators = visible_creators(db).order_by(Creator.id).all()
+    accounts = _accounts_by_creator(db, [c.id for c in creators])
+    return [_creator_meta(c, accounts.get(c.id, [])) for c in creators]
 
 
 def delete_creator(db: Session, creator_id: int) -> bool:

@@ -16,6 +16,7 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Checkbox } from '@/components/ui/checkbox'
 import { toast } from '@/components/ui/toaster'
 import { DraftAiStatus } from './draft-ai-status'
+import { editSnapshot, revisionHeaders } from './draft-revision'
 import { EMPTY_DRAFT, type DraftEditState } from './edit-state'
 import { modelInfo, srcLabel, srcTitle, type Draft } from './types'
 
@@ -445,17 +446,7 @@ export default function DraftsPage() {
   function open(d: Draft) {
     setDrawerMounted(true)
     setEditDraft(d)
-    setEditState({
-      id: d.id,
-      title: d.title,
-      cover_text: d.cover_text,
-      script: d.script === '（正在整理创作思路…）' ? '' : d.script,
-      video_id: d.video_id ?? null,
-      tagsText: (d.tags || []).join(', '),
-      publish_platform: d.publish_platform || '',
-      publish_url: d.publish_url || '',
-      published_at: d.published_at || ''
-    })
+    setEditState(editSnapshot(d))
   }
 
   function createDraft() {
@@ -493,9 +484,10 @@ export default function DraftsPage() {
   }
 
   /** R-212：自动保存建出的稿被清空并关闭抽屉 → 逻辑删除它（与卡片【删除】同口径），不留空卡片 */
-  function discardAutoDraft(id: number) {
+  function discardAutoDraft(id: number, revision: string) {
+    if (!revision) return
     qc.setQueryData<Draft[]>(['drafts'], (rows) => (rows ?? []).filter((d) => d.id !== id))
-    apiJson(`/api/drafts/${id}`, { method: 'PATCH', body: JSON.stringify({ status: 'deleted' }) })
+    apiJson(`/api/drafts/${id}`, { method: 'PATCH', headers: revisionHeaders(revision), body: JSON.stringify({ status: 'deleted' }) })
       .catch(() => {
         /* 删不掉就不删（列表刷新后还能看到，作者可手动删） */
       })

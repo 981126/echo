@@ -282,13 +282,13 @@ def refresh_post_by_policy(db: Session, account: CreatorAccount, post: PlatformP
     if policy.is_creator:
         sync_post_creator_data(db, account, post)
         return "creator"
-    from .platform.budget import _charge
+    from .platform.budget import charge_legacy
     from .platform.tikhub import make_client
     from .platform_sync import _write_stat
 
     client = make_client()
     stats = client.fetch_post_stats("douyin", post.platform_post_id, account)
-    _charge(db)
+    charge_legacy(db, client)
     _write_stat(db, post, stats, source=str(stats.get("source") or "tikhub"))
     return "public"
 

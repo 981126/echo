@@ -257,7 +257,7 @@ def refresh_references(db: Session, owner: Creator, filters: dict) -> dict:
         row.last_seen_at = _app_now()
         saved += 1
     db.commit()
-    if client.mode == "real":
+    if client.mode == "real" and not getattr(client, "reserves_budget", False):
         # R-241：差值计费（共享 Client 的 requests_used 为累计值，不能直接 range）
         for _ in range(max(0, client.requests_used - before_requests)):
             _charge(db)

@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-import shutil
 import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
 
 from ..config import get_settings
+from ..services.media_naming import store_upload
 
-router = APIRouter()
+from .operation_route import OperationRoute
+
+router = APIRouter(route_class=OperationRoute)
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 
@@ -22,8 +24,5 @@ def upload_image(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="仅支持 png/jpg/gif/webp 图片")
     settings = get_settings()
     settings.uploads_dir.mkdir(parents=True, exist_ok=True)
-    name = f"{uuid.uuid4().hex[:12]}{suffix}"
-    dest = settings.uploads_dir / name
-    with dest.open("wb") as out:
-        shutil.copyfileobj(file.file, out)
-    return {"url": f"/uploads/{name}"}
+    dest = store_upload(file.file, settings.uploads_dir, uuid.uuid4().hex[:12], suffix)
+    return {"url": f"/uploads/{dest.name}"}

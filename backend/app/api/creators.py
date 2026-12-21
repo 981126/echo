@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 import uuid
 from pathlib import Path
 
@@ -18,6 +17,7 @@ from ..schemas.platform import (
     CreatorIn, CreatorOut, DouyinCredentialIn, LinkParseIn, LinkParseOut,
 )
 from ..services import creator_service
+from ..services.media_naming import store_upload
 from ..services.creator_service import (
     creator_public_meta,
     delete_creator,
@@ -30,7 +30,9 @@ from ..services.creator_service import (
 )
 from ..services.douyin_account_policy import credential_summary
 
-router = APIRouter()
+from .operation_route import OperationRoute
+
+router = APIRouter(route_class=OperationRoute)
 
 
 def _douyin_account(account_id: int, db: Session) -> CreatorAccount:
@@ -154,17 +156,22 @@ def upload_account_avatar(account_id: int, file: UploadFile = File(...), db: Ses
         raise HTTPException(status_code=400, detail="头像仅支持 jpg/png")
     settings = get_settings()
     settings.covers_dir.mkdir(parents=True, exist_ok=True)
-    new_name = f"avatar_{uuid.uuid4().hex[:10]}{suffix}"
-    dest = settings.covers_dir / new_name
-    with dest.open("wb") as out:
-        shutil.copyfileobj(file.file, out)
-    if a.avatar_path:
+    dest = store_upload(file.file, settings.covers_dir, "avatar_" + uuid.uuid4().hex[:10], suffix)
+    previous = a.avatar_path
+    try:
+        db.refresh(a, with_for_update=True)
+        if a.deleted_at or a.avatar_path != previous:
+            raise HTTPException(409, "账号已变化，请核对后再上传")
+        a.avatar_path = dest.name
+        db.commit()
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+    if previous:
         try:
-            (settings.covers_dir / a.avatar_path).unlink(missing_ok=True)
+            (settings.covers_dir / previous).unlink(missing_ok=True)
         except OSError:
             pass
-    a.avatar_path = new_name
-    db.commit()
     from ..services.creator_service import account_meta
 
     return account_meta(db, a)

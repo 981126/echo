@@ -14,6 +14,8 @@ export interface DebateState {
 
 export interface Draft {
   id: number
+  creator_id?: number | null
+  edit_revision?: string
   video_id?: number | null
   title: string
   cover_text: string

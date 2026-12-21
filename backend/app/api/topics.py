@@ -13,7 +13,9 @@ from ..services import topic_evidence
 from ..services.topic_mining import fetch_and_store
 from ..tasks import find_running_task, start_task
 
-router = APIRouter()
+from .operation_route import OperationRoute
+
+router = APIRouter(route_class=OperationRoute)
 
 
 def _hot_refresh_task(db: Session, payload: dict) -> dict:

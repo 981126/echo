@@ -41,18 +41,12 @@ from ..services.platform_sync import (
 from ..services.text_tags import strip_hashtags
 from ..tasks import start_task
 
-router = APIRouter()
+from .operation_route import OperationRoute
+
+router = APIRouter(route_class=OperationRoute)
 
 
 # ---------- 云端作品 ----------
-def _post_item(db: Session, p: PlatformPost, account=None, stat=None) -> dict:
-    """平台作品统一序列化（复用 works_service.post_item，R-061 收敛）。"""
-    from ..services.works_service import post_item as _post_item_full
-
-    return _post_item_full(db, p, account, stat)
-
-
-
 @router.get("/posts")
 def list_posts(
     creator_id: int = 0,
@@ -73,19 +67,28 @@ def list_posts(
         q = q.filter(PlatformPost.account_id == account_id)
     if platform:
         q = q.filter(PlatformPost.platform == platform)
+    from ..services.video_query import display_posts
+
     total = q.count()
-    items = q.order_by(PlatformPost.publish_time.desc().nullslast(), PlatformPost.id.desc()).offset(offset).limit(limit).all()
+    items = display_posts(
+        q.order_by(PlatformPost.publish_time.desc().nullslast(), PlatformPost.id.desc()).offset(offset).limit(limit)
+    )
     # 批量预取账号与最新统计，避免 N+1
     ids = [p.id for p in items]
     account_map = {
-        a.id: a for a in db.query(CreatorAccount).filter(CreatorAccount.id.in_({p.account_id for p in items})).all()
+        a.id: (a, c) for a, c in db.query(CreatorAccount, Creator)
+        .join(Creator, Creator.id == CreatorAccount.creator_id)
+        .filter(CreatorAccount.id.in_({p.account_id for p in items}))
     }
-    from ..services.works_service import latest_stats_map
+    from ..services.works_service import latest_stats_map, post_item
 
     stat_map = latest_stats_map(db, ids)
     return {
         "total": total,
-        "items": [_post_item(db, p, account_map.get(p.account_id), stat_map.get(p.id)) for p in items],
+        "items": [
+            post_item(db, p, account_map[p.account_id][0], stat_map.get(p.id), account_map[p.account_id][1])
+            for p in items
+        ],
     }
 
 
@@ -412,12 +415,21 @@ def _start_sync(payload: dict, scope: str = "daily"):
 @router.post("/sync", response_model=dict)
 def trigger_sync(payload: SyncRequest, db: Session = Depends(get_db)):
     """手动同步：initial=首次全量；daily=最新 7 条（R-272/R-273）；weekly=对标每周；可限定 account/creator。"""
-    if payload.creator_id is not None and get_visible_creator(db, payload.creator_id) is None:
+    creator_id = payload.creator_id
+    if payload.reason == "restore" and not creator_id:
+        raise HTTPException(status_code=422, detail="恢复同步必须指定原博主")
+    if creator_id is not None and get_visible_creator(db, creator_id) is None:
         raise HTTPException(status_code=404, detail="博主不存在")
     if payload.account_id is not None:
         account = get_visible_account(db, payload.account_id)
-        if account is None or (payload.creator_id is not None and account.creator_id != payload.creator_id):
+        if account is None or (creator_id is not None and account.creator_id != creator_id):
             raise HTTPException(status_code=404, detail="账号不存在或归属不符")
+        creator_id = account.creator_id
+    if creator_id is None:
+        owner = get_current_creator(db)
+        if owner is None:
+            raise HTTPException(status_code=400, detail="请先创建并切换到主博主")
+        creator_id = owner.id
     # R-135：相同 scope/账号/博主的同步已在排队或执行中 → 拒绝重复入队（连点会重复拉 TikHub + 重复下载）
     from ..models.task import BackgroundTask
 
@@ -433,17 +445,15 @@ def trigger_sync(payload: SyncRequest, db: Session = Depends(get_db)):
         if (
             pl.get("scope") == ("daily" if payload.reason == "restore" else payload.scope)
             and pl.get("account_id") == payload.account_id
-            and pl.get("creator_id") == payload.creator_id
+            and (pl.get("creator_id") == creator_id or (payload.account_id and not pl.get("creator_id")))
         ):
             raise HTTPException(status_code=409, detail="相同的同步任务正在进行中，请稍候")
     if payload.reason == "restore":
         from ..services.platform_sync import start_restore_sync
 
-        if not payload.creator_id:
-            raise HTTPException(status_code=422, detail="恢复同步必须指定原博主")
         try:
             task_id = start_restore_sync(
-                db, creator_id=payload.creator_id, account_id=payload.account_id, retry_task_id=payload.retry_task_id
+                db, creator_id=creator_id, account_id=payload.account_id, retry_task_id=payload.retry_task_id
             )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -454,7 +464,7 @@ def trigger_sync(payload: SyncRequest, db: Session = Depends(get_db)):
         {
             "scope": payload.scope,
             "account_id": payload.account_id,
-            "creator_id": payload.creator_id,
+            "creator_id": creator_id,
             "top_n": payload.top_n,
         },
         scope=payload.scope,
@@ -512,25 +522,21 @@ def trigger_backfill_plays(payload: dict | None = None, db: Session = Depends(ge
         raise HTTPException(status_code=400, detail="请先创建并切换到主博主")
     if metric_backfill_paused(db):
         raise HTTPException(status_code=400, detail="播放量回补已暂停（app_kv metric_backfill_paused=1）")
-    running = find_running_task("peer_plays_backfill")
-    if running:
-        return {"task_id": running, "dedup": True}
     body = payload or {}
     settings = get_settings()
     days = int(body.get("days", settings.metric_backfill_days))
     max_requests = int(body.get("max_requests", settings.metric_backfill_max_requests))
-    task_id = start_task(
-        "peer_plays_backfill",
-        {
-            "owner_id": owner.id,
-            "days": days,
-            "max_requests": max_requests,
-            "per_account_limit": settings.metric_backfill_per_account,
-            "concurrency": 3,
-            "force": bool(body.get("force")),
-        },
-        peer_plays_worker,
-    )
+    plan = {
+        "owner_id": owner.id, "days": days, "max_requests": max_requests,
+        "per_account_limit": settings.metric_backfill_per_account, "concurrency": 3,
+        "force": bool(body.get("force")),
+    }
+    running = find_running_task("peer_plays_backfill", plan)
+    if running:
+        return {"task_id": running, "dedup": True}
+    if find_running_task("peer_plays_backfill", {"owner_id": owner.id}):
+        raise HTTPException(status_code=409, detail="该博主正在补采另一范围的播放量")
+    task_id = start_task("peer_plays_backfill", plan, peer_plays_worker)
     return {"task_id": task_id, "dedup": False, "days": days, "max_requests": max_requests}
 
 
@@ -561,8 +567,10 @@ def sync_video_data(video_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/jobs", response_model=dict)
-def list_jobs(limit: int = 30, status: str = "", db: Session = Depends(get_db)):
+def list_jobs(limit: int = 30, status: str = "", db: Session = Depends(get_db), job_id: int | None = None):
     q = db.query(SyncJob)
+    if job_id is not None:
+        q = q.filter(SyncJob.id == job_id)
     if status:
         q = q.filter(SyncJob.status == status)
     rows = q.order_by(SyncJob.id.desc()).limit(limit).all()
@@ -650,8 +658,8 @@ def generate_from_idea(idea_id: int, db: Session = Depends(get_db)):
 
 @router.delete("/topic-pool/{idea_id}", response_model=dict)
 def dismiss_idea(idea_id: int, db: Session = Depends(get_db)):
-    idea = db.get(TopicIdea, idea_id)
-    if idea is None:
+    idea = db.get(TopicIdea, idea_id, with_for_update=True, populate_existing=True)
+    if idea is None or not idea.creator_id or idea.creator_id != current_creator_id(db):
         raise HTTPException(status_code=404, detail="选题灵感不存在")
     idea.used = True
     db.commit()

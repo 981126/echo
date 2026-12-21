@@ -6,7 +6,11 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+from tempfile import NamedTemporaryFile
+from typing import BinaryIO
 from pathlib import Path
 
 _ILLEGAL = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
@@ -22,6 +26,20 @@ def unique_path(directory: Path, stem: str, ext: str) -> Path:
         target = directory / f"{stem}-{index}{ext}"
         index += 1
     return target
+
+
+def store_upload(source: BinaryIO, directory: Path, stem: str, ext: str) -> Path:
+    """同目录临时文件全部写完才发布；并发重名时绝不覆盖已存在文件。"""
+    with NamedTemporaryFile(dir=directory) as temp:
+        shutil.copyfileobj(source, temp)
+        temp.flush()
+        while True:
+            dest = unique_path(directory, stem, ext)
+            try:
+                os.link(temp.name, dest)
+                return dest
+            except FileExistsError:
+                continue
 
 
 def rename_to(path: Path, new_stem: str) -> str:

@@ -8,17 +8,6 @@ import { getToken } from '@/lib/token'
 import { Skeleton } from '@/components/ui/skeleton'
 
 const LoginPage = lazy(() => import('@/pages/login'))
-const TopicsPage = lazy(() => import('@/pages/topics'))
-const DashboardPage = lazy(() => import('@/pages/dashboard'))
-const VideosPage = lazy(() => import('@/pages/videos'))
-const VideoReviewPage = lazy(() => import('@/pages/video-review'))
-const CreatorsPage = lazy(() => import('@/pages/creators'))
-const BenchmarkPage = lazy(() => import('@/pages/benchmark'))
-const DraftsPage = lazy(() => import('@/pages/drafts'))
-const InspirationPage = lazy(() => import('@/pages/inspiration'))
-const ChatPage = lazy(() => import('@/pages/chat'))
-const PersonaPage = lazy(() => import('@/pages/persona'))
-const PromptsPage = lazy(() => import('@/pages/prompts'))
 const PrompterPage = lazy(() => import('@/pages/prompter'))
 
 const queryClient = new QueryClient({
@@ -60,6 +49,8 @@ const router = createHashRouter([
   },
   {
     path: '/',
+    // 使用路由自身的按需加载，避免主页面已下载还要等待第二层 Suspense 首次提交。
+    hydrateFallbackElement: <Skeleton className="h-40 w-full" />,
     element: (
       <RequireAuth>
         <AppShell />
@@ -67,17 +58,17 @@ const router = createHashRouter([
     ),
     children: [
       { index: true, element: <Navigate to="/dashboard" replace /> },
-      { path: 'topics', element: <Page><TopicsPage /></Page> },
-      { path: 'dashboard', element: <Page><DashboardPage /></Page> },
-      { path: 'videos', element: <Page><VideosPage /></Page> },
-      { path: 'video-review', element: <Page><VideoReviewPage /></Page> },
-      { path: 'drafts', element: <Page><DraftsPage /></Page> },
-      { path: 'inspiration', element: <Page><InspirationPage /></Page> },
-      { path: 'benchmark', element: <Page><BenchmarkPage /></Page> },
-      { path: 'creators', element: <Page><CreatorsPage /></Page> },
-      { path: 'persona', element: <Page><PersonaPage /></Page> },
-      { path: 'prompts', element: <Page><PromptsPage /></Page> },
-      { path: 'chat', element: <Page><ChatPage /></Page> },
+      { path: 'topics', lazy: async () => ({ Component: (await import('@/pages/topics')).default }) },
+      { path: 'dashboard', lazy: async () => ({ Component: (await import('@/pages/dashboard')).default }) },
+      { path: 'videos', lazy: async () => ({ Component: (await import('@/pages/videos')).default }) },
+      { path: 'video-review', lazy: async () => ({ Component: (await import('@/pages/video-review')).default }) },
+      { path: 'drafts', lazy: async () => ({ Component: (await import('@/pages/drafts')).default }) },
+      { path: 'inspiration', lazy: async () => ({ Component: (await import('@/pages/inspiration')).default }) },
+      { path: 'benchmark', lazy: async () => ({ Component: (await import('@/pages/benchmark')).default }) },
+      { path: 'creators', lazy: async () => ({ Component: (await import('@/pages/creators')).default }) },
+      { path: 'persona', lazy: async () => ({ Component: (await import('@/pages/persona')).default }) },
+      { path: 'prompts', lazy: async () => ({ Component: (await import('@/pages/prompts')).default }) },
+      { path: 'chat', lazy: async () => ({ Component: (await import('@/pages/chat')).default }) },
       { path: '*', element: <Navigate to="/dashboard" replace /> }
     ]
   }

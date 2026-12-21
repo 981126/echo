@@ -271,6 +271,8 @@ def test_worker_injects_only_a_runtime_copy(db: Session, monkeypatch: pytest.Mon
     for kind in ("draft_discuss", "benchmark_rewrite", "generate_draft"):
         original = {"draft_id": 33}
         task = _task(db, kind, original)
+        db.get_one(BackgroundTask, task["task_id"]).status = "pending"
+        db.commit()
         received: dict = {}
 
         def capture(session: Session, payload: dict) -> None:

@@ -12,6 +12,7 @@ from conftest import ensure_schema, fresh_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.models.draft import Draft
+from app.models.platform import Creator
 from app.api.drafts import draft_performance
 from app.schemas.draft import DraftUpdate
 
@@ -33,7 +34,9 @@ def test_draft_update_accepts_publish_fields():
 
 
 def test_performance_without_video_returns_empty(db):
-    d = Draft(title="t", script="x", publish_url="https://x/1", publish_platform="douyin")
+    db.add(Creator(name="本人", is_current=True))
+    db.flush()
+    d = Draft(creator_id=1, title="t", script="x", publish_url="https://x/1", publish_platform="douyin")
     db.add(d)
     db.commit()
     res = draft_performance(d.id, db)

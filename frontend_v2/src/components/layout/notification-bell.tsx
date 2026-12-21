@@ -1,3 +1,4 @@
+import { openWorkTarget } from './work-target'
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import * as Popover from '@radix-ui/react-popover'
@@ -94,7 +95,7 @@ export function NotificationBell() {
                       <button
                         onClick={() => {
                           setOpen(false)
-                          if (n.target) navigate(n.target)
+                          void openWorkTarget(n.target, navigate)
                         }}
                         className={cn(
                           'flex w-full flex-col gap-0.5 border-b border-border/60 px-4 py-3 text-left transition-colors hover:bg-muted cursor-pointer',

@@ -17,7 +17,7 @@ from . import platform_sync as sync
 from .creator_service import get_visible_account, visible_accounts
 from .douyin_account_policy import mark_invalid, resolve_data_policy
 from .platform.base import DataSource, PostData
-from .platform.budget import BudgetExceeded, _charge, ensure_budget
+from .platform.budget import BudgetExceeded, charge_legacy, ensure_budget
 from .platform.readings import POST_FIELDS, PROFILE_FIELDS, count_value, public_stats
 from .platform.tikhub import TikHubClient
 from .platform_assets import _ensure_account_avatar
@@ -81,7 +81,7 @@ def _latest(
         else:
             page = client.fetch_user_posts(platform, uid, sync.SYNC_TOP_N, account=account)
             next_cursor = ""
-        _charge(db)
+        charge_legacy(db, client)
         previous_count = len(seen)
         for item in page:
             pid = item.platform_post_id.strip()
@@ -105,7 +105,7 @@ def _fill_stats(
             before_request()
             try:
                 raw = client.fetch_douyin_video_statistics([p.platform_post_id for p in batch])
-                _charge(db)
+                charge_legacy(db, client)
                 index = douyin._stats_by_aweme(raw)
             except BudgetExceeded:
                 raise
@@ -136,7 +136,7 @@ def _fill_stats(
                     detail = client._real_post_stats(platform, post.platform_post_id, restore=True)
             else:
                 detail = client.fetch_post_stats(platform, post.platform_post_id, account)
-            _charge(db)
+            charge_legacy(db, client)
             for key in needed.intersection(detail):
                 post.stats[key] = detail[key]
             if detail.get("extra"):
@@ -170,7 +170,7 @@ def _refresh_account(db: Session, payload: dict, account_id: int, job: SyncJob) 
     before_request()
     try:
         profile = client.fetch_profile(platform, account.platform_user_id, account)
-        _charge(db)
+        charge_legacy(db, client)
     except BudgetExceeded:
         raise
     except Exception:

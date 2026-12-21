@@ -25,10 +25,12 @@ from ..schemas.chat import (
     ConversationOut,
     ConversationUpdate,
 )
-from ..services import agent_actions
+from ..services import agent_actions, operations
 from ..services.chat_service import ChatService
 
-router = APIRouter()
+from .operation_route import OperationRoute
+
+router = APIRouter(route_class=OperationRoute)
 
 
 @router.get("/actions", response_model=list[dict])
@@ -142,10 +144,12 @@ def chat(payload: ChatIn, db: Session = Depends(get_db)):
     service = ChatService(db=db)
     reply = service.reply(db, user_msg, history, conversation_id=conv_id)
     db.add(ChatMessage(conversation_id=conv_id, role="user", content=user_msg))
-    db.add(ChatMessage(conversation_id=conv_id, role="assistant", content=reply))
+    answer = ChatMessage(conversation_id=conv_id, role="assistant", content=reply)
+    db.add(answer)
+    db.flush()
+    message_id = answer.id
     db.commit()
-    last = db.query(ChatMessage).order_by(ChatMessage.id.desc()).first()
-    return {"reply": reply, "message_id": last.id if last else 0}
+    return {"reply": reply, "message_id": message_id}
 
 
 @router.post("/stream")
@@ -160,6 +164,7 @@ async def chat_stream(payload: ChatStreamIn):
     if not user_msg:
         raise HTTPException(status_code=400, detail="消息不能为空")
 
+    op = operations.current_operation()
     loop = asyncio.get_running_loop()
     out: asyncio.Queue = asyncio.Queue()
 
@@ -177,6 +182,8 @@ async def chat_stream(payload: ChatStreamIn):
         try:
             conversation_id = payload.conversation_id
             if conversation_id is not None and db.get(ChatConversation, conversation_id) is None:
+                if op:
+                    operations.finish(op, "POST /api/chat/stream", 404, {}, failed=True)
                 emit("error", "会话不存在")
                 return
             history = _last_history(db, conversation_id)
@@ -189,23 +196,34 @@ async def chat_stream(payload: ChatStreamIn):
             reply = ChatService(db=db).reply(
                 db, user_msg, history, conversation_id=conversation_id, on_step=on_step, mode=payload.mode
             )
+            if not reply:
+                raise ValueError("没有拿到回答")
             msg = ChatMessage(conversation_id=conversation_id, role="assistant", content=reply)
             db.add(msg)
-            db.commit()
-            db.refresh(msg)
+            db.flush()
             if conversation_id is not None:
                 conv = db.get(ChatConversation, conversation_id)
                 if conv:
                     conv.updated_at = _app_now()
-                    db.commit()
-            emit("reply", (reply, msg.id))
+            answer_id = msg.id
+            if op:
+                operations.complete_stream(db, op, conversation_id, answer_id)
+            db.commit()
+            emit("reply", (reply, answer_id))
         except Exception as exc:  # noqa: BLE001 统一转成 error 事件
+            db.rollback()
             emit("error", str(exc))
+            if op:
+                operations.finish(op, "POST /api/chat/stream", 500, {}, failed=True)
         finally:
             db.close()
             emit("end", None)
 
-    threading.Thread(target=worker, daemon=True).start()
+    def run() -> None:
+        with operations.operation_context(op):
+            worker()
+
+    threading.Thread(target=run, daemon=True).start()
 
     async def gen():
         reply_text = ""

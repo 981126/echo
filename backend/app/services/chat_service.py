@@ -9,6 +9,7 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
+from contextvars import copy_context
 from typing import Callable
 
 from ..config import get_settings
@@ -20,7 +21,8 @@ from sqlalchemy.orm import Session
 from ..models.persona import PersonaTag
 from ..models.video import Video
 from . import agent_actions, budget_settings, chat_sql, llm_router
-from .llm import LLMError
+from .llm import LLMError, LLMUnknownResult
+from .operations import OperationPending
 from .prompt_service import get_prompt
 from .requirements_service import list_requirements
 
@@ -498,7 +500,7 @@ def _run_tool(db: Session, name: str, args: dict, context: dict | None) -> dict:
     if name in agent_actions.ACTION_LABELS:
         return _dispatch(db, name, args, context)
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="echo-chat-tool")
-    future = executor.submit(_dispatch_in_own_session, name, args, context)
+    future = executor.submit(copy_context().run, _dispatch_in_own_session, name, args, context)
     try:
         return future.result(timeout=TOOL_TIMEOUT_SECONDS)
     except FuturesTimeout:
@@ -569,6 +571,8 @@ class ChatService:
                     # R-240 M6：把剩余 deadline 下沉到单次调用，120s 墙钟上限才真正生效
                     timeout_seconds=max(5, int(deadline - time.monotonic())),
                 )
+            except (LLMUnknownResult, OperationPending):
+                raise
             except LLMError:
                 if calls:
                     stop_reason = "模型暂时不可用"
@@ -642,6 +646,8 @@ class ChatService:
                 max_tokens=budget,
                 timeout_seconds=max(5, int(deadline - time.monotonic())),
             )
+        except (LLMUnknownResult, OperationPending):
+            raise
         except Exception as exc:  # noqa: BLE001
             return f"（已查到部分数据但收尾失败：{exc}）"
         text = (final.get("content") or "").strip()

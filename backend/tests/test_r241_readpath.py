@@ -3,7 +3,7 @@
 覆盖：
 - `cards_version` 精确化：videos.updated_at（视频原地编辑）、platform_post_stats.updated_at
   （同日统计原地更新）都会改变版本键；stats 组按 creator 作用域（别人更新不让本 creator 失效）；
-  仍为 4 条便宜聚合；
+  R-288 将 4 组聚合合成同一条 SQL；
 - 端到端「编辑后下一次 GET 立即新值」（视频标题 / 同日统计），不再等 20s TTL；
 - 单飞：缓存过期瞬间 N 并发只重建 1 次；等待超时降级各自构建；构建异常清理 inflight 不死锁；
   命中返回浅拷贝；
@@ -139,7 +139,7 @@ def test_cards_version_detects_video_in_place_edit(db):
     owner_id = owner.id  # 先取标量：避免在 SQL 捕获里触发主 Session 的 expire 懒加载而多出一条 SELECT
     with _capture_sql(db) as statements:
         before = works_service.cards_version(db, owner_id)
-    assert len(statements) == 4, "版本键应保持 4 条便宜聚合"
+    assert len(statements) == 1, "版本键的 4 组聚合应在同一条 SQL 中读取"
     assert before[4] == 1 and before[6] is not None and before[7] is not None  # videos count/created/updated
 
     video = db.query(Video).filter(Video.filename == "v1.mp4").one()

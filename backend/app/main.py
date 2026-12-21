@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 
 from .api import benchmark, chat, creators, douyin_dashboard, douyin_review, drafts, events, inspiration, library, works, notifications, opening_samples, opportunities, persona, pipeline, platform, prompts, settings, tasks, topics, uploads, videos
+from .api import operation_route
 from .config import get_settings
 from .db import engine
 from .core.log import get_logger, setup_logging
@@ -60,7 +61,7 @@ app.add_middleware(
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Response-Time"],
+    expose_headers=["X-Response-Time", "Idempotency-Key", "Idempotency-Replayed"],
 )
 
 app.add_middleware(RequestTimingMiddleware)
@@ -77,6 +78,7 @@ def require_token(x_access_token: str = Header(default="")) -> None:
 
 API_DEPENDENCIES = [Depends(require_token)]
 
+app.include_router(operation_route.router, prefix="/api/operations", tags=["operations"], dependencies=API_DEPENDENCIES)
 app.include_router(videos.router, prefix="/api/videos", tags=["videos"], dependencies=API_DEPENDENCIES)
 app.include_router(persona.router, prefix="/api/persona", tags=["persona"], dependencies=API_DEPENDENCIES)
 app.include_router(tasks.router, prefix="/api/tasks", tags=["tasks"], dependencies=API_DEPENDENCIES)

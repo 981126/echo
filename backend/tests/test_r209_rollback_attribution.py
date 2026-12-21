@@ -76,7 +76,7 @@ def _reverted_chain_draft(db, creator_id=None) -> Draft:
 
 
 def test_rollback_crossing_ai_version_marks_run_reverted(db, monkeypatch):
-    d = Draft(title="t", script="原稿")
+    d = Draft(creator_id=_owner(db).id, title="t", script="原稿")
     db.add(d)
     db.commit()
     v1 = snapshot_version(db, d, source="manual")
@@ -100,7 +100,7 @@ def test_rollback_crossing_ai_version_marks_run_reverted(db, monkeypatch):
 
 
 def test_rollback_not_crossing_ai_version_no_mark(db, monkeypatch):
-    d = Draft(title="t", script="v1")
+    d = Draft(creator_id=_owner(db).id, title="t", script="v1")
     db.add(d)
     db.commit()
     v1 = snapshot_version(db, d, source="manual")

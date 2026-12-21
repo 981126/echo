@@ -1,3 +1,5 @@
+import { useContext } from 'react'
+import { PublishRevision, revisionHeaders } from './draft-revision'
 import { useCallback, useEffect, useState } from 'react'
 import { Link2, Loader2, RefreshCw, Unlink } from 'lucide-react'
 import { apiJson } from '@/api/client'
@@ -84,6 +86,7 @@ function fmtTime(iso?: string | null): string {
 }
 
 export function PublishPanel({ draft, onChanged }: { draft: Pick<Draft, 'id' | 'post_id' | 'publish_platform' | 'performance'>; onChanged: () => void }) {
+  const revision = useContext(PublishRevision)
   const [candidates, setCandidates] = useState<Candidate[]>([])
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState<string>('')
@@ -115,36 +118,43 @@ export function PublishPanel({ draft, onChanged }: { draft: Pick<Draft, 'id' | '
     if (!selected) return
     setBusy(true)
     try {
-      const data = await apiJson<{ performance: Performance }>(`/api/drafts/${draft.id}/publish`, {
+      const data = await apiJson<{ performance: Performance; edit_revision: string }>(`/api/drafts/${draft.id}/publish`, {
         method: 'POST',
+        headers: revision ? revisionHeaders(await revision.prepare()) : undefined,
         body: JSON.stringify({ post_id: Number(selected) })
       })
+      await revision?.applied(data.edit_revision)
       setPerf(data.performance)
       setPostId(Number(selected))
       setSelected('')
       toast.success('已绑定作品，效果已回填')
       onChanged()
     } catch (e) {
-      toast.error((e as Error).message)
+      if (revision) revision.onError(e)
+      else toast.error((e as Error).message)
     } finally {
       setBusy(false)
     }
-  }, [draft.id, onChanged, selected])
+  }, [draft.id, revision, onChanged, selected])
 
   const unbind = useCallback(async () => {
     setBusy(true)
     try {
-      await apiJson(`/api/drafts/${draft.id}/publish`, { method: 'DELETE' })
+      const data = await apiJson<{ edit_revision: string }>(`/api/drafts/${draft.id}/publish`, {
+        method: 'DELETE', headers: revision ? revisionHeaders(await revision.prepare()) : undefined
+      })
+      await revision?.applied(data.edit_revision)
       setPerf(null)
       setPostId(undefined)
       toast.success('已解除绑定')
       onChanged()
     } catch (e) {
-      toast.error((e as Error).message)
+      if (revision) revision.onError(e)
+      else toast.error((e as Error).message)
     } finally {
       setBusy(false)
     }
-  }, [draft.id, onChanged])
+  }, [draft.id, revision, onChanged])
 
   const refresh = useCallback(async () => {
     setBusy(true)

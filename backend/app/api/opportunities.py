@@ -14,7 +14,9 @@ from ..services import opportunity
 from ..services.creator_service import current_creator_id
 from ..tasks import find_running_task, start_task
 
-router = APIRouter()
+from .operation_route import OperationRoute
+
+router = APIRouter(route_class=OperationRoute)
 
 
 def _start(db: Session, kind: str, **params: int | bool) -> dict[str, int]:

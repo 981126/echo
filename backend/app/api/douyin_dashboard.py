@@ -14,7 +14,9 @@ from ..services.douyin_creator_sync import CredentialError
 from ..services.retention_backfill import run_backfill
 from ..tasks import find_running_task, start_task
 
-router = APIRouter()
+from .operation_route import OperationRoute
+
+router = APIRouter(route_class=OperationRoute)
 
 
 def _call(fn):
@@ -60,10 +62,10 @@ def refresh_overview(db: Session = Depends(get_db)):
     """账号「更新数据」后台任务（诊断 + 投稿概览 + 作品快照，5 次 TikHub 请求）。"""
 
     def run():
-        running = find_running_task("douyin_dashboard_overview")
+        plan = service.prepare_overview_refresh(db)
+        running = find_running_task("douyin_dashboard_overview", plan)
         if running:
             return JSONResponse(status_code=202, content={"task_id": running, "reused": True})
-        plan = service.prepare_overview_refresh(db)
         task_id = start_task("douyin_dashboard_overview", plan, service.overview_worker)
         return JSONResponse(status_code=202, content={"task_id": task_id, "reused": False})
 
@@ -76,9 +78,11 @@ def transcribe_work(post_id: int, db: Session = Depends(get_db)):
 
     def run():
         plan = service.prepare_transcribe(db, post_id)
-        running = find_running_task("import_video", {"video_id": plan["video_id"]})
+        running = find_running_task("import_video", plan)
         if running:
             return JSONResponse(status_code=202, content={"task_id": running, "reused": True})
+        if find_running_task("import_video", {"video_id": plan["video_id"]}):
+            raise RuntimeError("该素材正按另一版本或选项转写，请稍候")
         task_id = start_task("import_video", plan, import_video_task)
         return JSONResponse(status_code=202, content={"task_id": task_id, "reused": False})
 
@@ -91,13 +95,16 @@ def refresh_work(post_id: int, payload: RefreshIn | None = None, db: Session = D
     force = bool(payload.force) if payload is not None else False
 
     def run():
-        running = find_running_task("douyin_dashboard_post", {"post_id": post_id})
-        if running:
-            return JSONResponse(status_code=202, content={"task_id": running, "reused": True})
         plan = service.prepare_post_refresh(db, post_id, force)
         if plan.get("skipped"):
             return plan
-        task_id = start_task("douyin_dashboard_post", {**plan, "force": force}, service.post_worker)
+        params = {**plan, "force": force}
+        running = find_running_task("douyin_dashboard_post", params)
+        if running:
+            return JSONResponse(status_code=202, content={"task_id": running, "reused": True})
+        if find_running_task("douyin_dashboard_post", {"post_id": post_id}):
+            raise RuntimeError("当前作品正在按其他选项刷新")
+        task_id = start_task("douyin_dashboard_post", params, service.post_worker)
         return JSONResponse(status_code=202, content={"task_id": task_id, "reused": False})
 
     return _call(run)
@@ -122,11 +129,13 @@ def retention_backfill(payload: RetentionBackfillIn | None = None, db: Session =
         pending = len(plan["post_ids"])
         if not pending:
             return {"task_id": None, "pending": 0, "reused": False}
-        running = find_running_task("retention_backfill")
+        running = find_running_task("retention_backfill", plan)
         if running:
             return JSONResponse(
                 status_code=202, content={"task_id": running, "pending": pending, "reused": True}
             )
+        if find_running_task("retention_backfill", {"account_id": plan["account_id"]}):
+            raise RuntimeError("该账号正在补齐另一范围的留存数据")
         task_id = start_task("retention_backfill", plan, run_backfill)
         return JSONResponse(
             status_code=202, content={"task_id": task_id, "pending": pending, "reused": False}

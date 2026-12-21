@@ -81,10 +81,9 @@ def target(kind: str, payload: dict | None = None, result=None) -> str:
         return f"/drafts?id={payload.get('draft_id', '')}"
     if kind == "feedback_analysis":
         return f"/drafts?id={payload.get('draft_id', '')}"
-    if kind == "generate_draft":
-        if isinstance(result, dict) and result.get("draft_id"):
-            return f"/drafts?id={result['draft_id']}"
-        return "/drafts"
+    if kind in ("generate_draft", "draft_discuss"):
+        draft_id = (result.get("draft_id") if isinstance(result, dict) else None) or payload.get("draft_id")
+        return f"/drafts?id={draft_id}" if draft_id else "/drafts"
     if kind in ("platform_sync", "platform_sync_single"):
         return "/creators"
     if kind in ("benchmark_rerun", "benchmark_prepare", "benchmark_analyze", "benchmark_rewrite"):

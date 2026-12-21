@@ -234,7 +234,12 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
         )}
 
         {/* 同步进度覆盖层 */}
-        {task && (
+        {task?.failed && (
+          <button className="absolute inset-x-0 bottom-0 min-h-11 bg-destructive px-2 text-xs text-white" onClick={e => { e.stopPropagation(); onSync(item) }}>
+            {task.note} · 重试
+          </button>
+        )}
+        {task && !task.failed && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/55 backdrop-blur-[2px]">
             {syncing ? <LoaderCircle className="h-5 w-5 animate-spin text-white" /> : <BadgeCheck className="h-5 w-5 text-success" />}
             <Progress value={task.progress} className="w-3/4 bg-white/20" />

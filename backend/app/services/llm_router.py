@@ -24,7 +24,7 @@ import httpx
 from ..config import get_settings
 from ..core.log import get_logger
 from . import model_settings
-from .llm import LLMError, LLMUnusableOutput, OpenAIClient, ResponsesClient, accepts_timeout
+from .llm import LLMError, LLMUnknownResult, LLMUnusableOutput, OpenAIClient, ResponsesClient, accepts_timeout
 
 log = get_logger("llm_router")
 
@@ -290,7 +290,16 @@ class RoutedLLM:
         slot = {**self.route.slot(self.primary_slot_name), "purpose": self.purpose}
         client = build_client(slot, timeout_seconds=feature_timeout_seconds(self.feature))
         limit = normalize_max_tokens(slot, budget_for(None, "video_review"))
-        return client.observe_media(prompt, images, audio, limit)
+        import hashlib
+
+        from .outbound import paid_call
+
+        media = [(at, hashlib.sha256(data).hexdigest()) for at, data in images]
+        return paid_call(
+            "observe_media", (self.purpose, prompt, media, hashlib.sha256(audio or b"").hexdigest()),
+            lambda: client.observe_media(prompt, images, audio, limit),
+            rejected=(LLMError, LLMUnusableOutput),
+        )
 
     def routing(self) -> dict:
         return {
@@ -337,6 +346,21 @@ class RoutedLLM:
         validate: Callable[[Any], str],
         timeout_seconds: int | None = None,
     ) -> Any:
+        from .outbound import paid_call
+
+        return paid_call(
+            "model", (self.feature, self.purpose, method, kwargs),
+            lambda: self._run_once(method, kwargs, validate, timeout_seconds),
+            rejected=(LLMError, LLMUnusableOutput),
+        )
+
+    def _run_once(
+        self,
+        method: str,
+        kwargs: dict,
+        validate: Callable[[Any], str],
+        timeout_seconds: int | None,
+    ) -> Any:
         """主模型 → 降级模型；`validate` 返回失败原因，空串表示通过。
 
         「输出不合法」再试一次时把 `max_tokens` 翻倍（R-139/R-142）：推理模型的思考会吃满预算导致
@@ -365,6 +389,8 @@ class RoutedLLM:
                     attempt_kwargs["max_tokens"] = normalize_max_tokens(slot, budget)
                 try:
                     out = getattr(client, method)(**attempt_kwargs)
+                except LLMUnknownResult:
+                    raise
                 except LLMUnusableOutput as exc:
                     # 输出不可用但服务正常 → 值得抬预算重试（推理模型的思考长度有随机性）
                     problems.append(f"{_slot_label(slot)} 输出不可用：{exc}")

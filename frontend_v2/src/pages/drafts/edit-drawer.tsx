@@ -38,7 +38,10 @@ import { SaveStatus } from './draft-save-status'
 import { ErrorBoundary } from '@/components/ui/error-boundary'
 import { GenerationRunPanels, type GenerationRun, type ReviewEdit, type ReworkOptions } from './generation-run-panels'
 import { createAutoSaver, draftFingerprint, type AutoSaveStatus } from './autosave'
-import { clearLocalCopy, readLocalCopy, type LocalDraftCopy } from './local-copy'
+import { createDraftCopies, type LocalDraftCopy } from './local-copy'
+import { DraftConflict } from './draft-conflict'
+import { editSnapshot, revisionHeaders, PublishRevision } from './draft-revision'
+import { operationOwner } from '@/api/operations'
 import { DraftHistory } from './draft-history'
 import type { SourceQuote } from './history'
 import { buildDiff } from './diff'
@@ -131,7 +134,7 @@ export function DraftEditDrawer({
   onSaved: () => void
   onCreated: (id: number) => void
   /** R-212：自动保存建出的稿被清空 → 让页面把它逻辑删除（不留空卡片） */
-  onDiscardEmpty: (id: number) => void
+  onDiscardEmpty: (id: number, revision: string) => void
 }) {
   const navigate = useNavigate()
   const [saving, setSaving] = useState(false)
@@ -197,7 +200,21 @@ export function DraftEditDrawer({
   const onCreatedRef = useRef(onCreated)
   const onDiscardEmptyRef = useRef(onDiscardEmpty)
   const onCloseRef = useRef(onClose)
-  const skipOpenScheduleRef = useRef(false) // R-213：本轮打开若确有未同步副本，别被打开动作覆盖
+  const [conflicted, setConflicted] = useState(false)
+  const [latestDraft, setLatestDraft] = useState<Draft | null>(null)
+  const [lookup, setLookup] = useState(0)
+  const copies = useRef<ReturnType<typeof createDraftCopies> | null>(null)
+  const owner = useRef(0)
+  const session = useRef(0)
+  const reportConflict = (error: unknown) => {
+    if ([403, 404].includes((error as { status: number }).status)) setUnavailable(true)
+    else {
+      setConflicted(true)
+      setLatestDraft(null)
+      setLookup(n => n + 1)
+      setAutoStatus('conflict')
+    }
+  }
   useEffect(() => {
     latestRef.current = state
     onCreatedRef.current = onCreated
@@ -208,12 +225,23 @@ export function DraftEditDrawer({
     () =>
       createAutoSaver({
         read: () => latestRef.current,
-        create: (body) => apiJson<Draft>('/api/drafts', { method: 'POST', body: JSON.stringify(body) }),
-        update: async (draftId, body) => {
-          await apiJson(`/api/drafts/${draftId}`, { method: 'PATCH', body: JSON.stringify(body) })
+        create: (body, operation) => apiJson<Draft>('/api/drafts', {
+          method: 'POST', headers: { 'Idempotency-Key': operation, ...(owner.current ? { 'X-Expected-Creator-Id': String(owner.current) } : {}) },
+          body: JSON.stringify(body)
+        }),
+        update: (draftId, body, revision, operation) =>
+          apiJson<Draft>(`/api/drafts/${draftId}`, {
+            method: 'PATCH',
+            headers: { 'Idempotency-Key': operation, ...revisionHeaders(revision), ...(owner.current ? { 'X-Expected-Creator-Id': String(owner.current) } : {}) },
+            body: JSON.stringify(body)
+          }),
+        storage: {
+          write: (...args) => copies.current?.write(...args),
+          clear: () => copies.current?.clear()
         },
+        onConflict: reportConflict,
         onCreate: (newId) => onCreatedRef.current(newId),
-        onDiscard: (deadId) => onDiscardEmptyRef.current(deadId),
+        onDiscard: (deadId, revision) => onDiscardEmptyRef.current(deadId, revision),
         onStatus: (s, at, attempt) => {
           setAutoStatus(s)
           if (at) setAutoSavedAt(at)
@@ -224,38 +252,61 @@ export function DraftEditDrawer({
       }),
     []
   )
-  // 新一轮打开：清掉上一轮的 id/指纹（组件跨会话常驻）；这层必须排在下面 schedule 之前
+  // 修订基线只能来自本次打开的稿件、已确认写入或作者明确选择的最新稿。
   useEffect(() => {
     if (!open) return
+    const opened = ++session.current
     autoSaver.reset()
+    setConflicted(false)
+    setLatestDraft(null)
     setAutoStatus('idle')
     setAutoSavedAt(null)
     setAutoAttempt(0)
-    // 打开本身不算改动：把服务端内容设为自动保存基线，避免「一打开就写库 / 留本地副本」。
-    // 例外：浏览器里确有一份「属于本篇且内容不同」的未同步副本——不能覆盖它，也不能被打开动作清掉。
     const cur = latestRef.current
-    const copy = readLocalCopy()
-    const mine = !!copy && (copy.id ? copy.id === cur.id : draft === null)
-    const genuine = mine && draftFingerprint(copy.state) !== draftFingerprint(cur)
-    skipOpenScheduleRef.current = genuine
-    if (!genuine) autoSaver.baseline(cur)
+    owner.current = draft?.creator_id || operationOwner()
+    copies.current = createDraftCopies(owner.current, cur.id)
+    const copy = copies.current.recover()
+    const genuine = copy && draftFingerprint(copy.state) !== draftFingerprint(cur)
+    setLocalCopy(genuine ? copy : null)
+    autoSaver.baseline(cur, draft?.edit_revision)
+    const ctrl = new AbortController()
+    if (cur.id && !draft?.edit_revision) {
+      void apiJson<Draft>(`/api/drafts/${cur.id}`, { signal: ctrl.signal }).then(d => {
+        if (ctrl.signal.aborted || !d.edit_revision) return
+        if (draftFingerprint(editSnapshot(d)) === draftFingerprint(cur) && latestRef.current === cur) {
+          autoSaver.baseline(cur, d.edit_revision)
+        } else {
+          autoSaver.pause()
+          reportConflict({status:409})
+        }
+      }).catch(e => {
+        if (!ctrl.signal.aborted && [403,404].includes(e.status)) setUnavailable(true)
+      })
+    }
+    const onHide = () => autoSaver.keepLocal()
+    window.addEventListener('pagehide', onHide)
+    return () => {
+      session.current = opened + 1
+      ctrl.abort()
+      window.removeEventListener('pagehide', onHide)
+    }
   }, [open, draft, autoSaver])
-  // R-213：打开抽屉时读一次本地副本——只认「属于当前这篇」的那份（副本 id=0 ↔ 新建草稿会话）；
-  // 与服务器内容一致的是「无用副本」（上次自动保存没跑完留下的），直接丢弃，别每次都弹提示。
+
   useEffect(() => {
-    if (!open) return
-    // 运行期间不重新判断本地副本，避免清掉尚未同步的修改。
-    if (discussing) return
-    const copy = readLocalCopy()
-    const mine = !!copy && (copy.id ? copy.id === state.id : draft === null)
-    const same = mine && draftFingerprint(copy.state) === draftFingerprint(state)
-    // 服务端在这份副本之后又更新过（如 AI 讨论完成回填）→ 副本已过期，静默丢弃，不弹提示
-    const superseded =
-      mine && !!draft?.updated_at && !!copy.at && Date.parse(draft.updated_at) > Date.parse(copy.at)
-    if (same || superseded) clearLocalCopy()
-    setLocalCopy(mine && !same && !superseded ? copy : null)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, draft, state.id, discussing])
+    if (!open || !conflicted || !state.id) return
+    const ctrl = new AbortController()
+    void apiJson<Draft>(`/api/drafts/${state.id}`, {signal:ctrl.signal}).then(d => {
+      if (ctrl.signal.aborted) return
+      if (d.id !== state.id || (d.creator_id && owner.current && d.creator_id !== owner.current)) setUnavailable(true)
+      else if (d.edit_revision) setLatestDraft(d)
+    }).catch(e => {
+      if (ctrl.signal.aborted) return
+      if ([403,404].includes(e.status)) setUnavailable(true)
+      else toast.error('读取最新稿失败，请重试')
+    })
+    return () => ctrl.abort()
+  }, [conflicted, lookup, open, state.id])
+
   // R-213：浏览器恢复联网 → 立刻重试还没落库的内容（不用干等退避）
   useEffect(() => {
     const onOnline = () => autoSaver.retryNow()
@@ -269,33 +320,49 @@ export function DraftEditDrawer({
     // R-227：AI（讨论/生成/洗稿）正在写这篇草稿时不自动保存——否则会把后端正在生成的内容 PATCH 回去，
     // 保存失败还会在该草稿上留下误报的「本地未同步内容」。等讨论完成后由轮询回填 + markSaved 落库。
     if (discussing || unavailable) return
-    // 本轮打开若存在未同步副本，跳过这次「打开触发」的保存，别把它覆盖掉（下一次真实改动再保存）
-    if (skipOpenScheduleRef.current) {
-      skipOpenScheduleRef.current = false
-      return
-    }
     autoSaver.schedule()
   }, [open, state, autoSaver, discussing, unavailable])
 
   /** R-212：关抽屉（遮罩 / X / Esc /【关闭】）时立刻补一次保存——防抖窗口里最后几个字也不丢 */
   function handleClose() {
-    autoSaver.closeOut()
+    if (!discussing && !unavailable) autoSaver.closeOut()
+    else autoSaver.keepLocal()
     onCloseRef.current()
   }
 
-  /** R-213：把本地副本回填编辑器（回填后由自动保存负责落库；成功前本地副本不动） */
   function restoreLocalCopy() {
     if (!localCopy) return
+    const trusted = localCopy.revision !== undefined && localCopy.revision === autoSaver.revision()
+    if (!trusted) {
+      autoSaver.pause()
+      reportConflict({status:409})
+    } else {
+      autoSaver.resume(localCopy.state, localCopy.operation)
+      setAutoStatus('dirty')
+    }
     setLocalCopy(null)
     setState(localCopy.state)
-    setAutoStatus('dirty')
-    toast.success('已恢复断网时暂存的内容，正在重新保存')
   }
 
-  /** R-213：明确丢弃这份本地副本（作者确认不要了） */
   function dropLocalCopy() {
-    clearLocalCopy()
+    if (copies.current?.key === localCopy?.key) copies.current?.clear()
     setLocalCopy(null)
+  }
+
+  function resolveConflict(merged?: DraftEditState) {
+    if (state.id && !latestDraft?.edit_revision) return
+    const base = latestDraft ? editSnapshot(latestDraft) : { ...state, title: '', script: '', cover_text: '', tagsText: '' }
+    autoSaver.reset()
+    autoSaver.baseline(base, latestDraft?.edit_revision)
+    setEditConflict('')
+    setConflicted(false)
+    setLatestDraft(null)
+    setUndo(null)
+    setLocalCopy(null)
+    setState(merged ?? base)
+    if (!merged) autoSaver.markSaved(base, latestDraft?.edit_revision)
+    else setAutoStatus('dirty')
+    onSaved()
   }
 
   // R-278：每次打开决定初始模式；新建稿（draft=null）直接进专注
@@ -323,7 +390,7 @@ export function DraftEditDrawer({
 
   const id = state.id
   const changed = reviewedText.current !== JSON.stringify([state.title, state.cover_text, state.script])
-  const unsaved = !!(saving || finalizing || rollingBack || localCopy || !['idle', 'saved'].includes(autoStatus))
+  const unsaved = !!(conflicted || saving || finalizing || rollingBack || localCopy || !['idle', 'saved'].includes(autoStatus))
 
   /** R-173：取一次服务端 AI 状态（打开抽屉、回炉后都用它同步） */
   async function refreshDebate(targetId = id, signal?: AbortSignal) {
@@ -456,17 +523,8 @@ export function DraftEditDrawer({
         void apiJson<DraftVersion[]>(`/api/drafts/${id}/versions`).then(rows => {
           if (latestRef.current.id === id) setVersions(rows)
         }).catch(() => {})
-        const synced: DraftEditState = {
-          id: d.id,
-          title: d.title,
-          cover_text: d.cover_text,
-          script: d.script,
-          video_id: d.video_id ?? null,
-          tagsText: (d.tags || []).join(', '),
-          publish_platform: d.publish_platform || '',
-          publish_url: d.publish_url || '',
-          published_at: d.published_at || ''
-        }
+        const synced = editSnapshot(d)
+        if (conflicted) return
         const local = latestRef.current
         if (editingAtStart.current !== draftFingerprint(local)) {
           if (run && synced.script && synced.script !== local.script) {
@@ -478,7 +536,7 @@ export function DraftEditDrawer({
         reviewedText.current = JSON.stringify([synced.title, synced.cover_text, synced.script])
         setState(synced)
         // R-212：这是服务端刚写回来的内容，标记已落库，别让自动保存再重复 PATCH 一遍
-        autoSaver.markSaved(synced)
+        autoSaver.markSaved(synced, d.edit_revision)
       } catch (error) {
         if (!signal.aborted && [403, 404].includes((error as { status: number }).status)) {
           autoSaver.reset()
@@ -493,7 +551,7 @@ export function DraftEditDrawer({
       clearInterval(timer)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, unavailable, discussing, working, id, onSaved, setState, autoSaver])
+  }, [open, unavailable, discussing, working, id, onSaved, setState, autoSaver, conflicted])
 
   const versionsDesc = useMemo(() => [...versions].sort((a, b) => b.id - a.id), [versions])
   const bodyDiff = useMemo(() => {
@@ -582,35 +640,29 @@ export function DraftEditDrawer({
 
   // R-205：不再 `if (!open) return null` —— 否则父组件先卸载，抽屉的退出动画根本没机会播。
   async function ensureSaved(): Promise<number> {
-    const body = {
-      title: state.title,
-      cover_text: state.cover_text,
-      script: state.script,
-      video_id: state.video_id,
-      tags: state.tagsText.split(/[,，]/).map((x) => x.trim()).filter(Boolean),
-      publish_platform: state.publish_platform,
-      publish_url: state.publish_url,
-      published_at: state.published_at || null
-    }
-    if (id) {
-      await apiJson(`/api/drafts/${id}`, { method: 'PATCH', body: JSON.stringify(body) })
-      return id
-    }
-    const created = await apiJson<Draft>('/api/drafts', { method: 'POST', body: JSON.stringify(body) })
-    setState({ ...state, id: created.id })
-    onCreated(created.id)
-    return created.id
+    if (conflicted || unavailable || discussing) throw new Error('请先核对稿件状态')
+    return autoSaver.saveNow()
+  }
+
+  function writeError(error: unknown) {
+    const status = (error as {status?: number}).status
+    if (status === 409 || status === 403 || status === 404) {
+      autoSaver.pause()
+      reportConflict(error)
+    } else toast.error((error as Error).message)
   }
 
   /** R-214：进提词器前先把当前改动补存（提词页按 id 只读拉取，保证与眼前这版一致） */
   async function openPrompter() {
     if (!state.script.trim()) return
     setPrompterOpening(true)
+    const opened = session.current
     try {
       const did = await ensureSaved()
-      autoSaver.markSaved(state)
+      if (opened !== session.current) return
       navigate(`/prompter/${did}`)
     } catch (e) {
+      if (opened !== session.current) return
       toast.error((e as Error).message)
     } finally {
       setPrompterOpening(false)
@@ -623,13 +675,15 @@ export function DraftEditDrawer({
       return
     }
     setSaving(true)
+    const opened = session.current
     try {
       await ensureSaved()
-      autoSaver.markSaved(state) // R-212：已手动落库，别再补一次自动保存
+      if (opened !== session.current) return
       toast.success('已保存')
       onSaved()
       onClose()
     } catch (e) {
+      if (opened !== session.current) return
       toast.error((e as Error).message)
     } finally {
       setSaving(false)
@@ -638,10 +692,11 @@ export function DraftEditDrawer({
 
   async function finalize() {
     setFinalizing(true)
+    const opened = session.current
     try {
       const did = await ensureSaved()
-      await apiJson(`/api/drafts/${did}/finalize`, {
-        method: 'POST',
+      const result = await apiJson<{edit_revision: string}>(`/api/drafts/${did}/finalize`, {
+        method: 'POST', headers: revisionHeaders(autoSaver.revision()),
         body: JSON.stringify({
           title: state.title,
           cover_text: state.cover_text,
@@ -650,12 +705,16 @@ export function DraftEditDrawer({
           video_id: state.video_id
         })
       })
+      if (opened !== session.current) return
+      if (latestRef.current.id && latestRef.current.id !== did) return
+      if (draftFingerprint(state) === draftFingerprint(latestRef.current)) autoSaver.markSaved(state, result.edit_revision)
       toast.success('已定稿并留存版本')
       const vs = await apiJson<DraftVersion[]>(`/api/drafts/${did}/versions`)
       setVersions(vs)
       onSaved()
     } catch (e) {
-      toast.error((e as Error).message)
+      if (opened !== session.current) return
+      writeError(e)
     } finally {
       setFinalizing(false)
     }
@@ -743,20 +802,33 @@ export function DraftEditDrawer({
     if (!run?.base_hash || run.base_version == null || run.draft_id !== id || editing || reworking || discussing || changed || unsaved || editConflict) return
     if ('edit_index' in action ? !run.current || !run.can_apply_edit : action.undo_version_id !== run.undo_version_id) return
     setEditing(true)
+    const opened = session.current
     try {
-      const result = await apiJson<{ script: string; version: number; hash: string; quality_passed: false }>(`/api/drafts/${id}/review-edit`, {
-        method: 'POST',
+      const result = await apiJson<{ edit_revision: string; script: string; version: number; hash: string; quality_passed: false }>(`/api/drafts/${id}/review-edit`, {
+        method: 'POST', headers: revisionHeaders(autoSaver.revision()),
         body: JSON.stringify({ run_id: run.run_id, base_version: run.base_version, base_hash: run.base_hash, ...action })
       })
       onSaved()
+      if (opened !== session.current) return
       if (latestRef.current.id !== id) return
       if (latestRef.current !== state) {
+        autoSaver.pause()
+        reportConflict({status:409})
         setEditConflict('已保留你的手改。服务器另存了修订版本，请核对后再复核。')
         return
       }
+      if (typeof result.script !== 'string') {
+        const saved = await apiJson<Draft>(`/api/drafts/${id}`)
+        if (session.current !== opened) return
+        if (!result.edit_revision || result.edit_revision !== saved.edit_revision || latestRef.current !== state) {
+          return writeError({status:409})
+        }
+        result.script = saved.script
+        result.version = saved.version
+      }
       const synced = { ...state, script: result.script }
       reviewedText.current = JSON.stringify([synced.title, synced.cover_text, synced.script])
-      autoSaver.markSaved(synced)
+      autoSaver.markSaved(synced, result.edit_revision)
       setState(synced)
       setUndo(null)
       setGenerationRun({ ...run, current: false, quality_passed: false, can_apply_edit: false, undo_version_id: null,
@@ -772,6 +844,7 @@ export function DraftEditDrawer({
         toast.success('edit_index' in action ? '已采用这处，建议仅复核当前稿' : '已撤销修订')
       }
     } catch (e) {
+      if (opened !== session.current) return
       if (latestRef.current.id !== id) return
       if ((e as { status?: number }).status === 409) setEditConflict('稿件或建议已有变化，未覆盖编辑器。请重新打开草稿核对。')
       else toast.error((e as Error).message)
@@ -781,15 +854,16 @@ export function DraftEditDrawer({
   }
 
   async function rework(angleId = '', options?: ReworkOptions) {
-    if (!id || reworking || editing || editConflict) return
+    if (!id || reworking || editing || editConflict || conflicted) return
     setReworking(true)
+    const opened = session.current
     try {
       if (changed || unsaved || generationRun?.attempts?.composition_version !== 'R-284') {
         await ensureSaved()
         if (latestRef.current !== state) return
-        autoSaver.markSaved(state)
       }
-      await apiJson(`/api/drafts/${id}/rework`, { method: 'POST', body: JSON.stringify(options ?? (angleId ? { angle_id: angleId } : {})) })
+      await apiJson(`/api/drafts/${id}/rework`, { method: 'POST', headers: revisionHeaders(autoSaver.revision()), body: JSON.stringify(options ?? (angleId ? { angle_id: angleId } : {})) })
+      if (opened !== session.current) return
       const reviewing = options && ('review_only' in options || ('retry' in options && generationRun?.stage === 'review'))
       toast.success(reviewing ? '已提交审稿' : '已提交重新生成')
       reviewedText.current = JSON.stringify([state.title, state.cover_text, state.script])
@@ -803,16 +877,19 @@ export function DraftEditDrawer({
       setCheckInfo(null)
       onSaved()
     } catch (e) {
-      toast.error((e as Error).message)
+      if (opened !== session.current) return
+      writeError(e)
     } finally {
       setReworking(false)
     }
   }
 
   async function startDiscussion() {
-    if (!id) return
+    if (!id || conflicted) return
+    const opened = session.current
     try {
-      await apiJson(`/api/drafts/${id}/discuss`, { method: 'POST', body: '{}' })
+      await apiJson(`/api/drafts/${id}/discuss`, { method: 'POST', headers: revisionHeaders(autoSaver.revision()), body: '{}' })
+      if (opened !== session.current) return
       editingAtStart.current = draftFingerprint(state)
       // R-173：乐观进入 running（后端 worker 接手后会写入真实步骤）
       sawRunningRef.current = false
@@ -820,19 +897,31 @@ export function DraftEditDrawer({
       setHistoryKey(undefined)
       setDebate({ state: 'running', kind: 'discuss', note: '讨论已入队，正在准备…', actor: '', phase: 'queued', round: null, rounds: null })
     } catch (e) {
-      toast.error((e as Error).message)
+      if (opened !== session.current) return
+      writeError(e)
     }
   }
 
   async function rollback(ver: DraftVersion) {
     setRollingBack(ver.id)
+    const opened = session.current
     try {
-      await apiJson(`/api/drafts/${id}/versions/${ver.id}/rollback`, { method: 'POST', body: '{}' })
-      setState({ ...state, title: ver.title, cover_text: ver.cover_text, script: ver.script, tagsText: (ver.tags || []).join(', ') })
+      if (conflicted || unavailable || discussing) return
+      await ensureSaved()
+      const result = await apiJson<{edit_revision:string}>(`/api/drafts/${id}/versions/${ver.id}/rollback`, {
+        method: 'POST', headers: revisionHeaders(autoSaver.revision()), body: '{}'
+      })
+      if (opened !== session.current) return
+      if (latestRef.current.id !== id) return
+      if (latestRef.current !== state) return writeError({status:409})
+      const reverted = { ...state, title: ver.title, cover_text: ver.cover_text, script: ver.script, tagsText: (ver.tags || []).join(', ') }
+      autoSaver.markSaved(reverted, result.edit_revision)
+      setState(reverted)
       toast.success(`已回滚到版本 #${ver.id}`)
       onSaved()
     } catch (e) {
-      toast.error((e as Error).message)
+      if (opened !== session.current) return
+      writeError(e)
     } finally {
       setRollingBack(0)
     }
@@ -870,6 +959,27 @@ export function DraftEditDrawer({
       escToClose={!focus}
       className={focus ? 'md:border-l-0' : undefined}
     >
+      <PublishRevision.Provider value={{
+        prepare: async () => {
+          await ensureSaved()
+          return autoSaver.revision()
+        },
+        applied: async revision => {
+          const latest = await apiJson<Draft>(`/api/drafts/${id}`)
+          if (latestRef.current.id !== id) return
+          if (!revision || latest.edit_revision !== revision || latestRef.current !== state) {
+            throw Object.assign(new Error('文案已更新'), {status:409})
+          }
+          const saved = editSnapshot(latest)
+          autoSaver.markSaved(saved, revision)
+          setState(saved)
+        },
+        onError: writeError
+      }}>
+      {conflicted && (
+        <DraftConflict local={state} latest={latestDraft ? editSnapshot(latestDraft) : !state.id ? { ...state, title: '', script: '', cover_text: '', tagsText: '' } : null}
+          retry={() => setLookup(n => n + 1)} resolve={resolveConflict} />
+      )}
       {focus ? (
         <FocusWriter
           durationRequired={generationRun?.duration_required}
@@ -1276,7 +1386,7 @@ export function DraftEditDrawer({
                         {ver.note && <span className="ml-1 text-xs text-muted-foreground">· {ver.note}</span>}
                       </span>
                       <span className="text-xs text-muted-foreground">{fmtDate(ver.created_at)}</span>
-                      <Button variant="outline" size="sm" className="h-11 text-xs md:h-7" disabled={rollingBack === ver.id} onClick={() => rollback(ver)}>
+                      <Button variant="outline" size="sm" className="h-11 text-xs md:h-7" disabled={!!rollingBack || conflicted} onClick={() => rollback(ver)}>
                         {rollingBack === ver.id ? <LoaderCircle className="h-3 w-3 animate-spin" /> : <RotateCcw className="h-3 w-3" />}
                         回滚到此版本
                       </Button>
@@ -1292,11 +1402,11 @@ export function DraftEditDrawer({
       </DrawerBody>
 
       <DrawerFooter>
-        <Button size="sm" onClick={save} disabled={saving || editing}>
+        <Button size="sm" onClick={save} disabled={saving || editing || conflicted}>
           {saving ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
           保存
         </Button>
-        <Button variant="secondary" size="sm" onClick={finalize} disabled={finalizing || editing}>
+        <Button variant="secondary" size="sm" onClick={finalize} disabled={finalizing || editing || conflicted}>
           {finalizing ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <BadgeCheck className="h-3.5 w-3.5" />}
           定稿
         </Button>
@@ -1340,6 +1450,7 @@ export function DraftEditDrawer({
       </Dialog>
         </>
       )}
+      </PublishRevision.Provider>
     </Drawer>
   )
 }

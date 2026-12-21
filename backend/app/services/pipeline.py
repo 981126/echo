@@ -11,6 +11,7 @@ import json
 import re
 from typing import Any
 
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
@@ -19,6 +20,8 @@ from ..core.matching import keyword_fallback_match
 from ..core.pipeline import is_stale, today_key
 from ..core.topics import MAIN_TOPICS
 from ..models.hot_topic import TopicCandidate, TopicIdea
+from ..models.kv import Kv
+from ..core.timeutil import now as app_now
 from ..models.pipeline import PipelineRun
 from .creator_service import current_creator_id
 from . import model_settings
@@ -466,21 +469,30 @@ def _generate_candidates(db: Session, candidates: list[dict], settings) -> tuple
         return [(c, generate_author_draft(db, c["title"]).id) for c in candidates], []
     factory = session_factory(db)
 
+    by_index: dict[int, Any] = {}
+
     def _gen(item: tuple[int, dict]) -> int:
-        _idx, candidate = item
+        idx, candidate = item
         session = factory()
         try:
-            return int(generate_author_draft(session, candidate["title"]).id)
+            result = int(generate_author_draft(session, candidate["title"]).id)
+            by_index[idx] = result
+            return result
+        except Exception as exc:
+            by_index[idx] = exc
+            raise
         finally:
             session.close()
 
     try:
         results = gather(_gen, list(enumerate(candidates)), workers=workers)
-    except Exception:  # noqa: BLE001 并发池不可用 → 回退串行（不丢已生成内容）
-        log.exception("流水线并发生成池不可用，回退串行")
-        return [(c, generate_author_draft(db, c["title"]).id) for c in candidates], []
+        by_index.update({idx: res for (idx, _candidate), res in results})
+    except Exception:  # noqa: BLE001 并发池不可用 → 只串行补未执行项
+        log.exception("流水线并发生成池不可用，串行补未执行项")
+        for idx, candidate in enumerate(candidates):
+            if idx not in by_index:
+                by_index[idx] = generate_author_draft(db, candidate["title"]).id
 
-    by_index: dict[int, Any] = {idx: res for (idx, _candidate), res in results}
     generated: list[tuple[dict, int]] = []
     failed: list[str] = []
     for idx, candidate in enumerate(candidates):
@@ -498,6 +510,41 @@ def _generate_candidates(db: Session, candidates: list[dict], settings) -> tuple
     return generated, failed
 
 
+def daily_active(db: Session, run: PipelineRun) -> bool:
+    marker = db.get(Kv, f"pipeline_start:{run.run_date}", populate_existing=True)
+    started = marker.value if marker and marker.value else run.created_at
+    return run.status == "running" and not is_stale(started, now=app_now())
+
+
+def _claim_daily(db: Session, key: str, force: bool) -> tuple[PipelineRun, str]:
+    """首轮与强制重跑都按日串行认领。只锁占位和状态写入，不跨外部调用。"""
+    marker_key = f"pipeline_start:{key}"
+    db.execute(insert(Kv).values(key=marker_key, value="").on_conflict_do_nothing())
+    marker = db.query(Kv).filter_by(key=marker_key).populate_existing().with_for_update().one()
+    run = db.query(PipelineRun).filter_by(run_date=key).populate_existing().first()
+    if run and ((run.status == "done" and not force) or daily_active(db, run)):
+        db.commit()
+        return run, ""
+    stamp = app_now().isoformat(timespec="microseconds")
+    marker.value = stamp
+    if run is None:
+        run = PipelineRun(run_date=key)
+        db.add(run)
+    run.status = "running"
+    run.candidates_count = run.generated_count = 0
+    run.error = ""
+    db.commit()
+    return run, stamp
+
+
+def _owns_daily(db: Session, key: str, stamp: str) -> bool:
+    current = db.query(Kv.value).filter_by(key=f"pipeline_start:{key}").with_for_update().scalar()
+    if current == stamp:
+        return True
+    db.rollback()
+    return False
+
+
 def run_daily_pipeline(db: Session, force: bool = False, settings=None) -> PipelineRun:
     """执行当日流水线。幂等：当天已成功且非 force 直接返回；running 超时视为卡死可重跑。
 
@@ -506,23 +553,9 @@ def run_daily_pipeline(db: Session, force: bool = False, settings=None) -> Pipel
     """
     settings = settings or get_settings()
     key = today_key()
-    run = db.query(PipelineRun).filter(PipelineRun.run_date == key).first()
-    if run and run.status == "done" and not force:
+    run, stamp = _claim_daily(db, key, force)
+    if not stamp:
         return run
-    if run and run.status == "running":
-        if not is_stale(run.created_at):
-            log.info("当日流水线仍在运行中，跳过（run_date=%s）", key)
-            return run
-        run.status = "failed"
-        run.error = "流水线超时未完成，已自动标记（可重跑）"
-        db.commit()
-        log.warning("当日流水线 running 超时，已标记 failed 并可重跑（run_date=%s）", key)
-    if run is None:
-        run = PipelineRun(run_date=key, status="running")
-        db.add(run)
-    run.status = "running"
-    run.error = ""
-    db.commit()
 
     try:
         hot_items = fetch_and_store(db, settings)
@@ -530,12 +563,16 @@ def run_daily_pipeline(db: Session, force: bool = False, settings=None) -> Pipel
         # 组候选与生成切片用同一个值，避免候选数与实际出稿数不一致。
         topics = model_settings.topics_count(db)
         candidates = _compose_daily_candidates(db, [h.to_dict() for h in hot_items], settings, count=topics)
+        if not _owns_daily(db, key, stamp):
+            return run
         run.candidates_count = len(candidates)
         db.commit()
 
         generated, failed = _generate_candidates(db, candidates, settings)
         if failed and not generated:
             raise RuntimeError(f"全部 {len(failed)} 篇生成失败：{failed[0]}")
+        if not _owns_daily(db, key, stamp):
+            return run
         drafts = [draft_id for _c, draft_id in generated]
         for c, draft_id in generated:
             db.add(
@@ -559,6 +596,8 @@ def run_daily_pipeline(db: Session, force: bool = False, settings=None) -> Pipel
             db.rollback()
             log.exception("今日最佳推送失败（run_date=%s）", key)
         # R-140：稿子已经生成好了，邮件（次要通道）失败只记原因，不能把整轮判为 failed
+        if not _owns_daily(db, key, stamp):
+            return run
         run.status = "done"
         run.generated_count = len(drafts)
         notes: list[str] = []
@@ -573,6 +612,8 @@ def run_daily_pipeline(db: Session, force: bool = False, settings=None) -> Pipel
         db.commit()
     except Exception as exc:  # noqa: BLE001
         db.rollback()
+        if not _owns_daily(db, key, stamp):
+            return run
         run.status = "failed"
         run.error = str(exc)[:2000]
         db.commit()

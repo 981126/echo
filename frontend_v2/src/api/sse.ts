@@ -45,6 +45,7 @@ async function connect() {
       signal: abort.signal
     })
     if (!resp.ok || !resp.body) throw new Error(`sse ${resp.status}`)
+    dispatch({ type: 'connection', data: { connected: true } })
     const reader = resp.body.getReader()
     const decoder = new TextDecoder()
     let buf = ''
@@ -63,7 +64,10 @@ async function connect() {
   } catch {
     /* 断开稍后重连 */
   }
-  if (active) retryTimer = setTimeout(connect, 5000)
+  if (active) {
+    dispatch({ type: 'connection', data: { connected: false } })
+    retryTimer = setTimeout(connect, 5000)
+  }
 }
 
 export function connectEvents() {

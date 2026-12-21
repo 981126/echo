@@ -21,14 +21,14 @@ from ..config import get_settings
 from ..models.platform import CreatorAccount, PlatformPost
 from ..models.video import Video
 from .creator_service import current_creator_id, get_visible_account
-from .video_query import visible_platform_posts
+from .video_query import post_bindings_match_creator, visible_platform_posts
 from .media_downloader import (
     MediaDownloadError,
     download_bilibili_via_ytdlp,
     download_platform_video,
 )
 from .media_naming import media_stem, unique_path
-from .platform.budget import BudgetExceeded, _charge, ensure_budget
+from .platform.budget import BudgetExceeded, charge_legacy, ensure_budget
 from .platform_sync import _bound_platform_posts
 from .text_tags import extract_hashtags, strip_hashtags
 from ..tasks import push_notification, start_task
@@ -75,14 +75,15 @@ def _posts_of(
     work_id: int | None = None,
     post_id: int | None = None,
 ) -> list[PlatformPost]:
+    query = visible_platform_posts(db).filter(post_bindings_match_creator())
     if work_id is not None:
-        return visible_platform_posts(db).filter(PlatformPost.work_id == work_id).all()
+        return query.filter(PlatformPost.work_id == work_id).all()
     if post_id is not None:
-        post = visible_platform_posts(db).filter(PlatformPost.id == post_id).first()
+        post = query.filter(PlatformPost.id == post_id).first()
         if post is None:
             return []
         if post.work_id:
-            return visible_platform_posts(db).filter(PlatformPost.work_id == post.work_id).all()
+            return query.filter(PlatformPost.work_id == post.work_id).all()
         return [post]
     if video_id is not None:
         video = db.get(Video, video_id)
@@ -94,8 +95,23 @@ def _find_video(
     db: Session, posts: list[PlatformPost], *, video_id: int | None = None
 ) -> Video | None:
     """云端卡：返回已绑定/已存在的本地视频；本地卡直接返回自身。"""
+    from ..models.work import Work
+    from .works_service import posts_creator_id
+
+    owner = posts_creator_id(db, posts) if posts else None
+
+    def matching(video: Video | None) -> bool:
+        if video is None or (owner is not None and video.creator_id not in (None, owner)):
+            return False
+        if video.work_id:
+            work = db.get(Work, video.work_id)
+            if work and work.creator_id and (owner or video.creator_id) not in (None, work.creator_id):
+                return False
+        return True
+
     if video_id is not None:
-        return db.get(Video, video_id)
+        video = db.get(Video, video_id)
+        return video if matching(video) and video and not video.library_hidden_at else None
     ids: list[int] = []
     for p in posts:
         if p.local_video_id:
@@ -107,7 +123,7 @@ def _find_video(
     rows: list[Video] = []
     for vid in dict.fromkeys(ids):
         got = db.get(Video, vid)
-        if got is not None:
+        if got is not None and matching(got):
             rows.append(got)
     if not rows:
         return None
@@ -231,6 +247,13 @@ def submit_media_task(
     info = inspect_media(db, video_id=video_id, work_id=work_id, post_id=post_id)
     if info["action"] == "skip":
         return {"status": "skip", "action": info["action"], "reason": "已有本地视频与转写，跳过"}
+    asr_plan = None
+    if info["action"] == "transcribe" and info["video_id"]:
+        from .ingest import import_plan
+
+        video = db.get(Video, info["video_id"])
+        if video is not None:
+            asr_plan = import_plan(db, video)
     # R-135：同一素材已在排队/执行中则复用，避免重复下载与重复计费
     pending = (
         db.query(BackgroundTask)
@@ -241,6 +264,8 @@ def submit_media_task(
         try:
             pl = json.loads(row.payload or "{}")
         except (TypeError, ValueError):
+            continue
+        if pl.get("asr_plan") != asr_plan:
             continue
         if (
             (post_id is not None and int(pl.get("post_id") or 0) == post_id)
@@ -255,6 +280,8 @@ def submit_media_task(
         payload["work_id"] = work_id
     elif post_id is not None:
         payload["post_id"] = post_id
+    if asr_plan:
+        payload["asr_plan"] = asr_plan
     task_id = start_task("platform_media", payload, platform_media_task)
     return {"status": "started", "action": info["action"], "task_id": task_id, "video_id": info["video_id"]}
 
@@ -308,7 +335,7 @@ def _download_pick(
                 post.platform, post.platform_post_id, account=account, prefer_url=post.video_url or ""
             )
             if getattr(client, "mode", "") == "real":
-                _charge(db)  # real 解析请求计入每日预算
+                charge_legacy(db, client)  # real 解析请求计入每日预算
             title = post.title or post.platform_post_id
             stem = media_stem(post.platform, title, "视频")
             if source:
@@ -423,7 +450,10 @@ def platform_media_task(db: Session, payload: dict, update=None) -> dict:
                 notify_asr_give_up_once(db, video)
             else:
                 _up(88, "语音转写中（可能需要几分钟）…")
-                import_video_task(db, {"video_id": video.id, "auto": True})
+                plan = payload.get("asr_plan") or {"video_id": video.id}
+                if plan["video_id"] != video.id:
+                    raise ValueError("素材关联已变更，请重新发起同步")
+                import_video_task(db, {**plan, "auto": True})
                 transcribed = True
                 _up(96, "转写完成，整理中…")
 

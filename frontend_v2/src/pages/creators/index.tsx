@@ -355,6 +355,8 @@ export default function CreatorsPage() {
       toast.success(`已切换到「${switchTo.name}」，整套数据随之切换`)
       setSwitchTo(null)
       setSkippedAll([]) // R-219：切换主博主后旧批次的跳过提示不再适用
+      // 切换主博主后不能让不再挂载的旧页面复用上一个身份的结果。
+      qc.removeQueries({ type: 'inactive' })
       qc.invalidateQueries()
     } catch (e) {
       toast.error((e as Error).message)

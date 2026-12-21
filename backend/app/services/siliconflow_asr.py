@@ -56,7 +56,8 @@ class SiliconFlowASR:
             upload_path = extracted
         try:
             self._check_limits(upload_path)
-            return self._transcribe_upload(upload_path)
+            from .asr_progress import completed_part
+            return completed_part("whole", lambda: self._transcribe_upload(upload_path))
         finally:
             if extracted is not None:
                 extracted.unlink(missing_ok=True)
@@ -103,7 +104,11 @@ class SiliconFlowASR:
                     timeout=httpx.Timeout(connect=15, read=timeout, write=120, pool=15),
                 )
             except httpx.HTTPError as exc:
+                if not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+                    raise TranscriptionError("硅基流动转写调用失败，结果待核对") from exc
                 raise TranscriptionError(f"硅基流动转写调用失败: {exc}") from exc
+        if resp.status_code == 408 or resp.status_code >= 500:
+            raise TranscriptionError("硅基流动转写调用超时，结果待核对")
         if resp.status_code != 200:
             body = (resp.text or "").strip()[:300]
             raise TranscriptionError(

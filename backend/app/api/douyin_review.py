@@ -22,7 +22,9 @@ from ..services.douyin_account_policy import resolve_data_policy
 from ..services.douyin_creator_sync import CredentialError
 from ..tasks import find_running_task, start_task
 
-router = APIRouter()
+from .operation_route import OperationRoute
+
+router = APIRouter(route_class=OperationRoute)
 
 
 def _call(fn):

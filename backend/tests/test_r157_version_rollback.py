@@ -74,7 +74,7 @@ def _client(db):
 
 
 def test_rollback_overwrites_draft_and_keeps_trace(db):
-    d = Draft(title="旧标题", script="v1正文", tags=json.dumps(["a"], ensure_ascii=False))
+    d = Draft(creator_id=_owner(db).id, title="旧标题", script="v1正文", tags=json.dumps(["a"], ensure_ascii=False))
     db.add(d)
     db.commit()
     v1 = snapshot_version(db, d, note="第一版")
@@ -97,7 +97,7 @@ def test_rollback_overwrites_draft_and_keeps_trace(db):
 
 
 def test_rollback_404_for_missing_or_foreign_version(db):
-    d = Draft(title="t", script="s")
+    d = Draft(creator_id=_owner(db).id, title="t", script="s")
     other = Draft(title="o", script="s2")
     db.add_all([d, other])
     db.commit()

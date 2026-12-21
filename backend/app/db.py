@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+
 from sqlalchemy import create_engine
-from sqlalchemy.orm import DeclarativeBase, sessionmaker
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from .config import get_settings
 
@@ -28,7 +30,15 @@ engine = _make_engine()
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 
+# 需要回执与业务行一起提交的短事务由请求边界负责关闭。
+write_session: ContextVar[Session | None] = ContextVar("write_session", default=None)
+
+
 def get_db():
+    db = write_session.get()
+    if db is not None:
+        yield db
+        return
     db = SessionLocal()
     try:
         yield db

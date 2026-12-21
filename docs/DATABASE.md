@@ -5,7 +5,7 @@
 > 结构演进：R-236 起由 `backend/alembic/versions/` 管理；启动执行 `upgrade head`，现有完整旧库首次自动 baseline。新增表、字段、索引、视图或结构相关数据变更必须新增 revision，并同步本文。
 > 时间列统一存北京时间（core/timeutil.now，R-066）。JSON 类文本列默认 `[]` / `{}`。
 
-## 表总览（41 张）
+## 表总览（42 张）
 
 | 表 | 说明 |
 |---|---|
@@ -15,6 +15,7 @@
 | `generation_runs` | 普通生成运行（R-263）：每次角度/蓝图/写作/评审的证据、模型、阶段、修订次数、正文哈希与程序质量门禁结果；legacy 仅作旧版未验证留痕。 |
 | `agent_actions` | AI 对话的写操作提案与审计（R-147 P2）：模型只**提议**（`status=pending`，含 `preview` 影响范围说明），作者在对话里点「确认执行」后才真正落库（`confirmed→done`），取消则 `cancelled`。`task_id` 记录入队的后台任务。 |
 | `app_kv` | 轻量键值表：预算计数(tikhub_budget_used:日期)、R-022 优化节流计数等。 |
+| `operation_receipts` | R-288 按操作编号和业务子项防止重复执行，不保存通用请求或响应正文。 |
 | `background_tasks` | 后台任务表：start_task 创建的异步任务（素材转写/每日流水线/平台同步/AI 生成等），记录 kind/payload/status/progress/note（阶段说明：下载中/转写中等，R-081）/error，结束自动写通知。 |
 | `chat_conversations` | AI 对话会话（R-017）：标题 + 创建/更新时间，单用户多会话。 |
 | `chat_messages` | AI 对话消息：角色（user/assistant/system）、内容、会话归属 conversation_id、是否流式完成等。 |
@@ -189,6 +190,8 @@ AI 提示词注册表（R-255）：一行一条提示词，不存版本正文（
 
 ## `app_kv`
 
+R-288 沿用 `key/value`。`pipeline_start:{run_date}` 为本轮开始时间，按微秒精度区分同日重跑。`asr:<摘要>` 按原音频版本和转写选项保存 JSON 进度，包含在途占位、已受理任务编号或已完成分片文本，整稿入库后清除本轮进度。仅供服务端续查，不包含原音视频，通用回执查询不返回该值。
+
 R-279 沿用键值对。新键 `openai_switch` 保存 JSON 字段 `enabled/model/uses`，缺省关闭。旧槽位用 `model1_legacy_vendor/model2_legacy_vendor` 记下历史凭据归属。新凭据只从服务端环境读取。
 
 轻量键值表：预算计数(tikhub_budget_used:日期)、R-022 优化节流计数等。
@@ -199,6 +202,23 @@ R-279 沿用键值对。新键 `openai_switch` 保存 JSON 字段 `enabled/model
 | `value` | TEXT |  | 否 |  |
 
 ---
+
+## `operation_receipts`
+
+R-288 新增，原有业务数据无需回填。主键为 `(operation_id, item_key)`。重试不改动原始身份或延长执行时限。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| operation_id | UUID | 同一次作者操作及其子项共用的编号 |
+| item_key | varchar(160) | 主项为空字符串，子项按具体步骤稳定区分 |
+| scope | varchar(160) | 发起时授权范围 |
+| action | varchar(160) | 请求方法与目标或内部子项类型 |
+| request_digest | varchar(64) | 有效输入摘要，防止编号被不同输入复用 |
+| state | varchar(16) | pending、accepted、completed、failed 或 unknown，受理与任务成功分开 |
+| status_code | smallint，可空 | 原请求响应状态，未确认可为空 |
+| result_ref | jsonb | 允许的结果编号、状态和必要的确认信息 |
+| created_at | timestamp | 首次认领时间 |
+| updated_at | timestamp | 状态最后变更时间 |
 
 ## `background_tasks`
 

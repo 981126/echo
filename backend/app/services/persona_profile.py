@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+from contextvars import copy_context
+
 import inspect
 
 import hashlib
@@ -80,7 +82,7 @@ def extract_pieces(
     if todo:
         done = 0
         with ThreadPoolExecutor(max_workers=4) as pool:
-            futures = {pool.submit(_extract_one, texts[i], service_factory): i for i in todo}
+            futures = {pool.submit(copy_context().run, _extract_one, texts[i], service_factory): i for i in todo}
             for fut in as_completed(futures):
                 results[futures[fut]] = fut.result()
                 done += 1

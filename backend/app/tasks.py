@@ -6,10 +6,14 @@ import inspect
 import json
 import threading
 import time
+from collections.abc import Callable
+from typing import Any
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from .db import SessionLocal
+from .db import SessionLocal, write_session
+from .services.operations import WriteSession, current_operation, operation_context
 from .core.log import get_logger
 from .core.task_meta import KIND_LABELS, target as task_target
 from .models.notification import Notification
@@ -28,6 +32,8 @@ def _notify(db, *, kind: str, payload: dict, status: str, result=None, error: st
     result_status = str(result.get("status") or "") if isinstance(result, dict) else ""
     # R-275：作者改稿学习在没有可学内容（删除/归档未改过的稿、无评价）时返回 skipped，
     # 这类空跑不发「作者改稿学习完成」通知，避免删除草稿后通知台刷无效消息。
+    if status == "done" and kind == "daily_pipeline" and result_status == "running":
+        return
     if status == "done" and kind == "generation_feedback":
         created = int(result.get("created") or 0) if isinstance(result, dict) else 0
         if not created:
@@ -78,7 +84,6 @@ def find_running_task(kind: str, payload_match: dict | None = None) -> int | Non
                 BackgroundTask.status.in_(["pending", "running"]),
             )
             .order_by(BackgroundTask.id.desc())
-            .limit(50)
             .all()
         )
         for row in rows:
@@ -94,18 +99,14 @@ def find_running_task(kind: str, payload_match: dict | None = None) -> int | Non
 
 # R-241：同 kind + payload 完全相同的 pending/running 任务直接复用（防双击/重试重复造任务）。
 # 与 `find_running_task`（入口自选 payload 子集匹配）互补；这里用于 start_task 的默认去重。
-_START_LOCK = threading.Lock()
-
-
-def find_running_payload(kind: str, payload: dict) -> int | None:
+def find_running_payload(kind: str, payload: dict, *, session: Session | None = None) -> int | None:
     """同 kind 且 payload 完全相等的 pending/running 任务 id（无则 None）。"""
-    db = SessionLocal()
+    db = session or SessionLocal()
     try:
         rows = (
             db.query(BackgroundTask)
             .filter(BackgroundTask.kind == kind, BackgroundTask.status.in_(["pending", "running"]))
             .order_by(BackgroundTask.id.desc())
-            .limit(50)
             .all()
         )
         for row in rows:
@@ -113,7 +114,8 @@ def find_running_payload(kind: str, payload: dict) -> int | None:
                 return row.id
         return None
     finally:
-        db.close()
+        if session is None:
+            db.close()
 
 
 # R-241：后台任务全局并发上限（超出任务保持 pending 排队，不丢任务）。
@@ -139,33 +141,57 @@ def start_task(kind: str, payload: dict, fn, *, dedupe: bool = True, session: Se
     from .core.log import get_logger
 
     log = get_logger("tasks")
-    with _START_LOCK:
+    unit = write_session.get()
+    if isinstance(unit, WriteSession) and session is None:
+        session = unit
+    db = session or SessionLocal()
+    try:
         if dedupe:
-            existing = find_running_payload(kind, payload)
+            # 锁与任务行同事务释放；外层推迟提交或另一个进程入队时也不会穿透。
+            identity = json.dumps([kind, payload], sort_keys=True, ensure_ascii=False)
+            db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:identity, 0))"), {"identity": identity})
+            existing = find_running_payload(kind, payload, session=db)
             if existing is not None:
-                log.info("任务去重：复用运行中的 %s task_id=%s payload=%s", kind, existing, payload)
+                log.info("任务去重：复用运行中的 %s task_id=%s", kind, existing)
                 return existing
-        db = session or SessionLocal()
-        try:
-            task = BackgroundTask(kind=kind, payload=json.dumps(payload, ensure_ascii=False))
-            db.add(task)
-            db.flush()
-            task_id = task.id
-            if kind == "douyin_review_analyze" and session is not None:
-                from .models.video_review import VideoReview
+        task = BackgroundTask(kind=kind, payload=json.dumps(payload, ensure_ascii=False))
+        db.add(task)
+        db.flush()
+        task_id = task.id
+        if kind == "douyin_review_analyze" and session is not None:
+            from .models.video_review import VideoReview
+            db.query(VideoReview).filter_by(id=payload["review_id"]).update({"task_id":task_id})
+            if payload.get("media_task_id"):
+                task.note = "等待本片转写完成"
+        db.commit()
+    finally:
+        if session is None:
+            db.close()
+    op = current_operation()
 
-                db.query(VideoReview).filter_by(id=payload["review_id"]).update({"task_id":task_id})
-                if payload.get("media_task_id"):
-                    task.note = "等待本片转写完成"
-            db.commit()
-        finally:
-            if session is None:
-                db.close()
-    threading.Thread(target=_run_worker, args=(task_id, kind, payload, fn), daemon=True).start()
+    def worker() -> None:
+        with operation_context(op):
+            _run_worker(task_id, kind, payload, fn)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    def dispatch() -> None:
+        try:
+            thread.start()
+        except RuntimeError:
+            log.exception("后台任务派发失败 task_id=%s", task_id)
+            with SessionLocal.begin() as check:
+                check.query(BackgroundTask).filter_by(id=task_id, status="pending").update(
+                    {"status": "failed", "error": "后台任务未能启动，请核对后重试"}
+                )
+
+    if isinstance(session, WriteSession):
+        session.after_commit.append(dispatch)
+    else:
+        dispatch()
     return task_id
 
 
-def _run_worker(task_id: int, kind: str, payload: dict, fn) -> None:
+def _run_worker(task_id: int, kind: str, payload: dict, fn: Callable[..., Any]) -> None:
     from .core.log import get_logger
 
     log = get_logger("tasks")
@@ -179,12 +205,16 @@ def _run_worker(task_id: int, kind: str, payload: dict, fn) -> None:
             time.sleep(1)
     slots = _task_slots()
     wait_started = time.monotonic()
-    slots.acquire()  # R-241：全局并发上限；等待期间任务保持 pending（前端进行中可见）
-    waited = time.monotonic() - wait_started
-    if waited > 1.0:
-        log.info("任务排队 %.1fs 后开始执行（kind=%s task_id=%s）", waited, kind, task_id)
-    db = SessionLocal()
+    # 数据库会话创建或关闭失败时也要归还名额，否则并发上限会逐步耗尽。
+    with slots:
+        waited = time.monotonic() - wait_started
+        if waited > 1.0:
+            log.info("任务排队 %.1fs 后开始执行（kind=%s task_id=%s）", waited, kind, task_id)
+        with SessionLocal() as db:
+            _execute_task(db, task_id, kind, payload, fn)
 
+
+def _execute_task(db: Session, task_id: int, kind: str, payload: dict, fn: Callable[..., Any]) -> None:
     def _emit(status: str, progress: int, note: str, error: str = "") -> None:
         """广播任务状态（R-202：带 kind/label/target，顶栏「进行中」指示器直接消费）。"""
         data = {
@@ -199,7 +229,10 @@ def _run_worker(task_id: int, kind: str, payload: dict, fn) -> None:
         }
         if error:
             data["error"] = error
-        publish("task.update", data)
+        try:
+            publish("task.update", data)
+        except Exception:  # noqa: BLE001
+            log.exception("进度广播失败 task_id=%s", task_id)
 
     def _update(pct: int | None = None, note: str = "") -> None:
         """任务函数（三参签名 fn(db,payload,update)）实时回写进度/阶段说明（R-081）。"""
@@ -214,8 +247,8 @@ def _run_worker(task_id: int, kind: str, payload: dict, fn) -> None:
         _emit(task.status, task.progress, task.note or "")
 
     try:
-        task = db.get(BackgroundTask, task_id)
-        if task is None:
+        task = db.get(BackgroundTask, task_id, with_for_update=True)
+        if task is None or task.status != "pending":
             return
         task.status = "running"
         task.progress = 5
@@ -244,9 +277,16 @@ def _run_worker(task_id: int, kind: str, payload: dict, fn) -> None:
                     task.result = str(result)
             db.commit()
             _emit("done", 100, task.note)
-        _notify(db, kind=kind, payload=payload, status="done", result=result)
+        try:
+            _notify(db, kind=kind, payload=payload, status="done", result=result)
+        except Exception:  # noqa: BLE001
+            db.rollback()
+            log.exception("任务已完成，通知失败 task_id=%s", task_id)
         if kind == "import_video":
-            _maybe_extract_author_assets(payload)
+            try:
+                _maybe_extract_author_assets(payload)
+            except Exception:  # noqa: BLE001
+                log.exception("转写已完成，后续整理失败 task_id=%s", task_id)
     except Exception as exc:  # noqa: BLE001
         db.rollback()
         log.exception("后台任务失败 kind=%s task_id=%s", kind, task_id)
@@ -261,9 +301,6 @@ def _run_worker(task_id: int, kind: str, payload: dict, fn) -> None:
         except Exception:  # noqa: BLE001 R-133：通知失败不得影响终态（否则会把已成功的任务改判 failed）
             db.rollback()
             log.exception("后台任务失败通知写入失败 task_id=%s", task_id)
-    finally:
-        db.close()
-        slots.release()  # R-241：释放全局并发名额（异常/失败路径也必须释放）
 
 
 def _maybe_extract_author_assets(payload: dict) -> None:
@@ -296,6 +333,9 @@ def mark_interrupted_tasks_on_startup() -> int:
     """
     db = SessionLocal()
     try:
+        from .models.operation import OperationReceipt
+
+        db.query(OperationReceipt).filter_by(state="pending").update({"state": "unknown"})
         rows = db.query(BackgroundTask).filter(BackgroundTask.status.in_(["pending", "running"])).all()
         kinds: dict[str, int] = {}
         for row in rows:

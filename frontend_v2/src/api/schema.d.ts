@@ -4,6 +4,23 @@
  */
 
 export interface paths {
+    "/api/operations/{operation_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Operation Status */
+        get: operations["operation_status_api_operations__operation_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/videos/{video_id}/media-meta": {
         parameters: {
             query?: never;
@@ -3367,6 +3384,13 @@ export interface components {
         DraftOut: {
             /** Id */
             id: number;
+            /** Creator Id */
+            creator_id?: number | null;
+            /**
+             * Edit Revision
+             * @default
+             */
+            edit_revision: string;
             /** Video Id */
             video_id?: number | null;
             /** Work Id */
@@ -4368,6 +4392,41 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    operation_status_api_operations__operation_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-access-token"?: string;
+            };
+            path: {
+                operation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     video_media_meta_api_videos__video_id__media_meta_get: {
         parameters: {
             query?: never;
@@ -8736,6 +8795,7 @@ export interface operations {
             query?: {
                 limit?: number;
                 status?: string;
+                job_id?: number | null;
             };
             header?: {
                 "x-access-token"?: string;

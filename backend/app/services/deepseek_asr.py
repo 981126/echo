@@ -34,7 +34,7 @@ MIN_SEGMENT_SECONDS = 60.0  # 最短片长（窗口下界）
 FRAME_SECONDS = 0.05  # 与 media_tools.audio_rms_frames 默认 50ms 帧一致
 SILENCE_DB = -35.0  # 静音阈值（实测 90% 长素材窗口内可命中干净停顿）
 SILENCE_MIN_SECONDS = 0.08  # 静音最短时长（避免切进塞音闭塞、截到辅音）
-_RETRY_STATUS = {429, 503, 504}
+_RETRY_STATUS = {429}
 _RETRY_BACKOFF = (2.0, 5.0, 10.0)
 _ASCII_ALNUM = re.compile(r"[A-Za-z0-9]")
 
@@ -183,6 +183,8 @@ class DeepSeekAsr:
                 ",".join(cut[2] for cut in cuts),
             )
             segments = cut_wav_segments(wav, [(start, end) for start, end, _ in cuts])
+            from .asr_progress import completed_part
+
             texts: list[str] = []
             for index, ((start, end, source), segment) in enumerate(
                 zip(cuts, segments, strict=True), start=1
@@ -195,7 +197,10 @@ class DeepSeekAsr:
                     end,
                     source,
                 )
-                texts.append(self._post_segment(url, api_key, segment, index, len(cuts)))
+                texts.append(completed_part(
+                    f"segment:{start}:{end}",
+                    lambda: self._post_segment(url, api_key, segment, index, len(cuts)),
+                ))
             text = _join_texts(texts)
             if not text:
                 raise TranscriptionError("识别结果为空（DeepSeek：未识别到有效语音）")
@@ -234,7 +239,7 @@ class DeepSeekAsr:
         return _int_setting(self.settings, "deepseek_asr_retries", 3, low=0, high=10)
 
     def _post_segment(self, url: str, api_key: str, audio: Path, index: int, total: int) -> str:
-        """上传单片并返回文本；429/503/504 与网络异常退避重试，其它错误立即可读报错。"""
+        """上传单片并返回文本；仅明确限流和建连失败退避重试，其它错误立即可读报错。"""
         limit = self._max_bytes()
         size = audio.stat().st_size
         if size > limit:
@@ -255,6 +260,8 @@ class DeepSeekAsr:
                         timeout=timeout,
                     )
             except httpx.HTTPError as exc:
+                if not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+                    raise TranscriptionError(f"第 {index}/{total} 片提交后连接中断，结果待核对") from exc
                 if attempt < attempts:
                     self._sleep(attempt)
                     continue
@@ -263,6 +270,8 @@ class DeepSeekAsr:
                 ) from exc
             if resp.status_code == 200:
                 return self._parse_text(resp, index, total)
+            if resp.status_code == 408 or resp.status_code >= 500:
+                raise TranscriptionError(f"第 {index}/{total} 片提交超时，结果待核对")
             if resp.status_code in _RETRY_STATUS:
                 if attempt < attempts:
                     log.warning(

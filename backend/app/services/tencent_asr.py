@@ -27,6 +27,7 @@ from tencentcloud.common.profile.http_profile import HttpProfile
 
 from ..config import get_settings
 from .media_tools import extract_audio_compact
+from .asr_progress import SubmissionRejected, accepted_task, clear_progress
 from .transcription import TranscriptResult, TranscriptionError
 
 DEFAULT_ENGINE_MODEL = "16k_zh_en_2.0"
@@ -162,7 +163,7 @@ class TencentAsr:
             "Data": base64.b64encode(data).decode("ascii"),
             "DataLen": len(data),  # 未编码时的原始字节长度
         }
-        task_id = self._create_task(client, params)
+        task_id = int(accepted_task(lambda: str(self._create_task(client, params))))
         payload = self._poll_payload(client, task_id)
         sentences = self._extract_sentences(payload)
         return TranscriptResult(
@@ -201,6 +202,8 @@ class TencentAsr:
         try:
             response = client.CreateRecTask(request)
         except TencentCloudSDKException as exc:
+            if exc.get_code() in _ERROR_HINTS:
+                raise SubmissionRejected(self._sdk_error("提交转写任务失败", exc)) from exc
             raise TranscriptionError(self._sdk_error("提交转写任务失败", exc)) from exc
         payload = json.loads(response.to_json_string())
         task_id = (payload.get("Data") or {}).get("TaskId")
@@ -233,16 +236,18 @@ class TencentAsr:
                 status = _STATUS_BY_CODE.get(code if isinstance(code, int) else -1, "")
             if status in _DONE_OK:
                 if not self._extract_text(data):
+                    clear_progress()
                     raise TranscriptionError("识别成功但结果为空")
                 return data
             if status in _DONE_FAIL:
+                clear_progress()
                 msg = str(data.get("ErrorMsg") or "").strip() or "任务失败"
                 raise TranscriptionError(f"腾讯云转写失败: {msg}")
             if status not in _RUNNING:
                 raise TranscriptionError(f"腾讯云转写任务异常: {data}")
             if time.time() >= deadline:
                 raise TranscriptionError(
-                    "腾讯云转写等待超时，可在素材详情稍后重试（任务可能仍在服务端处理）"
+                    "腾讯云转写等待超时，结果待核对，稍后可继续查询原任务"
                 )
             time.sleep(interval)
 

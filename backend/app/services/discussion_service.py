@@ -72,6 +72,17 @@ class DiscussionRun:
     task_id: int | None
     draft_id: int | None = None
     header_id: int | None = None
+    expected_revision: str | None = None
+
+    def lock_for_edit(self, draft: Draft, candidate: str = "") -> None:
+        """外呼返回后，在同一行锁内确认作者没有改稿；迟到的候选仅保留在讨论中。"""
+        self.check(lock=True)
+        self.db.refresh(draft)
+        if self.expected_revision is not None and draft.edit_revision != self.expected_revision:
+            if candidate:
+                self.note(0, "稿件已更新，以下候选未覆盖作者修改：\n" + candidate)
+            raise ValueError("稿件已更新，请核对本轮讨论")
+
 
     def check(self, *, lock: bool = False) -> None:
         if self.creator_id is not None:
@@ -92,6 +103,12 @@ class DiscussionRun:
     def start(self, draft_id: int, gen: dict, critic: dict, rounds: int) -> None:
         self.draft_id = draft_id
         self.check(lock=True)
+        draft = self.db.get_one(Draft, draft_id, populate_existing=True)
+        self.expected_revision = draft.edit_revision
+        if self.task_id and self.entry == "discuss":
+            task = self.db.get_one(BackgroundTask, self.task_id)
+            if task.payload_dict().get("base_edit_revision", self.expected_revision) != self.expected_revision:
+                raise ValueError("稿件已更新，请核对原稿")
         payload = {
             "gen": slot_meta(gen), "critic": slot_meta(critic), "rounds": rounds, "rounds_done": 0,
             "degraded": None, "entry": self.entry, "creator_id": self.creator_id, "task_id": self.task_id,
@@ -133,7 +150,9 @@ class DiscussionRun:
         self.db.flush()
         data["message_ids"].append(message.id)
         if kind in ("draft", "revise"):
-            data["content_hash"] = draft_hash(self.db.get(Draft, self.draft_id))
+            draft = self.db.get_one(Draft, self.draft_id)
+            data["content_hash"] = draft_hash(draft)
+            self.expected_revision = draft.edit_revision
         if kind == "revise" and 1 <= round_no <= data["rounds"]:
             data["rounds_done"] = round_no
         if cited is not None:

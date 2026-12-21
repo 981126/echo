@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import uuid
 from pathlib import Path
 
@@ -19,11 +18,13 @@ from ..models.platform import PlatformPost
 from ..models.task import BackgroundTask
 from ..models.video import Transcript, Video
 from ..schemas.video import PlatformLinkOut, TagConfirmIn, VideoDetailOut, VideoListOut, VideoOut, VideoUpdate
-from ..services.ingest import import_video_task
-from ..services.media_naming import media_stem, rename_to
+from ..services.ingest import import_plan, import_video_task
+from ..services.media_naming import media_stem, rename_to, store_upload
 from ..tasks import start_task
 
-router = APIRouter()
+from .operation_route import OperationRoute
+
+router = APIRouter(route_class=OperationRoute)
 
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".flv", ".webm", ".m4v", ".ts"}
 COVER_EXTS = {".jpg", ".jpeg", ".png"}
@@ -79,19 +80,18 @@ def upload_video(file: UploadFile = File(...), db: Session = Depends(get_db)):
     if suffix not in VIDEO_EXTS:
         raise HTTPException(status_code=400, detail=f"不支持的视频格式: {suffix}")
     settings.videos_dir.mkdir(parents=True, exist_ok=True)
-    new_name = f"{uuid.uuid4().hex[:8]}_{Path(file.filename or 'video').name}"
-    dest = settings.videos_dir / new_name
-    with dest.open("wb") as out:
-        shutil.copyfileobj(file.file, out)
     title = media_stem("", Path(file.filename or "video").stem, "视频")
-    video = Video(filename=new_name, title=title, creator_id=current_creator_id(db))
+    owner = current_creator_id(db)
+    dest = store_upload(file.file, settings.videos_dir, title, suffix)
+    video = Video(filename=dest.name, title=title, creator_id=owner)
     db.add(video)
-    db.commit()
-    try:  # R-058：落盘文件名改为「标题-视频」（重名自动 -2）
-        video.filename = rename_to(dest, title)
+    try:
+        if owner != current_creator_id(db):
+            raise HTTPException(409, "当前主博主已切换，请核对后上传")
         db.commit()
-    except Exception:  # noqa: BLE001  改名失败不影响入库
-        db.rollback()
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
     db.refresh(video)
     return video  # R-033：上传不自动转写，由编辑页「语音转文字」手动触发
 
@@ -120,9 +120,7 @@ def transcribe_video(video_id: int, force: bool = False, db: Session = Depends(g
                 raise HTTPException(status_code=409, detail="该素材正在转写中，请稍候")
         except (TypeError, ValueError):
             continue
-    payload = {"video_id": video.id}
-    if force:
-        payload["force"] = True
+    payload = import_plan(db, video, force=force)
     task_id = start_task("import_video", payload, import_video_task)
     return {"ok": True, "task_id": task_id, "force": force}
 
@@ -248,6 +246,24 @@ def update_video(video_id: int, payload: VideoUpdate, db: Session = Depends(get_
     return video
 
 
+def _replace_upload(db: Session, video: Video, field: str, dest: Path) -> None:
+    old = getattr(video, field)
+    try:
+        db.refresh(video, with_for_update=True)
+        if video.library_hidden_at or getattr(video, field) != old:
+            raise HTTPException(409, "素材已变化，请核对后再上传")
+        setattr(video, field, dest.name)
+        db.commit()
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+    if old and not old.startswith("__cloud__"):
+        try:
+            (dest.parent / old).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 @router.post("/{video_id}/video", response_model=VideoOut)
 def attach_video(video_id: int, file: UploadFile = File(...), db: Session = Depends(get_db)):
     """给已有素材上传/替换本地视频文件（不自动转写）。落盘名：标题-视频。"""
@@ -259,18 +275,9 @@ def attach_video(video_id: int, file: UploadFile = File(...), db: Session = Depe
         raise HTTPException(status_code=400, detail=f"不支持的视频格式: {suffix}")
     settings = get_settings()
     settings.videos_dir.mkdir(parents=True, exist_ok=True)
-    if video.filename and not video.filename.startswith("__cloud__"):
-        try:
-            (settings.videos_dir / video.filename).unlink(missing_ok=True)
-        except OSError:
-            pass
     stem = media_stem(_first_platform(video), video.title or Path(file.filename or "video").stem, "视频")
-    raw_name = f"{uuid.uuid4().hex[:8]}_{Path(file.filename or 'video').name}"
-    dest = settings.videos_dir / raw_name
-    with dest.open("wb") as out:
-        shutil.copyfileobj(file.file, out)
-    video.filename = rename_to(dest, stem)
-    db.commit()
+    dest = store_upload(file.file, settings.videos_dir, stem, suffix)
+    _replace_upload(db, video, "filename", dest)
     db.refresh(video)
     return video
 
@@ -304,25 +311,12 @@ def upload_cover(video_id: int, file: UploadFile = File(...), db: Session = Depe
         raise HTTPException(status_code=400, detail="封面仅支持 jpg/png")
     settings = get_settings()
     settings.covers_dir.mkdir(parents=True, exist_ok=True)
-    new_name = f"{uuid.uuid4().hex[:10]}{suffix}"
-    dest = settings.covers_dir / new_name
-    with dest.open("wb") as out:
-        shutil.copyfileobj(file.file, out)
-    # R-179：上传即生成列表用缩略图（否则首次浏览现生成，首屏会等一下）
+    stem = media_stem(_first_platform(video), video.title or Path(file.filename or "cover").stem, "封面")
+    dest = store_upload(file.file, settings.covers_dir, stem, suffix)
+    _replace_upload(db, video, "cover_path", dest)
     from ..core import thumbs
 
-    thumbs.make_thumb(dest, thumbs.thumb_file(settings.covers_dir, new_name, 400), 400)
-    if video.cover_path:
-        try:
-            (settings.covers_dir / video.cover_path).unlink(missing_ok=True)
-        except OSError:
-            pass
-    stem = media_stem(_first_platform(video), video.title or Path(file.filename or "cover").stem, "封面")
-    try:  # R-058：封面落盘名带平台前缀+主标题
-        video.cover_path = rename_to(dest, stem)
-    except Exception:  # noqa: BLE001
-        video.cover_path = new_name
-    db.commit()
+    thumbs.make_thumb(dest, thumbs.thumb_file(settings.covers_dir, dest.name, 400), 400)
     db.refresh(video)
     return video
 

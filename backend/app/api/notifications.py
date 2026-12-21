@@ -9,7 +9,9 @@ from ..db import get_db
 from ..models.notification import Notification
 from ..schemas.notification import NotificationOut, NotificationReadIn
 
-router = APIRouter()
+from .operation_route import OperationRoute
+
+router = APIRouter(route_class=OperationRoute)
 
 
 @router.get("", response_model=list[NotificationOut])

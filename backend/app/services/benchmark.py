@@ -13,13 +13,14 @@ from sqlalchemy.orm import Session, load_only
 
 from ..core.pipeline import today_key  # noqa: F401 保留：未来可扩展
 from ..models.kv import Kv
-from ..models.platform import Creator, CreatorAccount, PlatformPost, PlatformPostStat
+from ..models.platform import Creator, CreatorAccount, PlatformPost
 from ..models.video import Transcript, Video
 from . import budget_settings
 from .creator_service import get_visible_account, get_visible_creator, visible_accounts, visible_creators
 from .prompt_service import get_prompt
 from .text_tags import strip_hashtags
-from .works_service import stat_field_states
+from .video_query import display_post, post_binding_checks, post_bindings_match_creator
+from .works_service import latest_stats_map, stat_field_states
 
 # 互动权重：点赞1 + 收藏2 + 评论5（播放量只做参考不做主排序）
 W_LIKE, W_FAV, W_COMMENT = 1, 2, 5
@@ -47,14 +48,7 @@ _POST_FIELDS = load_only(
 
 def _latest_stats(db: Session, post_ids: list[int]) -> dict[int, dict]:
     out: dict[int, dict] = {}
-    if not post_ids:
-        return out
-    for row in (
-        db.query(PlatformPostStat)
-        .filter(PlatformPostStat.post_id.in_(post_ids))
-        .order_by(PlatformPostStat.stat_date)
-        .all()
-    ):
+    for row in latest_stats_map(db, post_ids).values():
         out[row.post_id] = {
             **stat_field_states(row),
             "plays": int(row.plays or 0),
@@ -86,7 +80,7 @@ def _ad_video_ids(db: Session, linked_ids: list[int]) -> set[int]:
     """R-099/R-100：一次 IN 取「已标广告」的本地视频 id（绑定了它的帖也算广告）。"""
     if not linked_ids:
         return set()
-    return {v.id for v in db.query(Video).filter(Video.is_ad.is_(True), Video.id.in_(linked_ids)).all()}
+    return {vid for (vid,) in db.query(Video.id).filter(Video.is_ad.is_(True), Video.id.in_(linked_ids))}
 
 
 def _candidate_units(rows: list[PlatformPost], ad_vid_ids: set[int], limit: int) -> list[dict]:
@@ -97,7 +91,7 @@ def _candidate_units(rows: list[PlatformPost], ad_vid_ids: set[int], limit: int)
         return bool(p.is_ad or (p.local_video_id and p.local_video_id in ad_vid_ids))
 
     ad_norms = {_norm_title(x.title) for x in rows if _is_ad_post(x)}
-    posts = [x for x in rows if not _is_ad_post(x) and _norm_title(x.title) not in ad_norms]
+    posts = [x for x in rows if _norm_title(x.title) not in ad_norms] if ad_norms else rows
     # 按 work 聚合（work_id 相同的算同一作品）
     work_map: dict[int, list[PlatformPost]] = {}
     singles: list[PlatformPost] = []
@@ -132,7 +126,7 @@ def candidates(db: Session, bm: Creator, limit: int = 15) -> list[dict]:
     rows = (
         db.query(PlatformPost)
         .options(_POST_FIELDS)
-        .filter(PlatformPost.account_id.in_(acc_ids))
+        .filter(PlatformPost.account_id.in_(acc_ids), post_bindings_match_creator())
         .order_by(PlatformPost.publish_time.desc(), PlatformPost.id.desc())
         .all()
     )
@@ -140,34 +134,29 @@ def candidates(db: Session, bm: Creator, limit: int = 15) -> list[dict]:
 
 
 def candidates_many(db: Session, bms: list[Creator], limit: int = 15) -> dict[int, list[dict]]:
-    """R-240 S1：一次批量取多个对标的作品单元（accounts / posts / 广告视频各 1 条 SQL）。
-
-    过滤/排序/去重口径与 `candidates()` 完全一致；供 `/api/benchmark/top` 首屏预取。
-    """
+    """批量取可见账号的作品和绑定视频的广告标记，筛选与 candidates() 共用规则。"""
     out: dict[int, list[dict]] = {bm.id: [] for bm in bms}
     if not bms:
         return out
-    accounts = (
-        visible_accounts(db)
-        .filter(CreatorAccount.creator_id.in_([bm.id for bm in bms]), CreatorAccount.enabled.is_(True))
-        .all()
-    )
-    acc_to_bm = {a.id: a.creator_id for a in accounts}
-    if not acc_to_bm:
-        return out
     rows = (
-        db.query(PlatformPost)
+        visible_accounts(db)
+        .join(PlatformPost, PlatformPost.account_id == CreatorAccount.id)
+        .outerjoin(Video, Video.id == PlatformPost.local_video_id)
+        .with_entities(PlatformPost, CreatorAccount.creator_id, Video.is_ad, *post_binding_checks())
         .options(_POST_FIELDS)
-        .filter(PlatformPost.account_id.in_(list(acc_to_bm)))
+        .filter(CreatorAccount.creator_id.in_(out), CreatorAccount.enabled.is_(True))
         .order_by(PlatformPost.publish_time.desc(), PlatformPost.id.desc())
-        .all()
     )
     rows_by_bm: dict[int, list[PlatformPost]] = {bm_id: [] for bm_id in out}
-    for p in rows:
-        rows_by_bm[acc_to_bm[p.account_id]].append(p)
-    ad_vid_ids = _ad_video_ids(db, [p.local_video_id for p in rows if p.local_video_id])
+    ad_vid_ids: set[int] = set()
+    for post, bm_id, video_is_ad, work_ok, video_ok in rows:
+        rows_by_bm[bm_id].append(display_post(post, work_ok, video_ok))
+        if video_ok and video_is_ad and post.local_video_id:
+            ad_vid_ids.add(post.local_video_id)
     for bm_id, bm_rows in rows_by_bm.items():
         out[bm_id] = _candidate_units(bm_rows, ad_vid_ids, limit)
+        for unit in out[bm_id]:
+            unit["creator_id"] = bm_id
     return out
 
 
@@ -198,19 +187,26 @@ def unit_text_map(db: Session, units: list[dict]) -> dict[int, str]:
         filters.append(Video.id.in_(video_ids))
     if work_ids:
         filters.append(Video.work_id.in_(work_ids))
+    missing = {u["post"].account_id for u in units if not u.get("creator_id")}
+    account_owners = {
+        aid: cid for aid, cid in db.query(CreatorAccount.id, CreatorAccount.creator_id)
+        .filter(CreatorAccount.id.in_(missing))
+    } if missing else {}
     text_by_video: dict[int, str] = {}
     video_work: dict[int, int | None] = {}
+    video_owner: dict[int, int | None] = {}
     rows = (
-        db.query(Video.id, Video.work_id, Transcript.corrected_text, Transcript.transcript_text)
+        db.query(Video.id, Video.work_id, Video.creator_id, Transcript.corrected_text, Transcript.transcript_text)
         .outerjoin(Transcript, Transcript.video_id == Video.id)
         .filter(or_(*filters))
         .order_by(Video.id, Transcript.id.desc())
         .all()
     )
-    for video_id, work_id, corrected, transcript in rows:
+    for video_id, work_id, creator_id, corrected, transcript in rows:
         if video_id in video_work:
             continue  # 同一视频的多条转写：只取 transcript.id 最大的一条
         video_work[video_id] = work_id
+        video_owner[video_id] = creator_id
         text_by_video[video_id] = (corrected or transcript or "").strip()
     videos_by_work: dict[int, list[int]] = {}
     for video_id, work_id in video_work.items():
@@ -224,7 +220,10 @@ def unit_text_map(db: Session, units: list[dict]) -> dict[int, str]:
             vids.append(post.local_video_id)
         if unit.get("work_id"):
             vids.extend(v for v in videos_by_work.get(unit["work_id"], []) if v not in vids)
-        out[post.id] = next((text_by_video[v] for v in vids if text_by_video.get(v)), "")
+        owner = unit.get("creator_id") or account_owners.get(post.account_id)
+        out[post.id] = next(
+            (text_by_video[v] for v in vids if video_owner.get(v) in (None, owner) and text_by_video.get(v)), ""
+        )
     return out
 
 
@@ -233,32 +232,13 @@ def _unit_text(db: Session, unit: dict, *, video_text_map: dict[int, str] | None
 
     R-240 S1：传入 `video_text_map`（`unit_text_map()` 一次预取）时直接命中，不再逐条查库。
     """
-    if video_text_map is not None:
-        return video_text_map.get(unit["post"].id, "")
-    post = unit["post"]
-    vids: list[Video] = []
-    if post.local_video_id:
-        v = db.get(Video, post.local_video_id)
-        if v:
-            vids.append(v)
-    if unit.get("work_id"):
-        for v in db.query(Video).filter(Video.work_id == unit["work_id"]).all():
-            if v.id not in {x.id for x in vids}:
-                vids.append(v)
-    # R-099：对标素材文案优先（只）使用 ASR 转写稿；无转写则视为“暂无文案”，由 prepare 下载转写补齐
-    for v in vids:
-        tr = v.transcript
-        if tr and (tr.corrected_text or tr.transcript_text):
-            return (tr.corrected_text or tr.transcript_text or "").strip()
-    return ""
+    if video_text_map is None:
+        video_text_map = unit_text_map(db, [unit])
+    return video_text_map.get(unit["post"].id, "")
 
 
 def _stats_map(db: Session, units: list[dict]) -> dict[int, dict]:
-    ids = []
-    for u in units:
-        ids.append(u["post"].id)
-        for m in u.get("members") or []:
-            ids.append(m.id)
+    ids = [p.id for unit in units for p in (unit.get("members") or [unit["post"]])]
     return _latest_stats(db, ids)
 
 
@@ -613,10 +593,8 @@ def benchmarks_top(db: Session, owner: Creator) -> dict:
     all_units = [unit for bm in bms for unit in units_by_bm.get(bm.id) or []]
     video_text_map = unit_text_map(db, all_units)
     stats_map = _stats_map(db, all_units)
-    analysis_map = get_analysis_map(db, owner.id, [unit_key(unit) for unit in all_units])
-    out = []
-    for bm in bms:
-        picked = target_units(
+    selected = {
+        bm.id: target_units(
             db,
             bm,
             limit_candidates=15,
@@ -625,6 +603,11 @@ def benchmarks_top(db: Session, owner: Creator) -> dict:
             video_text_map=video_text_map,
             stats_map=stats_map,
         )
+        for bm in bms
+    }
+    analysis_map = get_analysis_map(db, owner.id, [unit_key(u) for group in selected.values() for u in group])
+    out = []
+    for bm in bms:
         items = [
             unit_payload(
                 db,
@@ -634,7 +617,7 @@ def benchmarks_top(db: Session, owner: Creator) -> dict:
                 text=video_text_map.get(unit["post"].id, ""),
                 analysis_map=analysis_map,
             )
-            for unit in picked
+            for unit in selected[bm.id]
         ]
         out.append({"benchmark_id": bm.id, "name": bm.name, "note": bm.note or "", "items": items})
     return {"owner_id": owner.id, "owner_name": owner.name, "benchmarks": out}

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextvars import copy_context
+
 import hashlib
 import json
 import re
@@ -238,7 +240,7 @@ def _ask_groups(listing: str, deadline: float, db: Session | None = None) -> lis
 
     ex = ThreadPoolExecutor(max_workers=1)
     try:
-        return ex.submit(_run).result(timeout=deadline)
+        return ex.submit(copy_context().run, _run).result(timeout=deadline)
     except FTimeout:
         return []
     finally:
@@ -990,6 +992,8 @@ def content_opportunities(want: str = "all", *, session_factory=None) -> dict:
 
     merged: dict = {}
     with ThreadPoolExecutor(max_workers=len(branches), thread_name_prefix="echo-opps") as pool:
-        for _name, value in pool.map(_run, branches):
+        futures = [pool.submit(copy_context().run, _run, name) for name in branches]
+        for future in futures:
+            _name, value = future.result()
             merged.update(value)
     return merged

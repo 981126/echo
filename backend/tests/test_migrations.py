@@ -54,7 +54,7 @@ def test_empty_database_upgrade_and_repeat(migration_url):
         # R-284 新增构思、口播与独审，52 条版本记录和 58 条注册项（契约不版本化）
         assert connection.exec_driver_sql("SELECT count(*) FROM ai_prompts").scalar() == 52
         assert connection.exec_driver_sql("SELECT count(*) FROM ai_prompt_defs").scalar() == 58
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "r285softdelete"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "r288operations"
     engine.dispose()
 
 
@@ -68,7 +68,7 @@ def test_matching_legacy_database_is_baselines(migration_url):
     run_migrations(migration_url)
 
     with engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "r285softdelete"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "r288operations"
     engine.dispose()
 
 
@@ -141,3 +141,33 @@ def test_legacy_discussions_migrate_only_clear_normal_generation(migration_url):
         }
         assert remaining == {benchmark_id, manual_id}
     engine.dispose()
+
+
+def test_receipt_migration_preserves_existing_draft(migration_url: str) -> None:
+    from alembic import command
+    from sqlalchemy.orm import Session
+
+    from app.migrations import _config
+    from app.models.draft import Draft
+
+    config = _config(migration_url)
+    command.upgrade(config, "r285softdelete")
+    engine = create_engine(migration_url)
+    try:
+        with Session(engine) as db:
+            db.add(Draft(script="迁移前合成样本", status="deleted", version=9))
+            db.commit()
+        for i in range(2):
+            command.upgrade(config, "head")
+            inspector = inspect(engine)
+            assert inspector.get_pk_constraint("operation_receipts")["constrained_columns"] == ["operation_id", "item_key"]
+            with engine.connect() as connection:
+                assert connection.exec_driver_sql("SELECT count(*) FROM operation_receipts").scalar() == 0
+                assert connection.exec_driver_sql("SELECT script, status, version FROM drafts").one() == (
+                    "迁移前合成样本", "deleted", 9,
+                )
+            if i == 0:
+                command.downgrade(config, "r285softdelete")
+                assert not inspect(engine).has_table("operation_receipts")
+    finally:
+        engine.dispose()

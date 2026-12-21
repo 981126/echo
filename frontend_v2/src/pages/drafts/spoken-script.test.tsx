@@ -38,7 +38,7 @@ function workbench(url = '/drafts') {
   )
 }
 
-const draft = { id: 7, title: '跳槽', cover_text: '怎么讲', script: '手改正文', quality: {}, tags: [], source_ref: {} }
+const draft = { id: 7, edit_revision: 'r3', title: '跳槽', cover_text: '怎么讲', script: '手改正文', quality: {}, tags: [], source_ref: {} }
 const running: GenerationRun = {
   draft_id: 7,
   run_id: 11,
@@ -117,6 +117,7 @@ it('applies the server-verified edit once, invalidates the score, and undoes wit
         undo_version_id: applying ? 21 : null
       }
       return {
+        edit_revision: applying ? 'r4' : 'r5',
         version_id: applying ? 21 : 22,
         version: run.base_version,
         hash: run.base_hash,
@@ -134,6 +135,7 @@ it('applies the server-verified edit once, invalidates the score, and undoes wit
   const url = '/api/drafts/7/review-edit'
   expect(apiJson).toHaveBeenCalledWith(url, {
     method: 'POST',
+    headers: { 'X-Expected-Draft-Revision': 'r3' },
     body: JSON.stringify({ run_id: 11, base_version: 3, base_hash: 'original', edit_index: 0 })
   })
   const undo = await screen.findByText('撤销')
@@ -145,12 +147,13 @@ it('applies the server-verified edit once, invalidates the score, and undoes wit
   expect(screen.queryByText('撤销')).not.toBeInTheDocument()
   expect(apiJson).toHaveBeenCalledWith(url, {
     method: 'POST',
+    headers: { 'X-Expected-Draft-Revision': 'r4' },
     body: JSON.stringify({ run_id: 11, base_version: 4, base_hash: 'edited', undo_version_id: 21 })
   })
   expect(vi.mocked(apiJson).mock.calls.some(([, opts]) => opts?.method === 'PATCH')).toBe(false)
   fireEvent.click(screen.getByText('仅复核'))
   await waitFor(() =>
-    expect(apiJson).toHaveBeenCalledWith('/api/drafts/7/rework', { method: 'POST', body: '{"review_only":true}' })
+    expect(apiJson).toHaveBeenCalledWith('/api/drafts/7/rework', { method: 'POST', headers: { 'X-Expected-Draft-Revision': 'r5' }, body: '{"review_only":true}' })
   )
 })
 
@@ -219,6 +222,7 @@ it('keeps the saved body accessible on a failed pitch and retries without changi
   await waitFor(() =>
     expect(apiJson).toHaveBeenCalledWith('/api/drafts/7/rework', {
       method: 'POST',
+      headers: { 'X-Expected-Draft-Revision': 'r3' },
       body: '{"retry":true}'
     })
   )
@@ -249,6 +253,7 @@ it('restores an in-flight pitch after refresh, polls to review failure and prese
   await waitFor(() =>
     expect(apiJson).toHaveBeenCalledWith('/api/drafts/7/rework', {
       method: 'POST',
+      headers: { 'X-Expected-Draft-Revision': 'r3' },
       body: '{"retry":true}'
     })
   )

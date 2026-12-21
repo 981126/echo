@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from contextvars import copy_context
+
 import json
 from datetime import datetime, timedelta
 
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from ..config import get_settings
 from ..core.timeutil import now as _app_now
@@ -17,6 +20,8 @@ from .llm import LLMError
 from .persona import PersonaService
 from .prompt_service import get_prompt
 from .transcription import Transcriber, TranscriptResult, TranscriptionError
+from .asr_progress import SubmissionRejected, checkpoint, clear_progress, input_version
+from .outbound import operation_stage, paid_call, single_flight, step_key
 from .creator_service import current_creator_id
 
 
@@ -284,7 +289,7 @@ def notify_asr_give_up_once(db, video: Video) -> bool:
 
 
 def _post_asr_llm(
-    db, video_id: int, text: str, asr: dict, timeline: TranscriptResult | None = None
+    db, video_id: int, text: str, asr: dict, timeline: TranscriptResult | None = None, version: str = ""
 ) -> None:
     """R-240 M8：ASR 落库 +「LLM 校对」∥「LLM 预打标」并发（2 线程、各自独立 Session）。
 
@@ -311,6 +316,8 @@ def _post_asr_llm(
             video = s.get(Video, video_id, with_for_update=True)
             if video is None:
                 raise RuntimeError(f"素材不存在: {video_id}")
+            if version:
+                _check_input(video, version)
             transcript = video.transcript
             if transcript is None:
                 s.add(
@@ -365,6 +372,11 @@ def _post_asr_llm(
             if video is None or video.tags_confirmed:
                 return
             suggestion = PersonaService().suggest_video_tags(text)
+            if version:
+                s.refresh(video, with_for_update=True)
+                _check_input(video, version)
+                if video.tags_confirmed:
+                    return
             if suggestion.get("main_topics"):
                 video.main_topics = json.dumps(suggestion["main_topics"], ensure_ascii=False)
             video.is_ad = suggestion["is_ad"]
@@ -377,8 +389,8 @@ def _post_asr_llm(
             s.close()
 
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix="echo-ingest-llm") as ex:
-        correct_future = ex.submit(_correct_and_store)
-        tag_future = ex.submit(_tag_video)
+        correct_future = ex.submit(copy_context().run, _correct_and_store)
+        tag_future = ex.submit(copy_context().run, _tag_video)
         correct_future.result()  # 转写落库失败 → 向上抛（现语义）
         try:
             tag_future.result()  # 内部已吞异常；此处兜底，避免线程 bug 拖垮转写任务
@@ -386,20 +398,51 @@ def _post_asr_llm(
             pass
 
 
-def import_video_task(db, payload: dict) -> None:
+def import_plan(db: Session, video: Video, *, force: bool = False) -> dict:
+    return {
+        "video_id": video.id, "force": force, "asr": model_settings.asr_config(db),
+        "input_version": input_version(get_settings().videos_dir / video.filename),
+    }
+
+
+def _check_input(video: Video, version: str) -> None:
+    if video.library_hidden_at or input_version(get_settings().videos_dir / video.filename) != version:
+        raise TranscriptionError("转写期间素材已更换或不可用，未覆盖当前文案")
+
+
+def import_video_task(db: Session, payload: dict) -> None:
+    video = db.get(Video, int(payload["video_id"]), populate_existing=True)
+    if video is None or video.library_hidden_at:
+        return
+    version = input_version(get_settings().videos_dir / video.filename)
+    if payload.get("input_version") and payload["input_version"] != version:
+        raise TranscriptionError("视频文件已更换，请重新发起转写")
+    asr = model_settings.asr_config(db)
+    if payload.get("asr") and payload["asr"] != asr:
+        raise TranscriptionError("转写设置已更换，请重新发起转写")
+    key = step_key("video", video.creator_id, video.id, version, asr["mode"], asr.get("model"))
+    force = bool(payload.get("force"))
+
+    def execute() -> tuple[str, bool]:
+        with checkpoint(key), operation_stage("media", key):
+            paid_call("transcribe", (key, force), lambda: _run_import(db, payload, video, asr, version),
+                      rejected=(SubmissionRejected,))
+        return key, force
+
+    accepted, _ = single_flight(("transcribe", video.id), execute)
+    if accepted != (key, force):
+        raise TranscriptionError("该素材正按另一版本或选项转写，请稍后核对")
+
+
+def _run_import(db: Session, payload: dict, video: Video, asr: dict, version: str) -> None:
     """后台任务：单条视频 转写→校对→预打标签。
 
     R-240：ASR 成功后「LLM 校对」与「LLM 预打标」并发（见 `_post_asr_llm`）；
     自动转写失败按 S7 写 app_kv 退避计数；手动重试（payload 无 auto 标记）忽略退避并清零。
     """
-    payload = payload or {}
-    video = db.get(Video, int(payload["video_id"]))
-    if video is None:
-        return
     if not payload.get("auto"):  # R-240 S7：用户手动重试忽略退避并清零失败计数
         clear_asr_failure(db, video.id)
     settings = get_settings()
-    asr = model_settings.asr_config(db)  # R-138：ASR 走运行时配置 → 保存即生效
     post_processed = False
 
     force = bool(payload.get("force"))
@@ -412,6 +455,8 @@ def import_video_task(db, payload: dict) -> None:
             result = transcriber.transcribe_detailed(path)
             text = result.text
         except TranscriptionError as exc:
+            db.refresh(video, with_for_update=True)
+            _check_input(video, version)
             # R-094：转写失败也落 asr_status=failed，并给可读原因
             model = asr["model"] if asr["mode"] in ("siliconflow", "tencent", "deepseek") else ""
             if video.transcript is None:
@@ -430,8 +475,11 @@ def import_video_task(db, payload: dict) -> None:
             if "识别结果为空" in msg:
                 msg += "（未识别到有效语音：视频可能无声/只有背景音乐/音量过低或音轨异常，可检查该视频音轨后重试）"
             record_asr_failure(db, video.id, msg)  # R-240 S7：记录次数 + 下次可重试时间
-            raise TranscriptionError(msg) from exc
-        _post_asr_llm(db, video.id, text, asr, result)  # R-240 M8：校对 ∥ 预打标（独立 Session 并发）
+            raise type(exc)(msg) from exc
+        db.refresh(video)
+        _check_input(video, version)
+        _post_asr_llm(db, video.id, text, asr, result, version)
+        clear_progress()
         clear_asr_failure(db, video.id)  # R-240 S7：成功后清退避计数
         db.expire_all()
         fresh = db.get(Video, video.id)

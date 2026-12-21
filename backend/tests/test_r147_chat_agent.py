@@ -119,7 +119,7 @@ def test_safe_generate_draft_auto_executes(db):
 
 def test_danger_delete_still_requires_confirm(db):
     """R-208：删除（软删）是危险操作 → 仍需作者确认，确认前不动数据。"""
-    draft = Draft(title="稿A", script="正文", source="ai", status="draft")
+    draft = Draft(creator_id=1, title="稿A", script="正文", source="ai", status="draft")
     db.add(draft)
     db.commit()
     out = chat_service._dispatch(db, "set_draft_status", {"draft_id": draft.id, "status": "deleted"})
@@ -129,7 +129,7 @@ def test_danger_delete_still_requires_confirm(db):
 
 
 def test_cancel_does_not_touch_data(db):
-    draft = Draft(title="稿A", script="正文", source="ai", status="draft")
+    draft = Draft(creator_id=1, title="稿A", script="正文", source="ai", status="draft")
     db.add(draft)
     db.commit()
     out = chat_service._dispatch(db, "set_draft_status", {"draft_id": draft.id, "status": "deleted"})
@@ -140,7 +140,7 @@ def test_cancel_does_not_touch_data(db):
 
 
 def test_safe_set_status_auto_executes(db):
-    draft = Draft(title="稿A", script="正文", source="ai", status="draft")
+    draft = Draft(creator_id=1, title="稿A", script="正文", source="ai", status="draft")
     db.add(draft)
     db.commit()
     out = chat_service._dispatch(db, "set_draft_status", {"draft_id": draft.id, "status": "used"})
@@ -160,7 +160,7 @@ def test_safe_generate_draft_enqueues_task(db):
 
 
 def test_confirm_twice_rejected(db):
-    draft = Draft(title="稿A", script="正文", source="ai", status="draft")
+    draft = Draft(creator_id=1, title="稿A", script="正文", source="ai", status="draft")
     db.add(draft)
     db.commit()
     out = chat_service._dispatch(db, "set_draft_status", {"draft_id": draft.id, "status": "deleted"})
@@ -178,7 +178,7 @@ def test_proposal_rejects_missing_draft(db):
 
 def test_confirm_failure_is_recorded(db):
     """确认后执行失败 → 提案写 failed + 可读原因（不抛给前端，让作者看到状态）。"""
-    draft = Draft(title="稿A", script="正文", source="ai", status="draft")
+    draft = Draft(creator_id=1, title="稿A", script="正文", source="ai", status="draft")
     db.add(draft)
     db.commit()
     out = chat_service._dispatch(db, "set_draft_status", {"draft_id": draft.id, "status": "deleted"})
@@ -195,7 +195,7 @@ def test_unknown_action_rejected(db):
 
 
 def test_action_payload_and_preview_are_recorded(db):
-    draft = Draft(title="稿B", script="正文", source="ai", status="draft")
+    draft = Draft(creator_id=1, title="稿B", script="正文", source="ai", status="draft")
     db.add(draft)
     db.commit()
     out = chat_service._dispatch(db, "set_draft_status", {"draft_id": draft.id, "status": "archived"})

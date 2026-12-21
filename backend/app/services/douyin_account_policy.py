@@ -104,9 +104,15 @@ def resolve_data_policy(db: Session, account: CreatorAccount | None) -> AccountD
 
 def credential_summary(db: Session, account: CreatorAccount) -> dict[str, Any] | None:
     """给账号列表/视频复盘用的只读凭据摘要；B站/小红书返回 None。不返回 Cookie 明文。"""
+    row = get_credential(db, account.id) if account.platform == "douyin" else None
+    return credential_summary_from_row(account, row)
+
+
+def credential_summary_from_row(
+    account: CreatorAccount, row: DouyinCreatorCredential | None,
+) -> dict[str, Any] | None:
     if account.platform != "douyin":
         return None
-    row = get_credential(db, account.id)
     status = normalize_status(row)
     return {
         "account_id": account.id,

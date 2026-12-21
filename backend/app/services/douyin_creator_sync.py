@@ -68,7 +68,7 @@ def _charge_requests(db: Session, client: TikHubClient, before: int) -> None:
     R-242：由「逐请求循环 _charge（N 次事务）」合并为**一次** `_charge(db, n)`；
     n 超过剩余额度时只计剩余并告警（与旧循环累计的净计费一致）。
     """
-    if client.mode != "real":
+    if client.mode != "real" or getattr(client, "reserves_budget", False):
         return
     n = max(0, int(client.requests_used) - int(before))
     if n <= 0:
@@ -977,7 +977,10 @@ def backfill_peer_plays(
         raw = None
         attempts = 0
         warning = ""
-        for attempt in (1, 2):
+        precharged = getattr(client, "reserves_budget", False)
+        before = client.requests_used if precharged else 0
+        max_attempts = 1 if precharged else 2
+        for attempt in range(1, max_attempts + 1):
             try:
                 raw = client.fetch_douyin_video_statistics(ids)
                 attempts += 1
@@ -988,13 +991,15 @@ def backfill_peer_plays(
                 break
             except Exception as exc:
                 attempts += 1
-                if attempt == 2:
+                if attempt == max_attempts:
                     warning = f"同行播放量补齐失败：{str(exc)[:120]}"
                 else:
                     time.sleep(1.5)  # 该接口偶发 400/抖动，稍等重试一次
         if raw is not None:
             # 保留降速保护：避免上游限流（真实联调 87 次连发出现 400）
             time.sleep(0.25)
+        if precharged:
+            attempts = max(0, client.requests_used - before)
         return {"raw": raw, "attempts": attempts, "warning": warning}
 
     if batches:
@@ -1073,10 +1078,10 @@ def backfill_peer_plays(
             from .platform.budget import get_budget
 
             budget = get_budget(db)
-            charge_count = min(requests, max(0, int(budget["remaining"])))
+            charge_count = 0 if getattr(client, "reserves_budget", False) else min(requests, max(0, int(budget["remaining"])))
             if charge_count > 0:
                 _charge(db, charge_count)
-            if charge_count < requests:
+            if charge_count < requests and not getattr(client, "reserves_budget", False):
                 log.warning("同行播放量补采：预算剩余不足，仅计费 %d/%d 次", charge_count, requests)
         except Exception as exc:  # noqa: BLE001 预算计费失败不覆盖主流程（与 _charge_requests 一致）
             log.warning("TikHub 预算计费失败：%s", exc)

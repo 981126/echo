@@ -14,7 +14,9 @@ from ..db import get_db
 from ..models.kv import Kv
 from ..services import budget_settings, llm_router, model_health, model_settings
 
-router = APIRouter()
+from .operation_route import OperationRoute
+
+router = APIRouter(route_class=OperationRoute)
 
 MODES = ["deepseek", "kimi", "random", "alternate"]
 

@@ -17,6 +17,7 @@ from aliyunsdkcore.request import CommonRequest
 
 from ..config import get_settings
 from .aliyun_oss import AliyunOss
+from .asr_progress import SubmissionRejected, accepted_task, clear_progress
 from .media_tools import extract_audio_to_wav, needs_audio_extraction
 from .transcription import TranscriptResult, TranscriptionError
 
@@ -46,11 +47,11 @@ class AliyunFileTrans:
         sk = (settings.aliyun_asr_access_key_secret or "").strip()
         app_key = (settings.aliyun_asr_app_key or "").strip()
         if not (ak and sk and app_key):
-            raise TranscriptionError(
+            raise SubmissionRejected(
                 "未配置阿里云 ASR（需 ECHO_ALIYUN_ASR_ACCESS_KEY_ID/SECRET/APP_KEY）"
             )
         region = (settings.aliyun_asr_region or DEFAULT_REGION).strip()
-        client = AcsClient(ak, sk, region)
+        client = AcsClient(ak, sk, region, auto_retry=action != "SubmitTask")
         request = CommonRequest()
         request.set_domain(f"filetrans.{region}.aliyuncs.com")
         request.set_version(API_VERSION)
@@ -71,6 +72,10 @@ class AliyunFileTrans:
             raise TranscriptionError(f"阿里云 FileTrans 返回无法解析: {raw!r}") from None
         status = str(data.get("StatusText") or "")
         if status and status not in (_RUNNING | _DONE_OK | _DONE_EMPTY):
+            if action == "SubmitTask":
+                raise SubmissionRejected(f"阿里云 FileTrans 提交失败: {status}")
+            if status.startswith("FAIL"):
+                clear_progress()
             raise TranscriptionError(f"阿里云 FileTrans 任务异常: {status}（{data}）")
         return data
 
@@ -112,10 +117,20 @@ class AliyunFileTrans:
             extracted = extract_audio_to_wav(path)
             upload_path = extracted
         oss = AliyunOss(settings=self.settings)
-        key = oss.upload_file(upload_path)
+
+        key = ""
+
+        def submit() -> str:
+            nonlocal key
+            try:
+                key = oss.upload_file(upload_path)
+                url = oss.sign_url(key)
+            except Exception as exc:
+                raise SubmissionRejected("音频准备失败，尚未提交转写") from exc
+            return self.submit_task(url)
+
         try:
-            file_url = oss.sign_url(key)
-            task_id = self.submit_task(file_url)
+            task_id = accepted_task(submit)
             payload = self._poll_payload(task_id)
             sentences = self._extract_sentences(payload)
             return TranscriptResult(
@@ -125,7 +140,8 @@ class AliyunFileTrans:
                 precision="sentence" if sentences else "none",
             )
         finally:
-            oss.delete_object(key)
+            if key:
+                oss.delete_object(key)
             if extracted is not None:
                 extracted.unlink(missing_ok=True)
 
@@ -142,15 +158,18 @@ class AliyunFileTrans:
             status = str(data.get("StatusText") or "")
             if status in _DONE_OK:
                 if not self._extract_text(data):
+                    clear_progress()
                     raise TranscriptionError("识别成功但结果为空")
                 return data
             if status in _DONE_EMPTY:
+                clear_progress()
                 raise TranscriptionError("识别结果为空（SUCCESS_WITH_NO_VALID_FRAGMENT）")
             if status not in _RUNNING:
+                clear_progress()
                 raise TranscriptionError(f"转写任务异常: {status}（{data}）")
             if time.time() >= deadline:
                 raise TranscriptionError(
-                    "阿里云转写等待超时，可在素材详情稍后重试（任务可能仍在服务端处理）"
+                    "阿里云转写等待超时，结果待核对，稍后可继续查询原任务"
                 )
             time.sleep(interval)
 

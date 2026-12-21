@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+from contextvars import copy_context
+
 import hashlib
 import json
 import re
@@ -296,7 +298,7 @@ def _fill_content(items: list[dict], topic: str, persona: str, budget: float) ->
         return
     started = time.monotonic()
     executor = ThreadPoolExecutor(max_workers=min(3, len(need)))
-    futures = {executor.submit(deepseek_search.fetch, str(item["url"])): item for item in need}
+    futures = {executor.submit(copy_context().run, deepseek_search.fetch, str(item["url"])): item for item in need}
     try:
         for future in as_completed(futures, timeout=max(3.0, budget)):
             item = futures[future]
@@ -399,7 +401,7 @@ def select_references(
     # 这样软超时放弃等待后，底层线程最多再跑这么久，不会像原来那样漏到 600s。
     call_timeout = int(max(1.0, min(45.0, timeout)))
     executor = ThreadPoolExecutor(max_workers=1)
-    future = executor.submit(
+    future = executor.submit(copy_context().run,
         _pick_llm,
         picker,
         [
@@ -582,9 +584,9 @@ def gather_online(
     for provider, (n, _timeout) in jobs.items():
         submitted = time.monotonic()
         if provider == "doubao":
-            fut = executor.submit(web_search.search, query, n, time_range, True)
+            fut = executor.submit(copy_context().run, web_search.search, query, n, time_range, True)
         else:
-            fut = executor.submit(deepseek_search.search, query, n, time_range)
+            fut = executor.submit(copy_context().run, deepseek_search.search, query, n, time_range)
         futures[fut] = (provider, n, submitted)
     try:
         for future in as_completed(futures, timeout=max(25.0, sum(t for _, t in jobs.values()))):
@@ -798,28 +800,38 @@ def gather_online_cached(
                     if provider["state"] in ("ok", "empty"):
                         provider["cached"] = True
             return cached
-    ev = gather_online(
-        db,
-        topic,
-        material=material,
-        draft_id=draft_id,
-        creator_id=creator_id,
-        count=count,
-        time_range=time_range,
-        persona=persona,
-        picker=picker,
-        **({"on_search": on_search} if on_search else {}),
-    )
-    if "search" not in ev and not ev.get("sources"):
-        names = ("doubao", "deepseek")
-        ev["search"] = (search_record("disabled", [provider_record(n, "disabled", "") for n in names])
-                        if build_search_query(topic, material) else search_record("not_needed"))
-    if ev.get("selected") and ev.get("log_ids"):
-        with _EVIDENCE_CACHE_LOCK:
-            if len(_EVIDENCE_CACHE) >= _EVIDENCE_CACHE_MAX:
-                _EVIDENCE_CACHE.clear()
-            _EVIDENCE_CACHE[key] = (now, _copy_evidence(ev))
-    return ev
+    from .outbound import single_flight
+
+    def gather_and_cache() -> dict:
+        ev = gather_online(
+            db,
+            topic,
+            material=material,
+            draft_id=draft_id,
+            creator_id=creator_id,
+            count=count,
+            time_range=time_range,
+            persona=persona,
+            picker=picker,
+            **({"on_search": on_search} if on_search else {}),
+        )
+        if "search" not in ev and not ev.get("sources"):
+            names = ("doubao", "deepseek")
+            ev["search"] = (search_record("disabled", [provider_record(n, "disabled", "") for n in names])
+                            if build_search_query(topic, material) else search_record("not_needed"))
+        if ev.get("selected") and ev.get("log_ids"):
+            with _EVIDENCE_CACHE_LOCK:
+                if len(_EVIDENCE_CACHE) >= _EVIDENCE_CACHE_MAX:
+                    _EVIDENCE_CACHE.clear()
+                _EVIDENCE_CACHE[key] = (now, _copy_evidence(ev))
+        return ev
+
+    ev, leader = single_flight(("evidence", *key), gather_and_cache)
+    if leader:
+        return ev
+    shared = _copy_evidence(ev)
+    shared["log_ids"] = []
+    return shared
 
 
 _PUBLIC_KEYS = (

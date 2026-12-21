@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 import threading
 import time
 from datetime import date, timedelta
@@ -26,6 +28,7 @@ import httpx
 from ..config import get_settings
 from ..core.http import get_client
 from ..core.log import get_logger
+from .outbound import paid_call, single_flight
 from .search_record import SearchItems
 
 log = get_logger("deepseek_search")
@@ -83,34 +86,37 @@ def _post(path: str, body: dict, timeout: float) -> dict | None:
     except Exception as exc:  # noqa: BLE001 客户端不可用 → 与失败同语义（静默降级）
         log.warning("DeepSeek %s 共享客户端不可用：%s", path, str(exc)[:160])
         return None
-    for attempt in (0, 1):
+
+    def send() -> httpx.Response:
         _pace()
-        try:
-            with _SEM:
-                resp = client.post(
-                    _api_url(path), headers=headers, json=body, timeout=max(5.0, timeout)
-                )
-        except Exception as exc:  # noqa: BLE001 联网失败静默（生成不因此失败）
-            if path.endswith("/search") and isinstance(exc, (TimeoutError, httpx.TimeoutException)):
-                return {"_timeout": True}
-            log.warning("DeepSeek %s 请求失败：%s", path, str(exc)[:160])
-            return None
-        if resp.status_code in (408, 429) or resp.status_code >= 500:
-            if attempt == 0:
-                time.sleep(0.5)
-                continue
-        if path.endswith("/search") and resp.status_code in (408, 504):
+        with _SEM:
+            return client.post(_api_url(path), headers=headers, json=body, timeout=max(5.0, timeout))
+
+    def request() -> httpx.Response:
+        response = send()
+        if response.status_code == 429:
+            time.sleep(0.5)
+            response = send()
+        return response
+
+    try:
+        resp = paid_call("deepseek_search", (path, body), request)
+    except Exception as exc:  # noqa: BLE001 联网失败静默（生成不因此失败）
+        if path.endswith("/search") and isinstance(exc, (TimeoutError, httpx.TimeoutException)):
             return {"_timeout": True}
-        if resp.status_code >= 400:
-            log.warning("DeepSeek %s HTTP %s：%s", path, resp.status_code, (resp.text or "")[:200])
-            return None
-        try:
-            data = resp.json()
-        except ValueError:
-            log.warning("DeepSeek %s 返回非 JSON：%s", path, (resp.text or "")[:160])
-            return None
-        return data if isinstance(data, dict) else None
-    return None
+        log.warning("DeepSeek %s 请求失败：%s", path, str(exc)[:160])
+        return None
+    if path.endswith("/search") and resp.status_code in (408, 504):
+        return {"_timeout": True}
+    if resp.status_code >= 400:
+        log.warning("DeepSeek %s HTTP %s：%s", path, resp.status_code, (resp.text or "")[:200])
+        return None
+    try:
+        data = resp.json()
+    except ValueError:
+        log.warning("DeepSeek %s 返回非 JSON：%s", path, (resp.text or "")[:160])
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _float(value: object) -> float:
@@ -157,6 +163,12 @@ def _normalize(item: dict) -> dict | None:
 
 
 def search(query: str, count: int | None = None, time_range: str = "") -> list[dict]:
+    query = (query or "").strip()
+    result, leader = single_flight(("deepseek_search", query, count, time_range), lambda: _search(query, count, time_range))
+    return result if leader else deepcopy(result)
+
+
+def _search(query: str, count: int | None = None, time_range: str = "") -> list[dict]:
     """搜索网页：返回归一化结果（含 `content` 正文）；不可用/失败返回 []。"""
     query = (query or "").strip()
     if not query or not enabled():
@@ -205,6 +217,11 @@ def search(query: str, count: int | None = None, time_range: str = "") -> list[d
 
 
 def fetch(url: str) -> str:
+    url = (url or "").strip()
+    return single_flight(("deepseek_fetch", url), lambda: _fetch(url))[0]
+
+
+def _fetch(url: str) -> str:
     """抓取单页 Markdown 正文；失败返回空串（调用方退回摘要）。
 
     R-241：成功结果按 URL 进程内缓存 1h（上限 100 条），重跑同选题/同批候选不重复抓正文。

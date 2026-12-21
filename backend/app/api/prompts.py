@@ -12,7 +12,9 @@ from ..models.prompt import AiPrompt, AiPromptDef
 from ..services import prompt_service
 from ..tasks import find_running_task, start_task
 
-router = APIRouter()
+from .operation_route import OperationRoute
+
+router = APIRouter(route_class=OperationRoute)
 log = get_logger("prompts")
 
 

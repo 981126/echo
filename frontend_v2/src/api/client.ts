@@ -1,5 +1,6 @@
 // 统一 API 客户端：openapi-fetch + 鉴权/401/错误归一
 import createClient, { type Middleware } from 'openapi-fetch'
+import { operationFetch, sendOperation, setOperationOwner } from './operations'
 import type { paths } from './schema'
 import { getToken, clearToken } from '@/lib/token'
 
@@ -59,7 +60,7 @@ const authMiddleware: Middleware = {
   }
 }
 
-export const api = createClient<paths>({ baseUrl: '' })
+export const api = createClient<paths>({ baseUrl: '', fetch: operationFetch })
 api.use(authMiddleware)
 
 // 兼容上传等手写场景：带鉴权的 fetch
@@ -73,7 +74,7 @@ export async function apiFetch(path: string, init: RequestInit = {}): Promise<Re
   if (!headers.has('Content-Type') && typeof init.body === 'string') {
     headers.set('Content-Type', 'application/json')
   }
-  const resp = await fetch(path, { ...init, headers })
+  const resp = await sendOperation(path, init, headers, h => fetch(path, { ...init, headers: h }))
   if (resp.status === 401) {
     clearToken()
     if (!location.hash.startsWith('#/login')) location.hash = '#/login'
@@ -93,12 +94,13 @@ export async function apiFetch(path: string, init: RequestInit = {}): Promise<Re
 }
 
 export async function apiJson<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const resp = await apiFetch(path, {
-    ...init,
-    headers: { 'Content-Type': 'application/json', ...(init.headers || {}) }
-  })
+  const headers = new Headers(init.headers)
+  if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
+  const resp = await apiFetch(path, { ...init, headers })
   if (resp.status === 204) return null as T
-  return resp.json() as Promise<T>
+  const data = await resp.json()
+  if (path === '/api/creators/current') setOperationOwner(data?.id)
+  return data as T
 }
 
 export async function uploadFile<T = Record<string, unknown>>(path: string, file: File): Promise<T> {

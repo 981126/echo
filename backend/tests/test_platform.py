@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sys
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -757,6 +759,24 @@ def test_sync_post_data_unified_ttl_and_comment_reuse(db):
     assert reused["comments_skipped"] is True
 
 
+@pytest.fixture()
+def wait_for_media_workers(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    # 下个用例清库前，等待本轮提交的媒体任务退出并释放数据库会话。
+    workers: list[threading.Thread] = []
+    start = threading.Thread.start
+
+    def track(thread: threading.Thread) -> None:
+        start(thread)
+        workers.append(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", track)
+    yield
+    for worker in workers:
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+
+
+@pytest.mark.usefixtures("wait_for_media_workers")
 def test_sync_items_batch_updates_metrics_and_comments_once(db):
     """素材库批量同步：一次调用更新多张卡片，评论 6h 内复用，数据看板能读到指标。"""
     from app.models.platform import PlatformPostComment, PlatformPostStat
@@ -790,6 +810,7 @@ def test_sync_items_batch_updates_metrics_and_comments_once(db):
     assert db.query(PlatformPostComment).filter_by(post_id=p1.id).count() == 50
 
 
+@pytest.mark.usefixtures("wait_for_media_workers")
 def test_sync_post_data_with_media_submits_media_task(db):
     """v35：数据看板手动「更新数据」也补视频下载/转写（与素材库一致），返回 media 任务信息。"""
     from app.services.platform_sync import sync_post_data

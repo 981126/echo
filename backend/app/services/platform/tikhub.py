@@ -27,6 +27,7 @@ from ...config import get_settings
 from ...core.log import get_logger
 from ...core.timeutil import now as _app_now
 from ..text_tags import extract_hashtags
+from .budget import BudgetExceeded, _charge, release_unsent
 from .base import CommentData, PostData, ProfileData  # noqa: E402,F401
 from .readings import PROFILE_FIELDS, count_value, public_stats
 from .link_utils import parse_link, parse_post_id  # noqa: F401  re-export：保持旧导入路径
@@ -41,10 +42,10 @@ PLATFORM_LABEL = {"douyin": "抖音", "xiaohongshu": "小红书", "bilibili": "B
 #   ① 全局令牌桶（所有接口共享，速率/容量可配）保证合计 ≤ 上限；
 #   ② 保留按路由的**基础间隔**（`_ROUTE_MIN_INTERVAL`，默认 0 关闭）与 **429 退避**兜底：
 #      某路由被服务端限流时临时抬高该路由的下次允许时间，避免持续撞 429。
-# 同时保留 R-151 的瞬时故障（TransportError/429/5xx）有界重试，避免一次抖动判失败。
+# 同时保留 R-151 的可确认未执行的建连失败和 429有界重试，避免一次抖动判失败。
 _ROUTE_MIN_INTERVAL = 0.0  # 秒；默认不做按路由强制排队（R-163），由全局令牌桶控速
 _ROUTE_BACKOFF_SECONDS = 2.0  # 某路由 429 后，临时抬高该路由下次允许时间的秒数（兜底）
-_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+_RETRYABLE_STATUS = {429}
 _MAX_ATTEMPTS = 4  # 首次 + 3 次重试（实测：只重试 2 次时，补跑 60 条仍有 3 条撞上代理抖动窗口而失败）
 _RETRY_DELAYS = (1.5, 4.0, 8.0)
 _ROUTE_LAST: dict[str, float] = {}
@@ -272,6 +273,10 @@ class TikHubError(RuntimeError):
     pass
 
 
+class TikHubUnknownResult(TikHubError):
+    """调用可能已被受理，不能自动重发。"""
+
+
 class TikHubBusinessError(TikHubError):
     """HTTP 200 但响应体内是业务错误码（如 creator_v2 透传抖音的 status_code=8 用户未登录）。
 
@@ -398,6 +403,24 @@ class TikHubClient:
         self._requests_lock = threading.Lock()
         self._local = threading.local()
 
+    @property
+    def reserves_budget(self) -> bool:
+        return self.mode == "real"
+
+    @contextmanager
+    def _reserve(self, path: str) -> Iterator[None]:
+        # 余额查询原本不收费。建连、等待连接池失败可确认没有发出。
+        key = _charge(None) if self.reserves_budget and path != "/tikhub/user/get_user_info" else ""
+        try:
+            self._bump_request()
+            yield
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            if key:
+                release_unsent(key)
+            raise
+        except httpx.TransportError as exc:
+            raise TikHubUnknownResult("TikHub 请求已发出，结果待核对") from exc
+
     def _http(self) -> httpx.Client:
         """R-241：使用进程级共享 httpx.Client（按 base_url 复用连接；线程安全）。
 
@@ -431,9 +454,17 @@ class TikHubClient:
 
     # ---------- 内部 ----------
     def _get(self, path: str, params: dict | None = None) -> dict:
+        from ..outbound import paid_call
+
+        return paid_call(
+            "tikhub_get", (path, params), lambda: self._get_once(path, params),
+            rejected=(BudgetExceeded, TikHubError, TikHubBusinessError),
+        )
+
+    def _get_once(self, path: str, params: dict | None = None) -> dict:
         """GET 一个 TikHub 接口，带同路由限速与瞬时故障重试（R-151）。
 
-        重试条件：`httpx.TransportError`（SSL EOF/连接重置/超时等瞬时故障）或 HTTP 429/5xx；
+        仅建连 / 等待连接池失败或 HTTP 429 时重试。响应不明时保留待核对状态；
         其余 4xx 属永久错误（参数/权限/额度），立即抛出不浪费额度。
         """
         if not self.api_key:
@@ -446,9 +477,8 @@ class TikHubClient:
         last_exc: httpx.TransportError | None = None
         for attempt in range(1, _MAX_ATTEMPTS + 1):
             _throttle_route(path)
-            self._bump_request()
             try:
-                with _request_slot():
+                with _request_slot(), self._reserve(path):
                     resp = self._http().get(url, params=params, headers=headers)
             except httpx.PoolTimeout as exc:
                 # R-246：连接池卡死（等连接超时）→ 重置共享池，下次尝试用新池，避免永久失败到重启
@@ -476,6 +506,8 @@ class TikHubClient:
                     body = resp.json()
                     _raise_business_error(path, body)
                     return body
+                if resp.status_code == 408 or resp.status_code >= 500:
+                    raise TikHubUnknownResult(f"TikHub HTTP {resp.status_code}，结果待核对")
                 last = f"HTTP {resp.status_code} {resp.text[:200]}"
                 if resp.status_code == 429:
                     _penalize_route(path)  # R-163：按路由退避兜底，避免持续撞限流
@@ -493,6 +525,14 @@ class TikHubClient:
         raise TikHubError(message)
 
     def _post(self, path: str, payload: dict, params: dict | None = None) -> dict:
+        from ..outbound import paid_call
+
+        return paid_call(
+            "tikhub_post", (path, payload, params), lambda: self._post_once(path, payload, params),
+            rejected=(BudgetExceeded, TikHubError, TikHubBusinessError),
+        )
+
+    def _post_once(self, path: str, payload: dict, params: dict | None = None) -> dict:
         """POST JSON，复用全局限速与重试；请求体可能含 Cookie，绝不记录。"""
         if not self.api_key:
             raise TikHubError("未配置 ECHO_TIKHUB_API_KEY（real 模式需要）")
@@ -504,9 +544,8 @@ class TikHubClient:
         last_exc: httpx.TransportError | None = None
         for attempt in range(1, _MAX_ATTEMPTS + 1):
             _throttle_route(path)
-            self._bump_request()
             try:
-                with _request_slot():
+                with _request_slot(), self._reserve(path):
                     resp = self._http().post(url, params=params, json=payload, headers=headers)
             except httpx.PoolTimeout as exc:
                 last = f"{type(exc).__name__}: {exc}"
@@ -533,6 +572,8 @@ class TikHubClient:
                     body = resp.json()
                     _raise_business_error(path, body)
                     return body
+                if resp.status_code == 408 or resp.status_code >= 500:
+                    raise TikHubUnknownResult(f"TikHub HTTP {resp.status_code}，结果待核对")
                 last = f"HTTP {resp.status_code} {resp.text[:200]}"
                 if resp.status_code == 429:
                     _penalize_route(path)

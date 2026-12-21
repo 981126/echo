@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { type InfiniteData, keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AnimatePresence, motion } from 'framer-motion'
@@ -36,6 +36,7 @@ import {
   type LibraryPage,
   type VideoItem
 } from './types'
+import { settleBatch, waitRewrite, type BatchRow } from './sync-batch'
 import { useCardTasks } from './use-card-tasks'
 import { MaterialCard } from './material-card'
 import { EditDrawer } from './edit-drawer'
@@ -140,7 +141,14 @@ export default function VideosPage() {
     staleTime: 30_000
   })
 
-  const cards = useMemo(() => libQ.data?.pages.flatMap((p) => p.items) ?? [], [libQ.data])
+  // 仅在原结果末尾追加一页时允许延后渲染。换博主、换筛选或刷新旧页时直接使用新结果。
+  const pages = libQ.data?.pages
+  const deferred = useDeferredValue(pages)
+  const appending = !!pages && !!deferred && pages.length === deferred.length + 1 &&
+    deferred.every((page, i) => page === pages[i])
+  const visible = appending ? deferred : pages
+  const cards = useMemo(() => visible?.flatMap(p => p.items) ?? [], [visible])
+  const loadingNext = libQ.isFetchingNextPage || appending
   // 第一批之后的卡片用「淡入」而不是列表 stagger（R-179：新批次不跳版、不从 0 起步）
   const firstPageLen = libQ.data?.pages[0]?.items.length ?? 0
   const total = libQ.data?.pages[0]?.total ?? 0
@@ -353,19 +361,19 @@ export default function VideosPage() {
   // ---------- 无限滚动（距底约 1 屏就预取下一批 → 滚到底前数据已到） ----------
   const sentinelRef = useRef<HTMLDivElement | null>(null)
   const fetchNextRef = useRef(libQ.fetchNextPage)
-  fetchNextRef.current = libQ.fetchNextPage
-  const hasNextRef = useRef(false)
-  hasNextRef.current = !!libQ.hasNextPage
-  const fetchingRef = useRef(false)
-  fetchingRef.current = libQ.isFetchingNextPage
+  const canFetchNext = useRef(false)
+  useLayoutEffect(() => {
+    fetchNextRef.current = libQ.fetchNextPage
+    canFetchNext.current = libQ.hasNextPage && !libQ.isPlaceholderData && !loadingNext
+  }, [libQ.fetchNextPage, libQ.hasNextPage, libQ.isPlaceholderData, loadingNext])
 
   useEffect(() => {
     const el = sentinelRef.current
     if (!el || typeof IntersectionObserver === 'undefined') return
     const io = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting) && hasNextRef.current && !fetchingRef.current) {
-          void fetchNextRef.current()
+        if (entries.some((e) => e.isIntersecting) && canFetchNext.current) {
+          void fetchNextRef.current({ cancelRefetch: false })
         }
       },
       { rootMargin: '1200px 0px' } // R-243：提前两屏预取，减少追加与视口位移重叠（请求仍按页触发）
@@ -434,27 +442,28 @@ export default function VideosPage() {
         toast.success('已合并所选')
       } else {
         // R-244 v33：批量同步走统一接口——同账号抖音作品合并 overview（ids 批量），评论 6h 复用
-        const items = selectedCards.map((c) => ({ key: c.key, kind: c.kind, type: c.type ?? null, id: c.id }))
-        for (const c of selectedCards) {
-          if (!hasTask(c.key)) begin(c.key)
-        }
-        const res = await apiJson<{
-          items: Array<{ key: string; ok: boolean; message?: string; media?: { task_id?: number; status?: string } }>
-        }>('/api/platform/posts/sync-batch', {
-          method: 'POST',
-          body: JSON.stringify({ items })
-        })
-        for (const row of res.items) {
-          const taskId = row.media?.task_id
-          if (taskId) {
-            claim(row.key, taskId)
-          } else if (row.media?.status === 'skip') {
-            finish(row.key, true, '已是最新，无需补齐')
-          } else {
-            finish(row.key, row.ok, row.message || (row.ok ? '同步完成' : '同步失败'))
+        const items = selectedCards.filter(c => !hasTask(c.key)).map(c => ({ key: c.key, kind: c.kind, type: c.type ?? null, id: c.id }))
+        if (!items.length) return
+        const started = items.map(c => c.key)
+        begin(started)
+        let rows: BatchRow[] | undefined
+        let failed: string[] = []
+        try {
+          const res = await apiJson<{items: BatchRow[]}>('/api/platform/posts/sync-batch', {
+            method: 'POST', body: JSON.stringify({ items })
+          })
+          rows = res?.items
+        } finally {
+          failed = settleBatch(started, rows, { claim, finish, hasTask })
+          void refreshActive()
+          if (failed.length) {
+            setSelected(new Set(failed))
+            if (rows) toast.warning(`有 ${failed.length} 项未完成，请核对后重试`)
           }
+          if (rows) reload()
         }
-        await refreshActive()
+        if (!failed.length) { setSelectMode(false); setSelected(new Set()) }
+        return
       }
       setSelectMode(false)
       setSelected(new Set())
@@ -466,42 +475,32 @@ export default function VideosPage() {
     }
   }
 
+  const rewritePoll = useRef<AbortController | null>(null)
+  useEffect(() => () => { rewritePoll.current?.abort() }, [currentCreatorId])
+
   async function onRewrite(videoId: number) {
-    if (rewriting) return
+    if (rewritePoll.current && !rewritePoll.current.signal.aborted) return
+    const controller = new AbortController()
+    rewritePoll.current = controller
     setRewriting(true)
     try {
       const d = await apiJson<{ task_id: number }>('/api/benchmark/rewrite-source', {
         method: 'POST',
         body: JSON.stringify({ video_id: videoId })
       })
+      if (controller.signal.aborted) return
       toast.info('洗稿进行中（双模型讨论）…')
-      const poll = async () => {
-        for (;;) {
-          await new Promise((r) => setTimeout(r, 2000))
-          const t = await apiJson<{ status: string; result?: string; error?: string }>(`/api/tasks/${d.task_id}`)
-          if (t.status === 'done') {
-            let draftId = 0
-            try {
-              draftId = Number(JSON.parse(t.result || '{}').draft_id || 0)
-            } catch {
-              /* ignore */
-            }
-            toast.success(`洗稿完成${draftId ? `，已存草稿 #${draftId}` : ''}`)
-            setRewriting(false)
-            navigate(draftId ? `/drafts?id=${draftId}` : '/drafts')
-            return
-          }
-          if (t.status === 'failed') {
-            toast.error(t.error || '洗稿失败')
-            setRewriting(false)
-            return
-          }
-        }
-      }
-      void poll()
+      const draftId = await waitRewrite(d.task_id, controller.signal)
+      if (controller.signal.aborted) return
+      toast.success(`洗稿完成${draftId ? `，已存草稿 #${draftId}` : ''}`)
+      navigate(draftId ? `/drafts?id=${draftId}` : '/drafts')
     } catch (e) {
-      setRewriting(false)
-      toast.error((e as Error).message)
+      if (!controller.signal.aborted) toast.error((e as Error).message)
+    } finally {
+      if (rewritePoll.current === controller) {
+        rewritePoll.current = null
+        setRewriting(false)
+      }
     }
   }
 
@@ -798,8 +797,8 @@ export default function VideosPage() {
 
       {/* 底部提示 + 计数：贴底常显（height 稳定），无限滚动追加时不再被新卡顶出视口 */}
       <div className="sticky bottom-0 z-10 -mx-1 flex h-11 box-content items-center justify-between gap-2 rounded-md bg-background px-2 text-xs text-muted-foreground pb-[env(safe-area-inset-bottom)] md:h-9 md:bg-background/85 md:pb-0 md:backdrop-blur-sm">
-        {libQ.hasNextPage ? (
-          libQ.isFetchingNextPage ? (
+        {libQ.hasNextPage || appending ? (
+          loadingNext ? (
             <span className="flex items-center gap-1.5">
               <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> 加载中…
             </span>

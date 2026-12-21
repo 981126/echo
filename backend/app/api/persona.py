@@ -27,7 +27,9 @@ from ..services.ingest import (
 )
 from ..tasks import start_task
 
-router = APIRouter()
+from .operation_route import OperationRoute
+
+router = APIRouter(route_class=OperationRoute)
 
 
 class AssetSelection(BaseModel):

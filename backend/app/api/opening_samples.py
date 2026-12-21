@@ -12,7 +12,9 @@ from ..services import opening_sample as service
 from ..services.creator_service import get_current_creator
 from ..tasks import find_running_task, start_task
 
-router = APIRouter()
+from .operation_route import OperationRoute
+
+router = APIRouter(route_class=OperationRoute)
 
 
 class RebuildIn(BaseModel):
@@ -36,7 +38,9 @@ def coverage(db: Session = Depends(get_db)):
 @router.post("/rebuild")
 def rebuild(payload: RebuildIn | None = None, db: Session = Depends(get_db)):
     owner = _owner(db)
-    running = find_running_task("opening_samples")
+    if payload and payload.scope != "all":
+        raise HTTPException(status_code=422, detail="仅支持重建全部开头样本")
+    running = find_running_task("opening_samples", {"owner_id": owner.id})
     if running:
         return JSONResponse(status_code=202, content={"task_id": running, "reused": True})
     task_id = start_task("opening_samples", {"owner_id": owner.id}, service.opening_samples_task)

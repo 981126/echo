@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from contextvars import copy_context
+
 import json
 import threading
 import time
@@ -36,7 +38,7 @@ from ..models.platform import (
 )
 from .platform_assets import _cover_path_for, _ensure_account_avatar
 from .text_tags import strip_hashtags
-from .platform.budget import BudgetExceeded, _charge, ensure_budget, get_budget, set_budget  # noqa: F401
+from .platform.budget import BudgetExceeded, _charge, charge_legacy, ensure_budget, get_budget, set_budget  # noqa: F401
 from .post_meta import parse_duration_seconds
 from .events import publish
 from .creator_service import get_current_creator, get_visible_account, get_visible_creator, visible_accounts
@@ -185,7 +187,7 @@ def _upsert_profile_snapshot(db: Session, account: CreatorAccount, client: DataS
     if not account.platform_user_id:
         return
     profile = client.fetch_profile(account.platform, account.platform_user_id, account)
-    _charge(db)
+    charge_legacy(db, client)
     if get_visible_account(db, account.id) is None:
         return
     _save_profile(db, account, profile)
@@ -220,7 +222,7 @@ def _ensure_post(
     if not metadata_only and stats is None and today_stat is None:
         try:
             stats = client.fetch_post_stats(account.platform, post.platform_post_id, account)
-            _charge(db, commit=False)  # 批量模式不提前提交，交给调用方统一 commit
+            charge_legacy(db, client)
         except BudgetExceeded:
             raise
         except Exception as exc:  # noqa: BLE001 单条失败不中断，作品仍入库
@@ -646,7 +648,7 @@ def sync_post_comments(
         )
     )
     if charge:
-        _charge(db)
+        charge_legacy(db, client)
     if get_visible_account(db, post.account_id) is None:
         raise ValueError("平台账号不存在")
     result = _upsert_comments(db, post, comments, limit=limit)
@@ -691,7 +693,7 @@ def _fetch_comments_parallel(
             comments = _norm_comment_items(
                 client.fetch_comments(platform, platform_post_id, per_post, account=None, raw=raw)
             )
-            _charge(s, 1)
+            charge_legacy(s, client)
             s.close()
             return platform_post_id, comments, None
         except BudgetExceeded:
@@ -705,7 +707,7 @@ def _fetch_comments_parallel(
 
     results: list[tuple[PlatformPost, list[CommentData], Exception | None]] = []
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="echo-comments") as ex:
-        futures = {ex.submit(_fetch_one, platform_post_id, raw): (post, platform_post_id) for post, platform_post_id, raw in post_keys}
+        futures = {ex.submit(copy_context().run, _fetch_one, platform_post_id, raw): (post, platform_post_id) for post, platform_post_id, raw in post_keys}
         for fut in as_completed(futures):
             post, _ = futures[fut]
             try:
@@ -755,7 +757,7 @@ def _fetch_post_stats_parallel(
         s = SessionLocal()
         try:
             stats = client.fetch_post_stats(plat, platform_post_id, account=None)
-            _charge(s, 1)
+            charge_legacy(s, client)
             s.close()
             return platform_post_id, stats, None
         except BudgetExceeded:
@@ -769,7 +771,7 @@ def _fetch_post_stats_parallel(
 
     results: list[tuple] = []
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="echo-stats") as ex:
-        futures = {ex.submit(_fetch_one, plat, platform_post_id): (post, platform_post_id) for post, plat, platform_post_id in post_keys}
+        futures = {ex.submit(copy_context().run, _fetch_one, plat, platform_post_id): (post, platform_post_id) for post, plat, platform_post_id in post_keys}
         for fut in as_completed(futures):
             post, _ = futures[fut]
             try:
@@ -987,7 +989,7 @@ def sync_account(
         _job_progress(db, job_id, note=f"{label}：创作者中心返回 {len(posts_data)} 条作品")
     else:
         posts_data = client.fetch_user_posts(account.platform, account.platform_user_id, top_n, account=account)
-        _charge(db)
+        charge_legacy(db, client)
     if get_visible_account(db, account.id) is None:
         return {"account_id": account.id, "skipped": "deleted"}
     # R-272：列表接口可能无视 count 返回更多（如抖音），手动 7 条口径在这里严格截断；
@@ -1332,7 +1334,7 @@ def run_sync(
         account_workers = max(1, min(int(get_settings().sync_account_concurrency or 3), len(accounts)))
         results = []
         with ThreadPoolExecutor(max_workers=account_workers, thread_name_prefix="echo-account") as ex:
-            futures = {ex.submit(_sync_one_acc, acc.id): acc for acc in accounts}
+            futures = {ex.submit(copy_context().run, _sync_one_acc, acc.id): acc for acc in accounts}
             for fut in as_completed(futures):
                 results.append(fut.result())
         total_posts = sum(int(r.get("posts") or 0) for r in results)
@@ -1421,7 +1423,7 @@ def _fetch_post_stats_isolated(s: Session, primitive: dict) -> dict:
     stats = client.fetch_post_stats(
         str(primitive["platform"]), str(primitive["platform_post_id"]), account
     )
-    _charge(s)
+    charge_legacy(s, client)
     if get_visible_account(s, account.id) is None:
         raise ValueError("平台账号不存在")
     _write_stat(s, post, stats, source=str(stats.get("source") or "tikhub"))
@@ -1662,13 +1664,17 @@ def sync_items_batch(db: Session, items: list[dict]) -> dict:
     from ..models.work import Work
     from .media_ensure import submit_media_task
 
-    results: list[dict] = []
+    from .operations import OperationPending, run_step
+    from .outbound import step_key
+
+    results: list[dict] = [{} for _ in items]
+    media_by_posts: dict[tuple[int, ...], dict] = {}
     resolved: list[dict] = []
-    for item in items:
+    for position, item in enumerate(items):
         key = str(item.get("key") or "")
         kind = str(item.get("kind") or "")
-        ident = int(item.get("id") or 0)
         try:
+            ident = int(item.get("id") or 0)
             posts: list[PlatformPost] = []
             if kind == "local":
                 video = db.get(Video, ident)
@@ -1677,7 +1683,7 @@ def sync_items_batch(db: Session, items: list[dict]) -> dict:
                 posts = _bound_platform_posts(db, video)
                 if not posts:
                     raise ValueError("没有可同步的关联作品")
-                media = submit_media_task(db, video_id=video.id)
+                target = {"video_id": video.id}
             elif kind == "cloud" and str(item.get("type") or "") == "work":
                 work = db.get(Work, ident)
                 if work is None:
@@ -1685,17 +1691,24 @@ def sync_items_batch(db: Session, items: list[dict]) -> dict:
                 posts = library_posts(db, work.creator_id).filter(PlatformPost.work_id == work.id).all()
                 if not posts:
                     raise ValueError("没有可同步的关联作品")
-                media = submit_media_task(db, work_id=work.id)
+                target = {"work_id": work.id}
             else:
                 post = library_posts(db).filter(PlatformPost.id == ident).first()
                 if post is None:
                     raise ValueError("云端作品不存在")
                 posts = [post]
-                media = submit_media_task(db, post_id=post.id)
+                target = {"post_id": post.id}
+            post_ids = tuple(sorted({int(p.id) for p in posts}))
+            if post_ids not in media_by_posts:
+                media_by_posts[post_ids] = run_step(
+                    step_key("batch_media", post_ids), lambda: submit_media_task(db, **target),
+                )
+        except OperationPending:
+            raise
         except Exception as exc:  # noqa: BLE001 单卡片失败不中断
-            results.append({"key": key, "ok": False, "message": str(exc)[:200], "media": None})
+            results[position] = {"key": key, "ok": False, "message": str(exc)[:200], "media": None}
             continue
-        resolved.append({"key": key, "posts": posts, "media": media})
+        resolved.append({"position": position, "posts": posts, "media": media_by_posts[post_ids]})
 
     # ---------- 指标：同账号抖音创作者作品合并批量取 ----------
     posts_by_account: dict[int, list[PlatformPost]] = {}
@@ -1778,13 +1791,16 @@ def sync_items_batch(db: Session, items: list[dict]) -> dict:
 
     for entry in resolved:
         ok = bool(entry["posts"]) and all(int(post.id) in metrics_done for post in entry["posts"])
-        results.append({
-            "key": entry["key"],
+        position = entry["position"]
+        results[position] = {
+            "key": str(items[position].get("key") or ""),
             "ok": ok,
             "message": "同步完成" if ok else "部分作品指标同步失败",
             "media": entry["media"],
             "posts": [int(post.id) for post in entry["posts"]],
-        })
+        }
+    for position, result in enumerate(results):
+        run_step(f"batch_result:{position}", lambda: {"item_index": position, **result})
     return {"items": results}
 
 
@@ -1957,7 +1973,7 @@ def _sync_local_post_isolated(s: Session, job: dict) -> dict:
         if used_source == "public":
             client = make_source(post.platform)
             stats = client.fetch_post_stats(post.platform, post.platform_post_id, account)
-            _charge(s)
+            charge_legacy(s, client)
             if get_visible_account(s, account.id) is None:
                 raise ValueError("平台账号不存在")
             _write_stat(s, post, stats, source=str(stats.get("source") or "tikhub"))
@@ -2217,6 +2233,16 @@ def start_restore_sync(
         ).count()
         if original_count != len(previous):
             raise ValueError("原恢复任务的账号归属不符")
+        if task.status == "done":
+            outcomes = parse_raw(task.result).get("accounts")
+            if not isinstance(outcomes, list):
+                raise ValueError("无法核实原恢复任务的失败范围")
+            previous = [
+                row["account_id"] for row in outcomes if isinstance(row, dict)
+                and row.get("account_id") in previous and (row.get("failed") is True or row.get("partial") is True)
+            ]
+        elif task.status != "failed":
+            raise ValueError("原恢复任务尚未结束")
         accounts = accounts.filter(CreatorAccount.id.in_(previous))
     ids = [a.id for a in accounts.filter(CreatorAccount.enabled.is_(True)).order_by(CreatorAccount.id)]
     if not ids:
@@ -2226,6 +2252,8 @@ def start_restore_sync(
         "owner_id": creator.parent_id or creator.id, "creator_id": creator_id,
         "account_id": account_id, "account_ids": ids,
     }
+    if retry_task_id is not None:
+        payload["retry_task_id"] = retry_task_id
     return start_task("platform_sync", payload, restore_worker)
 
 
@@ -2242,11 +2270,27 @@ def enqueue_all_top15_sync(db: Session, owner: Creator, *, top_n: int = SYNC_TOP
     """
     from .benchmark import benchmarks_of_owner
 
+    from .operations import run_step
+
+    def enqueue(creator_id: int, name: str, position: int) -> dict:
+        job = SyncJob(job_type="daily", scope="daily", creator_id=creator_id, status="running", progress_note="排队中…")
+        row = BackgroundTask(
+            kind="platform_sync", status="pending",
+            payload=json.dumps(
+                {"scope": "daily", "creator_id": creator_id, "queued": True, "top_n": top_n}, ensure_ascii=False
+            ),
+        )
+        db.add_all([job, row])
+        db.commit()
+        _publish_job(db, job)
+        return {"task_id": row.id, "creator_id": creator_id, "job_id": job.id, "name": name,
+                "top_n": top_n, "item_index": position}
+
     creators = [owner] + benchmarks_of_owner(db, owner)
     running = _running_sync_creator_ids(db)
     skipped: list[dict] = []
     entries: list[dict] = []
-    for c in creators:
+    for position, c in enumerate(creators):
         name = c.name or f"博主#{c.id}"
         if c.id in running:
             skipped.append({"creator_id": c.id, "name": name, "reason": "已在运行"})
@@ -2254,22 +2298,9 @@ def enqueue_all_top15_sync(db: Session, owner: Creator, *, top_n: int = SYNC_TOP
         if _enabled_account_count(db, c.id) == 0:
             skipped.append({"creator_id": c.id, "name": name, "reason": "无启用账号"})
             continue
-        job = SyncJob(job_type="daily", scope="daily", creator_id=c.id, status="running", progress_note="排队中…")
-        db.add(job)
-        db.commit()
-        db.refresh(job)
-        _publish_job(db, job)
-        row = BackgroundTask(
-            kind="platform_sync",
-            status="pending",
-            payload=json.dumps(
-                {"scope": "daily", "creator_id": c.id, "queued": True, "top_n": top_n}, ensure_ascii=False
-            ),
-        )
-        db.add(row)
-        db.commit()
-        db.refresh(row)
-        entries.append({"task_id": row.id, "creator_id": c.id, "job_id": job.id, "name": name, "top_n": top_n})
+        entry = run_step(f"sync_creator:{c.id}", lambda: enqueue(c.id, name, position))
+        entry.pop("item_index")
+        entries.append(entry)
     return {"entries": entries, "skipped": skipped, "total": len(creators)}
 
 
@@ -2358,8 +2389,9 @@ def run_all_top15_sync(db: Session, owner: Creator, entries: list[dict], update=
                 if job is not None and job.status == "running":
                     _finish_job(s, job, "任务中断", failed=True)
                 return {"status": "failed", "name": name, "creator_id": creator_id, "reason": "任务中断"}
+            if task_row is None or not claim_task(s, task_id):
+                return {"status": "skip", "name": name, "creator_id": creator_id}
             if task_row is not None:
-                claim_task(s, task_id)  # 原子认领（pending→running）
                 task_row = s.get(BackgroundTask, task_id)
                 if task_row is not None:
                     task_row.status = "running"

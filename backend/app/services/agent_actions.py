@@ -22,6 +22,8 @@ from ..core.log import get_logger
 from ..core.timeutil import now as _app_now
 from ..models.agent_action import AgentAction
 from ..models.draft import Draft
+from .creator_service import current_creator_id
+from .operations import current_operation, lock_owner
 
 log = get_logger("agent_actions")
 
@@ -56,7 +58,7 @@ class AgentActionError(ValueError):
 
 def _draft_label(db: Session, draft_id: int) -> str:
     draft = db.get(Draft, draft_id)
-    if draft is None:
+    if not draft or draft.status == "deleted" or not draft.creator_id or draft.creator_id != current_creator_id(db):
         raise AgentActionError(f"草稿 {draft_id} 不存在")
     return (draft.title or f"#{draft.id}")[:40]
 
@@ -96,6 +98,8 @@ def propose(
     """
     if action not in ACTION_LABELS:
         raise AgentActionError(f"不支持的动作：{action}")
+    if op := current_operation():
+        lock_owner(db, op)
     preview = build_preview(db, action, payload)
     row = AgentAction(
         conversation_id=conversation_id,
@@ -172,7 +176,7 @@ def to_dict(row: AgentAction) -> dict:
 
 
 def cancel(db: Session, action_id: int) -> AgentAction:
-    row = get(db, action_id)
+    row = db.get(AgentAction, action_id, with_for_update=True, populate_existing=True)
     if row is None:
         raise AgentActionError("该操作不存在")
     if row.status != "pending":
@@ -188,6 +192,8 @@ def _execute(db: Session, row: AgentAction, payload: dict) -> tuple[int | None, 
     """真正执行；返回 (task_id, 结果说明)。"""
     from . import draft_flow
 
+    if op := current_operation():
+        lock_owner(db, op)
     if row.action == "generate_draft":
         task_id, draft_id, run_id = draft_flow.start_generation(db, str(payload.get("topic") or ""))
         return task_id, f"已开始生成（任务 #{task_id}，运行 #{run_id}），完成后会通知你；草稿 id={draft_id}"
@@ -195,19 +201,19 @@ def _execute(db: Session, row: AgentAction, payload: dict) -> tuple[int | None, 
         task_id, run_id = draft_flow.start_rework(db, int(payload.get("draft_id") or 0))
         return task_id, f"已开始重新生成（任务 #{task_id}，运行 #{run_id}），完成后会通知你"
     if row.action == "set_draft_status":
-        draft = db.get(Draft, int(payload.get("draft_id") or 0))
-        if draft is None:
+        draft = db.get(Draft, int(payload.get("draft_id") or 0), with_for_update=True, populate_existing=True)
+        if draft is None or draft.status == "deleted" or not draft.creator_id or draft.creator_id != current_creator_id(db):
             raise AgentActionError("草稿不存在")
         status = str(payload.get("status") or "")
         draft.status = status
-        db.commit()
+        db.flush()
         return None, f"草稿 #{draft.id} 已标记为「{DRAFT_STATUS_LABELS.get(status, status)}」"
     raise AgentActionError(f"不支持的动作：{row.action}")
 
 
 def confirm(db: Session, action_id: int) -> AgentAction:
     """作者确认后执行。失败写 failed + 可读原因（不抛给上层，让前端能看到状态）。"""
-    row = get(db, action_id)
+    row = db.get(AgentAction, action_id, with_for_update=True, populate_existing=True)
     if row is None:
         raise AgentActionError("该操作不存在")
     if row.status != "pending":
@@ -217,8 +223,8 @@ def confirm(db: Session, action_id: int) -> AgentAction:
         task_id, result = _execute(db, row, payload)
     except Exception as exc:  # noqa: BLE001 执行失败要留痕给作者看
         db.rollback()
-        row = get(db, action_id)
-        if row is not None:
+        row = db.get(AgentAction, action_id, with_for_update=True, populate_existing=True)
+        if row is not None and row.status == "pending":
             row.status = "failed"
             row.error = f"{type(exc).__name__}: {str(exc)[:300]}"
             row.decided_at = _app_now()

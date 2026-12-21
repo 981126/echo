@@ -46,6 +46,8 @@ export function SaveStatus({
           <CloudCheck className="h-3 w-3 text-accent" />
           已自动保存{savedAt ? ` ${fmtTime(savedAt)}` : ''}
         </>
+      ) : status === 'conflict' ? (
+        <>自动保存已暂停</>
       ) : status === 'error' ? (
         <>
           <CircleAlert className="h-3 w-3" />

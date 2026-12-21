@@ -1,4 +1,8 @@
-import { useRef, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { apiJson } from '@/api/client'
+import { recoverOperations } from '@/api/operations'
+import { toast } from '@/components/ui/toaster'
+import { useEffect, useRef, useState } from 'react'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { Search } from 'lucide-react'
@@ -35,6 +39,17 @@ export function AppShell() {
   const mainRef = useRef<HTMLElement | null>(null)
   const reduce = useReducedMotion()
   const isMobile = useMediaQuery('(max-width: 767px)')
+  const qc = useQueryClient()
+  const { data: creator } = useQuery({
+    queryKey: ['creators', 'current'],
+    queryFn: () => apiJson<{ id: number | null }>('/api/creators/current')
+  })
+  useEffect(() => {
+    if (!creator) return
+    void recoverOperations(creator.id || 0).then(count => {
+      if (count) void qc.invalidateQueries()
+    }).catch(() => toast.info('正在核对上次操作，请稍后再试'))
+  }, [creator, qc])
   useEventStream()
   useMainScrollRestore(location.pathname, mainRef)
 
@@ -42,7 +57,7 @@ export function AppShell() {
   const variants = isMobile ? pageVariantsMobile : pageVariants
 
   return (
-    <ActiveWorkProvider>
+    <ActiveWorkProvider page={location.pathname} owner={creator?.id ?? undefined}>
       <div className="flex h-full">
         <Sidebar />
 

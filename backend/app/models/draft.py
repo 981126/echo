@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime
 
@@ -43,6 +44,15 @@ class Draft(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=_app_now, onupdate=_app_now
     )
+
+    @property
+    def edit_revision(self) -> str:
+        """编辑窗口的基线。与只覆盖正文三字段的审稿版本分离。"""
+        values = (self.id, self.creator_id, self.version, self.title, self.cover_text, self.script,
+                  self.video_id, self.work_id, self.post_id, self.tags, self.platform_shells,
+                  self.publish_url, self.publish_platform, self.published_at, self.status)
+        raw = json.dumps(values, ensure_ascii=False, default=str, separators=(",", ":"))
+        return hashlib.sha256(raw.encode()).hexdigest()
 
     def shells_dict(self) -> dict:
         try:

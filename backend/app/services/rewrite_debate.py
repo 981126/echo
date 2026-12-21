@@ -15,7 +15,8 @@ from ..models.draft import Draft
 from ..models.kv import Kv
 from . import budget_settings, draft_status, llm_router
 from .author_style import _persona_context, _style_profile_lines, _style_samples, author_style_context
-from .llm import LLMError
+from .llm import LLMError, LLMUnknownResult
+from .operations import OperationPending
 from .prompt_service import get_prompt
 from .discussion_service import DiscussionRun, recording, slot_meta as _slot_meta
 from .search_record import preserve_unassigned, search_record
@@ -361,11 +362,14 @@ def _source_discussion(db: Session, draft: Draft, topic: str, history: Discussio
                 "sources_raw": data.get("sources") if isinstance(data.get("sources"), list) else None,
             }
             break
+        except (LLMUnknownResult, OperationPending):
+            raise
         except Exception:  # noqa: BLE001
             history.note(0, f"{name} 初稿失败：模型请求异常；切换下一位")
     if not initial:
         raise LLMError("生成方与评审方初稿生成均失败")
 
+    history.lock_for_edit(draft, initial["script"])
     draft.title = initial["title"]
     draft.cover_text = initial["cover_text"]
     draft.script = initial["script"] or topic
@@ -455,6 +459,7 @@ def _source_discussion(db: Session, draft: Draft, topic: str, history: Discussio
             history.note(r, f"修订方({gen})失败：模型请求异常，保留上一稿")
             break
         latest = revised
+        history.lock_for_edit(draft, latest)
         draft.script = latest
         history.message(r, gen, "revise", latest, llm=gen_llm)
         rounds_done = r
@@ -482,6 +487,7 @@ def _source_discussion(db: Session, draft: Draft, topic: str, history: Discussio
                 gen_llm, revise_system, fix_user, 0.6, budget_settings.budget_for(db, "debate_revise")
             )
             latest = fixed
+            history.lock_for_edit(draft, latest)
             draft.script = latest
             history.message(rounds_total + 1, gen, "revise", latest, llm=gen_llm)
             issues, coverage = _self_check(db, draft.script)
@@ -493,7 +499,7 @@ def _source_discussion(db: Session, draft: Draft, topic: str, history: Discussio
     # R-227：论点 / 引用来源 / 联网留痕 落库（引用编号越界=疑似编造来源，剔除）
     outlines = initial.get("outlines") or []
     used_sources = resolve_used(ev.get("selected") or [], initial.get("sources_raw") or [])
-    history.check(lock=True)
+    history.lock_for_edit(draft)
     draft.quality = json.dumps(
         {
             **preserve_unassigned(draft.quality),
@@ -764,18 +770,23 @@ def _rewrite(db: Session, payload: dict, owner_id: int, history: DiscussionRun) 
             )
             latest = str(data.get("script", "")).strip()
             draft_llm = llm
-            draft.title = str(data.get("title", "")).strip() or ""
-            draft.cover_text = str(data.get("cover_text", "")).strip()
+            initial_title = str(data.get("title", "")).strip()
+            initial_cover = str(data.get("cover_text", "")).strip()
             initial_outlines = _parse_outlines(data)
             raw_sources = data.get("sources")
             initial_sources_raw = raw_sources if isinstance(raw_sources, list) else None
             break
+        except (LLMUnknownResult, OperationPending):
+            raise
         except Exception:  # noqa: BLE001
             history.note(0, f"{name} 初稿失败：模型请求异常；切换下一位")
     if not latest:
         draft_status.set_failed(db, draft.id, "洗稿初稿生成失败（生成方与评审方都失败）", kind="rewrite")
         raise LLMError("生成方与评审方洗稿初稿均失败")
 
+    history.lock_for_edit(draft, latest)
+    draft.title = initial_title
+    draft.cover_text = initial_cover
     # 标题不得与素材原标题一致（模型偶发偷懒时兜底）
     if not draft.title or draft.title.strip() == source_title.strip():
         draft.title = (source_title[:30] + "·口播稿") if source_title else "对标洗稿"
@@ -860,6 +871,7 @@ def _rewrite(db: Session, payload: dict, owner_id: int, history: DiscussionRun) 
             history.note(r, f"修订方({gen})失败：模型请求异常，保留上一稿")
             break
         latest = revised
+        history.lock_for_edit(draft, latest)
         draft.script = latest
         history.message(r, gen, "revise", latest, llm=gen_llm)
 
@@ -873,7 +885,7 @@ def _rewrite(db: Session, payload: dict, owner_id: int, history: DiscussionRun) 
     finalize_version(db, draft, source="ai_rewrite", note="洗稿后")
     # R-227：论点 + 引用来源落库（引用编号越界=疑似编造来源，剔除）；并回写留痕的 used
     used_sources = resolve_used(ev.get("selected") or [], initial_sources_raw)
-    history.check(lock=True)
+    history.lock_for_edit(draft)
     draft.quality = json.dumps(
         {
             **preserve_unassigned(draft.quality),

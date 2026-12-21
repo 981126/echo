@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextvars import copy_context
+
 import hashlib
 import json
 import math
@@ -350,7 +352,7 @@ def rebuild_author_assets(
     # PostgreSQL 以作者行锁串行合并相同素材。SQLite 不支持行锁，逐篇执行。
     workers = 1 if bind.dialect.name == "sqlite" else 4
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="author-assets") as executor:
-        futures = {executor.submit(_one, id_): id_ for id_ in ids}
+        futures = {executor.submit(copy_context().run, _one, id_): id_ for id_ in ids}
         for index, future in enumerate(as_completed(futures), 1):
             video_id = futures[future]
             if progress:

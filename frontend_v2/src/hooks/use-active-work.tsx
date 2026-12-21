@@ -98,6 +98,7 @@ export function syncJobToActiveItem(j: SyncJob): ActiveItem {
 }
 
 interface ActiveWorkCtx {
+  stale: boolean
   rescan: () => Promise<void>
   items: ActiveItem[]
   tasks: ActiveItem[]
@@ -105,80 +106,128 @@ interface ActiveWorkCtx {
   find: (pred: (t: ActiveItem) => boolean) => ActiveItem | undefined
 }
 
-const fallback: ActiveWorkCtx = { rescan: async () => {}, items: [], tasks: [], has: () => false, find: () => undefined }
+const fallback: ActiveWorkCtx = { stale: false, rescan: async () => {}, items: [], tasks: [], has: () => false, find: () => undefined }
 const Ctx = createContext<ActiveWorkCtx>(fallback)
 
-export function ActiveWorkProvider({ children }: { children: ReactNode }) {
+export function ActiveWorkProvider({ children, page, owner }: { children: ReactNode; page?: string; owner?: number }) {
   const [map, setMap] = useState<Record<string, ActiveItem>>({})
-  const inflight = useRef(false)
+  const [stale, setStale] = useState(false)
+  const [disconnected, setDisconnected] = useState(false)
+  const current = useRef<Record<string, ActiveItem>>({})
+  const inflight = useRef<Set<string> | null>(null)
+  const terminal = useRef(new Set<string>())
+  const identity = useRef(owner)
+
+  const commit = useCallback((next: Record<string, ActiveItem>) => {
+    // 空快照没有变化，避免重连和路由回扫让所有任务订阅页面重绘。
+    if (!Object.keys(next).length && !Object.keys(current.current).length) return
+    current.current = next
+    setMap(next)
+  }, [])
 
   const rescan = useCallback(async () => {
     if (inflight.current) return
-    inflight.current = true
-    try {
-      const [tasks, jobs] = await Promise.all([
-        apiJson<TaskRow[]>('/api/tasks?status=pending,running&limit=200').catch(() => [] as TaskRow[]),
-        apiJson<{ items: SyncJob[] }>('/api/platform/jobs?status=running&limit=50').catch(() => ({ items: [] }))
-      ])
-      const next: Record<string, ActiveItem> = {}
-      for (const r of tasks || []) if (ACTIVE.has(r.status)) next[`task:${r.id}`] = taskRowToActiveItem(r)
-      for (const j of jobs?.items || []) if (ACTIVE.has(j.status)) next[`sync:${j.id}`] = syncJobToActiveItem(j)
-      setMap(next) // 服务端为唯一事实源：整体覆盖
-    } finally {
-      inflight.current = false
-    }
-  }, [])
-
-  // SSE 实时增量
-  useEffect(() => {
-    const off = subscribeEvents((ev) => {
-      if (ev.type === 'task.update') {
-        const t = ev.data as TaskUpdateEvent & { kind?: string; label?: string; target?: string }
-        if (!t?.id) return
-        setMap((prev) => {
-          const next = { ...prev }
-          if (ACTIVE.has(t.status)) {
-            const old = prev[`task:${t.id}`]
-            next[`task:${t.id}`] = taskRowToActiveItem({
-              id: t.id,
-              kind: t.kind || old?.kind || '',
-              status: t.status,
-              progress: t.progress ?? old?.progress ?? 0,
-              note: t.note ?? old?.note ?? '',
-              label: t.label || old?.label,
-              target: t.target || old?.target,
-              payload: t.payload ?? old?.payload
-            })
-          } else {
-            delete next[`task:${t.id}`]
-          }
-          return next
-        })
-      } else if (ev.type === 'sync.job') {
-        const j = ev.data as SyncJobEvent
-        if (!j?.id) return
-        setMap((prev) => {
-          const next = { ...prev }
-          if (ACTIVE.has(j.status)) next[`sync:${j.id}`] = syncJobToActiveItem(j)
-          else delete next[`sync:${j.id}`]
-          return next
-        })
+    const changed = new Set<string>()
+    inflight.current = changed
+    const [tasks, jobs] = await Promise.allSettled([
+      apiJson<TaskRow[]>('/api/tasks?status=pending,running&limit=200'),
+      apiJson<{ items: SyncJob[] }>('/api/platform/jobs?status=running&limit=50')
+    ])
+    if (inflight.current !== changed) return
+    let failed = false
+    const snapshots = new Map<string, ActiveItem | null>()
+    const check: Promise<void>[] = []
+    function merge(source: ActiveItem['source'], rows: ActiveItem[] | undefined, limit: number) {
+      if (!rows) {
+        failed = true
+        return
       }
+      for (const item of rows) snapshots.set(item.key, item)
+      for (const item of Object.values(current.current)) {
+        if (item.source !== source || snapshots.has(item.key) || changed.has(item.key)) continue
+        if (rows.length < limit) snapshots.set(item.key, null)
+        else {
+          // 满页时缺席不代表完成，单独核对被挤出当前页的已知任务。
+          const details = source === 'task'
+            ? apiJson<TaskRow>('/api/tasks/' + item.id).then(taskRowToActiveItem)
+            : apiJson<{ items: SyncJob[] }>('/api/platform/jobs?job_id=' + item.id)
+                .then(r => r.items.find(j => j.id === item.id)).then(j => j && syncJobToActiveItem(j))
+          check.push(details.then(row => {
+            if (row && row.key === item.key) snapshots.set(item.key, row)
+            else failed = true
+          }).catch(() => { failed = true }))
+        }
+      }
+    }
+    const taskRows = tasks.status === 'fulfilled' ? tasks.value : null
+    const jobRows = jobs.status === 'fulfilled' ? jobs.value?.items : null
+    merge('task', Array.isArray(taskRows) ? taskRows.map(taskRowToActiveItem) : undefined, 200)
+    merge('sync', Array.isArray(jobRows) ? jobRows.map(syncJobToActiveItem) : undefined, 50)
+    await Promise.all(check)
+    if (inflight.current !== changed) return
+    const next = { ...current.current }
+    for (const [key, item] of snapshots) {
+      if (changed.has(key) || terminal.current.has(key)) continue
+      if (!item || !ACTIVE.has(item.status)) delete next[key]
+      else next[key] = { ...item, progress: Math.max(item.progress, next[key]?.progress ?? 0) }
+    }
+    inflight.current = null
+    commit(next)
+    setStale(failed)
+  }, [commit])
+
+  useEffect(() => {
+    const off = subscribeEvents(ev => {
+      if (ev.type === 'connection') {
+        const online = !!ev.data.connected
+        setDisconnected(!online)
+        if (online) void rescan()
+        return
+      }
+      if (ev.type !== 'task.update' && ev.type !== 'sync.job') return
+      const data = ev.data as TaskUpdateEvent & TaskRow & SyncJobEvent
+      if (!data?.id) return
+      const key = (ev.type === 'task.update' ? 'task:' : 'sync:') + data.id
+      if (terminal.current.has(key)) return
+      inflight.current?.add(key)
+      const next = { ...current.current }
+      const old = next[key]
+      if (ACTIVE.has(data.status)) {
+        const item = ev.type === 'task.update' ? taskRowToActiveItem({ ...old, ...data }) : syncJobToActiveItem(data)
+        next[key] = { ...item, progress: Math.max(old?.progress ?? 0, item.progress) }
+      } else {
+        terminal.current.add(key)
+        delete next[key]
+      }
+      commit(next)
     })
-    return off
-  }, [])
+    const visible = () => { if (!document.hidden) void rescan() }
+    document.addEventListener('visibilitychange', visible)
+    return () => {
+      off()
+      inflight.current = null
+      document.removeEventListener('visibilitychange', visible)
+    }
+  }, [commit, rescan])
 
-  // 挂载回扫（补齐切页/刷新时正在跑的任务）
   useEffect(() => {
+    const previous = identity.current
+    identity.current = owner
+    // 首次解析出当前身份不需要第二次全量回扫，真正切换后才隔离旧快照。
+    if (previous === undefined || owner === previous) return
+    inflight.current = null
+    terminal.current.clear()
+    commit({})
     void rescan()
-  }, [rescan])
+  }, [owner, commit, rescan])
+  useEffect(() => { void rescan() }, [page, rescan])
 
-  // 10s 轮询兜底：仅在有进行中项时开，空闲停
+  const poll = stale || disconnected || Object.keys(map).length > 0
   useEffect(() => {
-    if (!Object.keys(map).length) return
+    if (!poll) return
     const timer = setInterval(() => void rescan(), 10_000)
     return () => clearInterval(timer)
-  }, [map, rescan])
+  }, [poll, rescan])
 
   const value = useMemo<ActiveWorkCtx>(() => {
     const items = Object.values(map).sort(
@@ -187,12 +236,13 @@ export function ActiveWorkProvider({ children }: { children: ReactNode }) {
     const tasks = items.filter((i) => i.source === 'task')
     return {
       items,
+      stale,
       tasks,
       rescan,
       has: (pred) => items.some(pred),
       find: (pred) => items.find(pred)
     }
-  }, [map, rescan])
+  }, [map, rescan, stale])
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>
 }

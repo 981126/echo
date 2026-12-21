@@ -503,7 +503,9 @@ def run_generation_pipeline(
             raise ValueError("原草稿不可用")
         newest = db.query(GenerationRun.id).filter(GenerationRun.draft_id == draft.id).order_by(GenerationRun.id.desc()).first()
         return (inputs.get("base_hash", draft_hash(draft)) != draft_hash(draft)
-                or inputs.get("base_version", draft.version) != draft.version or bool(newest and newest[0] != run.id))
+                or inputs.get("base_version", draft.version) != draft.version
+                or inputs.get("edit_revision", draft.edit_revision) != draft.edit_revision
+                or bool(newest and newest[0] != run.id))
 
     def finish(status: str, error: str = "") -> dict[str, Any]:
         changed = changed_since_start()
@@ -745,7 +747,7 @@ def create_generation_run(db: Session, *, creator_id: int, draft_id: int | None,
     inputs = {"query_source": query_source, **(context or {})}
     draft = db.get(Draft, draft_id) if draft_id else None
     if draft:
-        inputs.update(base_hash=draft_hash(draft), base_version=draft.version)
+        inputs.update(base_hash=draft_hash(draft), base_version=draft.version, edit_revision=draft.edit_revision)
     run = GenerationRun(
         creator_id=creator_id,
         draft_id=draft_id,

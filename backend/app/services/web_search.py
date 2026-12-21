@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 import threading
 import time
 
@@ -15,6 +17,7 @@ import httpx
 from ..config import get_settings
 from ..core.http import get_client
 from ..core.log import get_logger
+from .outbound import paid_call, single_flight
 from .search_record import SearchItems
 
 log = get_logger("web_search")
@@ -82,6 +85,17 @@ def search(
     time_range: str = "",
     query_rewrite: bool = True,
 ) -> list[dict]:
+    query = (query or "").strip()
+    result, leader = single_flight(("web_search", query, count, time_range, query_rewrite), lambda: _search(query, count, time_range, query_rewrite))
+    return result if leader else deepcopy(result)
+
+
+def _search(
+    query: str,
+    count: int | None = None,
+    time_range: str = "",
+    query_rewrite: bool = True,
+) -> list[dict]:
     """联网搜索：返回 [{title,url,summary,site}]；不可用/失败返回 []。
 
     query_rewrite=True（默认）时开豆包 QueryRewrite，把口语/长句改写成搜索式（R-227）。
@@ -116,8 +130,9 @@ def search(
     try:
         # R-241：共享 httpx.Client（keep-alive 复用），每次请求显式 timeout
         client = get_client(settings.web_search_base_url, timeout=timeout)
-        resp = client.post(
-            settings.web_search_base_url, headers=headers, json=body, timeout=timeout
+        resp = paid_call(
+            "web_search", (body,),
+            lambda: client.post(settings.web_search_base_url, headers=headers, json=body, timeout=timeout),
         )
         if resp.status_code >= 400:
             log.warning("豆包搜索 HTTP %s：%s", resp.status_code, (resp.text or "")[:200])

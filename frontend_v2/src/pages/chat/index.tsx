@@ -277,6 +277,7 @@ export default function ChatPage() {
     setInput('')
     setSending(true)
     const userMsg: ChatMessage = { key: 'u' + (++keySeq.current), role: 'user', content: q }
+    const session = loadSeq.current
     const asst: ChatMessage = { key: 'a' + (++keySeq.current), role: 'assistant', content: '', streaming: true, steps: [] }
     setMessages((prev) => [...prev, userMsg, asst])
     stickToBottom.current = true
@@ -312,6 +313,12 @@ export default function ChatPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ conversation_id: currentId, message: q, mode })
       })
+      if (resp.headers.get('Content-Type')?.includes('application/json')) {
+        const replay = await resp.json()
+        if (!replay.message_id && !replay.result_ref?.message_id) throw new Error('正在核对上次回复，请稍后查看会话')
+        if (session === loadSeq.current) await loadHistory(currentId)
+        return
+      }
       if (!resp.body) throw new Error('连接失败')
       const reader = resp.body.getReader()
       const decoder = new TextDecoder()
@@ -350,9 +357,9 @@ export default function ChatPage() {
       flushPending()
       asst.streaming = false
       setMessages((prev) => prev.map((m) => (m.key === asst.key ? { ...asst } : m)))
-      if (currentId) {
-        const acts = await apiJson<AgentAction[]>(`/api/chat/actions?conversation_id=${currentId}`)
-        setActions(acts)
+      if (currentId && session === loadSeq.current) {
+        const acts = await apiJson<AgentAction[]>(`/api/chat/actions?conversation_id=${currentId}`).catch(() => null)
+        if (acts && session === loadSeq.current) setActions(acts)
       }
       qc.invalidateQueries({ queryKey: ['chat', 'conversations'] })
     } catch (e) {

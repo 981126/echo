@@ -12,6 +12,8 @@ R-129 口径：评分只做展示。R-208 起：后台自动优化链路里，�
 
 from __future__ import annotations
 
+from contextvars import copy_context
+
 import json
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
@@ -315,6 +317,8 @@ def _collect_parallel(
     workers: int,
 ) -> tuple[dict[str, list[str]], dict[str, int]]:
     """把两版 × 各 probe 的独立 LLM 调用合并成一个任务池，按 (tag, idx) 回填。"""
+    from .outbound import operation_stage
+
     factory = _llm_factory(db, key)
     jobs = [(tag, i, probe) for tag in contents for i, probe in enumerate(probes)]
     buckets: dict[str, list[str]] = {tag: [""] * len(probes) for tag in contents}
@@ -323,22 +327,34 @@ def _collect_parallel(
     def _run(job: tuple[str, int, dict]) -> tuple[str, int, str, int]:
         tag, idx, probe = job
         try:
-            out = factory().chat(
-                [
-                    {"role": "system", "content": contents[tag]},
-                    {"role": "user", "content": probe["user"]},
-                ],
-                temperature=0.4,
-                max_tokens=MAX_OUTPUT_TOKENS,
-            )
+            with operation_stage("probe", key, tag, idx):
+                out = factory().chat(
+                    [
+                        {"role": "system", "content": contents[tag]},
+                        {"role": "user", "content": probe["user"]},
+                    ],
+                    temperature=0.4,
+                    max_tokens=MAX_OUTPUT_TOKENS,
+                )
             return tag, idx, out or "", 0
         except Exception:  # noqa: BLE001 单个样本失败按不合格计，但单独统计
             return tag, idx, "", 1
 
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="echo-prompt-eval") as ex:
-        for tag, idx, out, err in ex.map(_run, jobs):
+        futures = []
+        for job in jobs:
+            try:
+                futures.append(ex.submit(copy_context().run, _run, job))
+            except RuntimeError:
+                break  # 只补没有投递的样本，已完成的评分继续用原结果
+        for future in futures:
+            tag, idx, out, err = future.result()
             buckets[tag][idx] = out
             errors[tag] += err
+    for job in jobs[len(futures):]:
+        tag, idx, out, err = _run(job)
+        buckets[tag][idx] = out
+        errors[tag] += err
     return buckets, errors
 
 

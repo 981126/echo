@@ -59,7 +59,7 @@ def set_budget(db: Session, limit: int) -> dict:
     return get_budget(db)
 
 
-def _charge(db: Session, count: int = 1, *, commit: bool = True) -> None:
+def _charge(db: Session | None, count: int = 1, *, commit: bool = True) -> str:
     """计 count 次请求；超预算抛 BudgetExceeded（文案/语义与 R-163 一致）。
 
     R-241：由「多次 SELECT + ORM UPDATE + commit」改为**单条原子 SQL**：
@@ -92,6 +92,7 @@ def _charge(db: Session, count: int = 1, *, commit: bool = True) -> None:
                 f"今日 TikHub 请求预算已用完（{max(0, limit - count)}/{limit}），未发起新请求"
             )
         own.commit()
+        return key
     except BudgetExceeded:
         raise
     except Exception:
@@ -111,3 +112,20 @@ def ensure_budget(db: Session, count: int = 1) -> None:
         raise BudgetExceeded(
             f"今日 TikHub 请求预算已用完（{budget['used']}/{budget['limit']}），未发起新请求"
         )
+
+
+def charge_legacy(db: Session, client: object) -> None:
+    """保留 mock 与自定义数据源原有口径，真实 TikHub 已在发送前扣除。"""
+    if not getattr(client, "reserves_budget", False):
+        _charge(db)
+
+
+def release_unsent(key: str) -> None:
+    """仅本次确定未发送时返还原日期的一次额度，跨午夜仍按原日期结算。"""
+    from ...db import SessionLocal
+
+    with SessionLocal.begin() as db:
+        db.execute(text(
+            "UPDATE app_kv SET value = CAST(CAST(value AS BIGINT) - 1 AS TEXT) "
+            "WHERE key = :key AND CAST(value AS BIGINT) > 0"
+        ), {"key": key})

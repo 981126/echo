@@ -599,6 +599,9 @@ def optimize(db: Session, key: str, material: str = "") -> AiPrompt:
     样本不足或自检两次都不过时抛 PromptOptimizeError（带可读原因）。
     """
     from . import budget_settings, prompt_contract
+    from .llm import LLMUnknownResult
+    from .operations import OperationPending
+    from .outbound import operation_stage
 
     current = get_prompt(key, db)
     if not current:
@@ -632,14 +635,16 @@ def optimize(db: Session, key: str, material: str = "") -> AiPrompt:
     last_reason = ""
     for _attempt in range(2):  # 自检失败自动重试 1 次（R-129 确认口径）
         try:
-            raw = llm.chat(
-                [{"role": "system", "content": get_prompt("prompt_optimize", db)}, {"role": "user", "content": user}],
-                temperature=0.3,
-                max_tokens=budget_settings.budget_for(db, "prompt_optimize"),
-            )
+            with operation_stage("prompt_optimize", key, last_reason):
+                raw = llm.chat(
+                    [{"role": "system", "content": get_prompt("prompt_optimize", db)}, {"role": "user", "content": user}],
+                    temperature=0.3,
+                    max_tokens=budget_settings.budget_for(db, "prompt_optimize"),
+                )
+        except (LLMUnknownResult, OperationPending) as exc:
+            raise PromptOptimizeError("候选生成结果待核对，请勿重复提交") from exc
         except Exception as exc:  # noqa: BLE001 外部失败不破坏当前版
-            last_reason = f"AI 服务异常：{str(exc)[:150]}"
-            continue
+            raise PromptOptimizeError(f"AI 服务异常：{str(exc)[:150]}") from exc
         body, change_note = prompt_contract.split_change_note(_strip_fence(raw))
         if len(body) < 20:  # 只输出了小标题 / 空正文
             last_reason = "候选正文过短（可能只输出了标题）"

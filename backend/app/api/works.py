@@ -3,22 +3,24 @@
 from __future__ import annotations
 
 import json
-import shutil
 import uuid
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from ..db import get_db
+from ..services.media_naming import store_upload
 from ..services.creator_service import current_creator_id, visible_creators
 from ..services.video_query import library_posts
 from ..services.text_tags import extract_hashtags, strip_hashtags
-from ..services.works_service import hide_cloud_item, list_works, merge_manual, posts_creator_id, split_work, work_item_for_post
+from ..services.works_service import hide_cloud_item, merge_manual, posts_creator_id, split_work, work_item_for_post, works_json
 
-router = APIRouter()
+from .operation_route import OperationRoute
+
+router = APIRouter(route_class=OperationRoute)
 
 
 class MergeIn(BaseModel):
@@ -65,9 +67,9 @@ def cloud_to_local(
     if file is not None and (file.filename or ""):
         filename = f"{uuid.uuid4().hex[:8]}_{Path(file.filename or 'video').name}"
         settings.videos_dir.mkdir(parents=True, exist_ok=True)
-        dest = settings.videos_dir / filename
-        with dest.open("wb") as out:
-            shutil.copyfileobj(file.file, out)
+        path = Path(filename)
+        dest = store_upload(file.file, settings.videos_dir, path.stem, path.suffix)
+        filename = dest.name
 
     platforms = []
     tag_cloud: list[str] = []
@@ -112,7 +114,12 @@ def cloud_to_local(
         ad_price=ad_val if is_ad else None,
     )
     db.add(video)
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        if file is not None and file.filename:
+            dest.unlink(missing_ok=True)
+        raise
     db.refresh(video)
 
     if (text or "").strip():
@@ -168,14 +175,11 @@ def cloud_to_local(
 
 
 @router.get("", response_model=dict)
-def get_works(creator_id: int = 0, slim: bool = False, db: Session = Depends(get_db)):
+def get_works(creator_id: int = 0, slim: bool = False, db: Session = Depends(get_db)) -> Response:
     """云端作品列表。R-243：`slim=1` 时不返回每条作品的 posts 明细（时间线只用顶层字段），
     默认行为逐字段不变。"""
     cid = creator_id or current_creator_id(db)
-    items = list_works(db, cid)
-    if slim:
-        items = [{**item, "posts": []} for item in items]
-    return {"total": len(items), "items": items}
+    return Response(works_json(db, cid, slim=slim), media_type="application/json")
 
 
 @router.get("/by-post/{post_id}", response_model=dict)

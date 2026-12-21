@@ -1,7 +1,10 @@
 # 里程碑与进度
 
 > 状态图例：✅ 已完成 / 🔨 进行中 / 🔲 待排期
-> 最后更新于 2026-12-22。M288（R-287）已在脚本抽屉固定展示模型讨论与联网来源，支持回看历次创作和核对原句。
+> 最后更新于 2026-12-22。M289（R-288）已在 `feat/r288` 实现防重、归属保护、任务恢复和读路径优化。13 页和 180 个原有接口均未达到 100 倍。按作者要求只交付分支，不合并、不部署，不操作真实数据。
+> [逐字段核对、多窗口与外呼验证](R-288-verification.md)均基于合成数据。
+>
+> M288（R-287）已在脚本抽屉固定展示模型讨论与联网来源，支持回看历次创作和核对原句。
 >
 > M287（R-286）已实现灵感与选题口播满一分钟的校验、单次补写和原稿保留。
 >
@@ -14,6 +17,7 @@
 ## 总览
 | 阶段 | 主题 | 状态 |
 |---|---|---|
+| M289 | [R-288](../requirements/R-288-performance-and-idempotency.md) 全站性能优化、数据幂等与功能缺陷修复，每个核心页面和接口分别验收耗时降至原来的 1% | 🔨 [开发设计](../development-design/R-288-performance-and-idempotency.md) · [实测与差距](R-288-verification.md) |
 | M288 | [R-287](../requirements/R-287-draft-discussion-and-sources.md) 文案抽屉固定展示模型讨论和联网来源，按次回看讨论、核对引用和定位原句 | ✅ [已完成](../development-design/R-287-draft-discussion-and-sources.md) |
 | M287 | [R-286](../requirements/R-286-one-minute-scripts.md) 灵感与选题整篇写稿按每秒 4 字验收，至少 240 字，短稿补写一次后仍不足则保留初稿待补充 | ✅ [已完成](../development-design/R-286-one-minute-scripts.md) |
 | M286 | [R-285](../requirements/R-285-soft-delete-and-reuse.md) 素材卡片、博主和平台账号逻辑删除，按原身份恢复并刷新最新 7 条，保留单独隐藏的素材 | ✅ [已完成](../development-design/R-285-soft-delete-and-reuse.md)，删除与恢复已在隔离库点检 |

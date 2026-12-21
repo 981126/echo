@@ -146,14 +146,14 @@ export function FocusWriter({
       const candidate = readCandidate(r?.text)
       if (abortRef.current !== ctrl) return
       setAi({ phase: 'ready', snap, mode, candidate })
-    } catch {
+    } catch (error) {
       if (ctrl.signal.aborted) {
         if (ctrl.signal.reason === 'timeout') {
           setAi({ phase: 'error', snap, mode, message: 'AI 改写超时，请重试' })
         }
         return
       }
-      setAi({ phase: 'error', snap, mode, message: 'AI 改写失败，请重试' })
+      setAi({ phase: 'error', snap, mode, message: error instanceof Error && /核对/.test(error.message) ? error.message : 'AI 改写失败，请重试' })
     } finally {
       window.clearTimeout(timer)
       if (abortRef.current === ctrl) abortRef.current = null
