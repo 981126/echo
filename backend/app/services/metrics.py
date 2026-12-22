@@ -11,6 +11,7 @@ from ..core.metrics import retention_cutoff_date
 from ..models.hot_topic import HotTopic
 from ..models.metrics import MetricsSnapshot
 from ..models.video import Video
+from .video_query import visible_videos_query
 
 
 def _parse_list(raw) -> list:
@@ -36,26 +37,15 @@ def apply_retention(db: Session, hot_days: int = 30) -> dict:
     return {"hot_topics_deleted": deleted}
 
 
-def _platform_breakdown(db, v) -> list[dict[str, Any]]:
+def _platform_breakdown(db: Session, v: Video) -> list[dict[str, Any]]:
     """素材三个平台（抖音/B站/小红书）各自的最新互动数据（无则 None）。"""
     from ..models.platform import PlatformPost, PlatformPostStat
+    from .public_post import bound_platform_posts
 
     order = ["douyin", "bilibili", "xiaohongshu"]
-    seen: dict[int, PlatformPost] = {}
-    for p in db.query(PlatformPost).filter(PlatformPost.local_video_id == v.id).all():
-        seen[p.id] = p
-    if v.work_id:
-        for p in db.query(PlatformPost).filter(PlatformPost.work_id == v.work_id).all():
-            seen[p.id] = p
-    if v.platform_post_id and ":" in v.platform_post_id:
-        platform, ext = v.platform_post_id.split(":", 1)
-        p = db.query(PlatformPost).filter(PlatformPost.platform == platform, PlatformPost.platform_post_id == ext).first()
-        if p is not None:
-            seen[p.id] = p
     by_platform: dict[str, PlatformPost] = {}
-    for p in seen.values():
-        if p.platform not in by_platform:
-            by_platform[p.platform] = p
+    for post in sorted(bound_platform_posts(db, v), key=lambda row: row.local_video_id != v.id):
+        by_platform.setdefault(post.platform, post)
     out = []
     for platform in order:
         p = by_platform.get(platform)
@@ -81,7 +71,7 @@ def _platform_breakdown(db, v) -> list[dict[str, Any]]:
 
 def summary(db: Session) -> dict:
     """按视频的最新快照汇总 + 按赛道/平台聚合。"""
-    videos = db.query(Video).all()
+    videos = visible_videos_query(db).all()
     per_video: list[dict[str, Any]] = []
     topic_stats: dict[str, dict[str, int]] = {}
     platform_stats: dict[str, dict[str, int]] = {}

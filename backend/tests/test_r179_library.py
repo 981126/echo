@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
@@ -11,8 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
 from conftest import ensure_schema, fresh_engine
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
+from app.config import get_settings
 from app.core import thumbs
 from app.models.platform import Creator, CreatorAccount, PlatformPost, PlatformPostStat
 from app.models.video import Video
@@ -22,7 +24,8 @@ from app.services.library_service import CardFilters
 
 
 @pytest.fixture()
-def db(tmp_path):
+def db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Session]:
+    monkeypatch.setattr(get_settings(), "videos_dir", tmp_path)
     eng = fresh_engine()
     ensure_schema(eng)
     session = sessionmaker(bind=eng, autoflush=False, autocommit=False)()
@@ -59,6 +62,8 @@ def _video(db, cid, *, title, date, filename=None, **kw):
     )
     db.add(v)
     db.commit()
+    if not v.filename.startswith("__cloud__"):
+        (get_settings().videos_dir / v.filename).write_bytes(b"video")
     return v
 
 

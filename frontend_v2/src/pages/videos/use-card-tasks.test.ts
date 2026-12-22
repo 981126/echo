@@ -87,3 +87,10 @@ describe('claimPool（R-220 未认领池重映射）', () => {
     expect(cardKeyForPayload({ video_id: 1 }, [card])).toBe('')
   })
 })
+
+it('同一卡片的两条任务同时到达只认领一次，其余留池核对', () => {
+  const pool = new Map<number, TaskRow>([[1, running(1,101)], [2, running(2,102)]])
+  const {claims, pool: pending} = claimPool(pool,[card],new Set(),new Set())
+  expect(claims).toHaveLength(1)
+  expect(pending.size).toBe(1)
+})

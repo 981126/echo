@@ -1,8 +1,7 @@
 """平台数据同步编排（M13，R-027/R-029）与选题池评论采集（R-028）。
 
 - 预算护栏：每日请求预算（默认 2000，Kv 可覆盖），超限抛 BudgetExceeded，由任务层停止并通知。
-- 封面：真实 URL 下载到本地 covers/；mock/无 URL 时生成占位 SVG（保证素材卡片有图）。
-- 视频：一律不下载（D-027）。
+- 封面同步到本地，普通同步通过逐素材队列补齐视频与转写。
 """
 
 from __future__ import annotations
@@ -17,8 +16,9 @@ from datetime import date, datetime
 from typing import Any
 from ..core.timeutil import now as _app_now
 
-from sqlalchemy import func, or_, text
+from sqlalchemy import func, text
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 
 from ..config import get_settings
 from ..core.log import get_logger
@@ -36,8 +36,15 @@ from ..models.platform import (
     PlatformPostStat,
     SyncJob,
 )
-from .platform_assets import _cover_path_for, _ensure_account_avatar
+from .platform_assets import _ensure_account_avatar, ensure_post_cover
+from .local_covers import cover_key, has_post_cover
+from .platform.details import detail_scope
+from .platform.tikhub import IncompletePosts
+from .outbound import operation_stage
+from .public_post import bound_platform_posts as _bound_platform_posts, check_author, foreign_conflicts
 from .text_tags import strip_hashtags
+from .sync_results import card_item, job_items, summarize, summary_message
+from .media_progress import stage
 from .platform.budget import BudgetExceeded, _charge, charge_legacy, ensure_budget, get_budget, set_budget  # noqa: F401
 from .post_meta import parse_duration_seconds
 from .events import publish
@@ -208,6 +215,7 @@ def _ensure_post(
     existing: dict[tuple[str, str], PlatformPost] | None = None,
     today_stat: PlatformPostStat | None = None,
     metadata_only: bool = False,
+    public_list: bool = False,
 ) -> PlatformPost:
     """确保单条 PlatformPost 存在并写入当天统计。
 
@@ -216,6 +224,15 @@ def _ensure_post(
     R-269：`today_stat` 非空时表示当天统计已在库里——复用，不再请求单帖指标，也不重复写库。
     """
     key = (account.platform, post.platform_post_id)
+    check_author(account, post.raw)
+    if existing is None and foreign_conflicts(db, account, [post.platform_post_id]):
+        raise ValueError("作品归属冲突")
+    raw = dict(post.raw)
+    raw.pop("r291_public_uid", None)
+    if public_list and account.platform_user_id:
+        raw["r291_public_uid"] = account.platform_user_id
+    elif metadata_only or (post.stats or {}).get("source") == "tikhub_creator":
+        raw["r291_private"] = True
     # R-242：先在**不写库**的情况下拿单条统计；详情接口偶发失败只丢当天统计，绝不再 rollback
     # （旧实现失败时 db.rollback() 会连同批量模式下同批未提交的其它作品一起回滚）。
     stats = None if metadata_only else (post.stats or None)
@@ -233,13 +250,14 @@ def _ensure_post(
                 type(exc).__name__,
             )
             stats = None
-    row = existing.get(key) if existing else None
-    if row is None:
+    row = existing.get(key) if existing is not None else None
+    if existing is None:
         row = (
             db.query(PlatformPost)
             .filter(
                 PlatformPost.platform == account.platform,
                 PlatformPost.platform_post_id == post.platform_post_id,
+                PlatformPost.account_id == account.id,
             )
             .first()
         )
@@ -256,7 +274,7 @@ def _ensure_post(
             video_url=post.video_url,
             publish_time=post.publish_time,
             duration_seconds=parse_duration_seconds(post.raw),
-            raw=json.dumps(post.raw, ensure_ascii=False),
+            raw=json.dumps(raw, ensure_ascii=False),
         )
         db.add(row)
         db.flush()
@@ -265,10 +283,13 @@ def _ensure_post(
     else:
         row.title = strip_hashtags(post.title) or row.title
         row.desc = post.desc or row.desc
+        if post.cover_url and row.cover_path and row.cover_source_key is None:
+            row.cover_source_key = cover_key(row.cover_url)
         row.cover_url = post.cover_url or row.cover_url
+        row.video_url = post.video_url or row.video_url
         row.publish_time = post.publish_time or row.publish_time
-        if post.raw:
-            row.raw = json.dumps(post.raw, ensure_ascii=False)
+        if raw:
+            row.raw = json.dumps(raw, ensure_ascii=False)
         if row.duration_seconds is None:
             row.duration_seconds = parse_duration_seconds(post.raw)
         if existing is not None:
@@ -282,94 +303,28 @@ def _ensure_post(
     return row
 
 
-def _ensure_covers_batch(db: Session, account: CreatorAccount, posts: list[PlatformPost], post_data_map: dict[int, PostData]) -> None:
-    """R-222：批量下载封面，事务外 I/O 不阻塞作品入库；只更新缺失 cover_path 的行。
+def _backfill_account_covers(
+    db: Session, account: CreatorAccount, *, limit: int = 200, exclude: set[int] | None = None,
+) -> int:
+    """历史补图只访问已知 CDN 地址，本轮尝试过的作品不再处理。"""
+    query = (library_posts(db, account.creator_id).filter(PlatformPost.account_id == account.id,
+             PlatformPost.cover_url != "", PlatformPost.id.notin_(exclude or set()))
+             .order_by(PlatformPost.publish_time.desc().nullslast(), PlatformPost.id.desc()))
+    from sqlalchemy.orm import load_only
 
-    post_data_map: post.id -> 原始 PostData（取 cover_url/title）
-    """
-    needed = [p for p in posts if p.id and not p.cover_path and p.id in post_data_map]
-    if not needed:
-        return
-    cover_names: dict[int, str] = {}
-    for post in needed:
-        pd = post_data_map.get(post.id)
-        if not pd:
-            continue
-        try:
-            cover_name = _cover_path_for(
-                account.platform, post.platform_post_id, post.title, pd.cover_url
-            )
-            if cover_name:
-                cover_names[post.id] = cover_name
-        except Exception:  # noqa: BLE001 单张封面失败不中断
-            pass
-    if cover_names:
-        try:
-            for post_id, name in cover_names.items():
-                db_post = db.get(PlatformPost, post_id)
-                if db_post is not None:
-                    db_post.cover_path = name
-            db.commit()
-        except Exception:  # noqa: BLE001
-            db.rollback()
-
-
-def _backfill_account_covers(db: Session, account: CreatorAccount, *, limit: int = 200) -> int:
-    """R-251：补齐该账号历史作品的缺失封面（cover_path 为空或仍是占位 SVG）。
-
-    背景：同步中途重启/单次封面下载失败会让少量作品留下空 cover_path；之后同步只处理
-    「本次拉到的作品」，这些历史行会一直空着，素材库卡片一直显示 ECHO 占位。
-    这里用作品已存的远端 cover_url 再试一次（封面 CDN 下载不消耗 TikHub 预算）：
-    - 成功 → 写真实本地封面，旧占位 SVG 顺手删除；
-    - 仍失败 → 复用/生成占位 SVG（不再每次新建 -2 副本）。
-    返回本次修好的条数。
-    """
-    rows = (
-        db.query(PlatformPost)
-        .filter(
-            PlatformPost.account_id == account.id,
-            or_(
-                PlatformPost.cover_path.is_(None),
-                PlatformPost.cover_path == "",
-                PlatformPost.cover_path.like("%.svg"),
-            ),
-        )
-        .order_by(PlatformPost.publish_time.desc())
-        .limit(limit)
-        .all()
-    )
-    if not rows:
-        return 0
+    # 先只读图片版本所需的小字段，不读取所有历史作品的原始响应。
+    ids = []
+    for post in query.options(load_only(PlatformPost.cover_path, PlatformPost.cover_source_key,
+                                        PlatformPost.cover_url)).all():
+        if not has_post_cover(post):
+            ids.append(post.id)
+            if len(ids) >= limit:
+                break
     fixed = 0
-    covers_dir = get_settings().covers_dir
-    for post in rows:
-        old = post.cover_path or ""
-        try:
-            name = _cover_path_for(
-                account.platform,
-                post.platform_post_id,
-                post.title or "",
-                post.cover_url or "",
-                reuse_svg=old if old.endswith(".svg") else "",
-            )
-        except Exception:  # noqa: BLE001 单张失败不影响其它
-            name = ""
-        if not name:
-            continue
-        if name != old:
-            post.cover_path = name
+    for post_id in ids:
+        target = query.filter(PlatformPost.id == post_id).first()
+        if target and ensure_post_cover(db, target, historical=True)["state"] == "downloaded":
             fixed += 1
-            if old.endswith(".svg"):
-                try:
-                    (covers_dir / old).unlink(missing_ok=True)
-                except Exception:  # noqa: BLE001 旧占位删不掉不影响
-                    pass
-    if fixed:
-        try:
-            db.commit()
-        except Exception:  # noqa: BLE001
-            db.rollback()
-            return 0
     return fixed
 
 
@@ -589,6 +544,7 @@ def pool_ideas_from_comments(
                 .filter(
                     TopicIdea.source == "comment",
                     TopicIdea.snapshot_date == date_key,
+                    TopicIdea.creator_id == creator_id,
                 )
                 .all()
             }
@@ -807,6 +763,7 @@ def _collect_comments(db: Session, account: CreatorAccount, client: DataSource, 
         .filter(
             TopicIdea.source == "comment",
             TopicIdea.snapshot_date == date_key,
+            TopicIdea.creator_id == account.creator_id,
         )
         .all()
     }
@@ -894,6 +851,15 @@ def _flush_job_progress(db: Session, job_id: int) -> None:
 
 
 def _finish_job(db: Session, job: SyncJob, message: str = "", stats: dict | None = None, failed: bool = False) -> None:
+    if failed or (stats or {}).get("failed"):
+        from .media_ensure import _fail_remaining
+
+        pending = db.query(BackgroundTask).filter(BackgroundTask.kind == "card_sync",
+                                                  BackgroundTask.status.in_(("pending", "running")))
+        outstanding = [(p["post_id"], task.id) for task in pending
+                       if (p := task.payload_dict()).get("job_id") == job.id and p.get("post_id")]
+        if outstanding:
+            _fail_remaining(db, outstanding, "账号同步中断，请检查本轮进度")
     _flush_job_progress(db, job.id)
     job.status = "failed" if failed else "done"
     job.message = (message or "")[:2000]
@@ -931,8 +897,14 @@ def sync_account(
     - 封面下载从事务中拆出，批量在事务外处理；
     - card_sync 队列行批量插入，减少逐条 commit。
     """
-    if not account.enabled or get_visible_account(db, account.id) is None:
-        return {"account_id": account.id, "skipped": "disabled"}
+    aid, cid, uid = account.id, account.creator_id, account.platform_user_id
+
+    def active() -> bool:
+        return visible_accounts(db).filter_by(id=aid, creator_id=cid, enabled=True,
+                                              platform_user_id=uid).populate_existing().first() is not None
+
+    if not active():
+        return {"account_id": aid, "skipped": "disabled"}
     policy = resolve_data_policy(db, account)
     if policy.is_blocked:
         account.sync_status = "failed"
@@ -953,14 +925,14 @@ def sync_account(
         creator_mode = creator_client.mode == "real"
     account.sync_status = "running"
     db.commit()
-    stats: dict = {"posts": 0, "comments": 0}
+    stats: dict = {"posts": 0, "comments": 0, "media_items": []}
     queued: list[tuple[int, int]] = []  # (post_id, task_id)
     settings = get_settings()
     batch_size = max(1, int(getattr(settings, "sync_commit_batch_size", 20) or 20))
 
     _job_progress(db, job_id, note=f"{label}：拉取主页与作品列表…")
     _upsert_profile_snapshot(db, account, client)
-    if get_visible_account(db, account.id) is None:
+    if not active():
         return {"account_id": account.id, "skipped": "deleted"}
     if creator_mode:
         # R-239：启用创作者中心的抖音账号——作品列表/指标走创作者接口；评论/媒体仍用公开接口
@@ -990,7 +962,9 @@ def sync_account(
     else:
         posts_data = client.fetch_user_posts(account.platform, account.platform_user_id, top_n, account=account)
         charge_legacy(db, client)
-    if get_visible_account(db, account.id) is None:
+        if isinstance(posts_data, IncompletePosts):
+            stats["incomplete"] = True
+    if not active():
         return {"account_id": account.id, "skipped": "deleted"}
     # R-272：列表接口可能无视 count 返回更多（如抖音），手动 7 条口径在这里严格截断；
     # top_n<=0 表示全量（scope=initial），不截断。
@@ -1009,13 +983,38 @@ def sync_account(
             .filter(
                 PlatformPost.platform == account.platform,
                 PlatformPost.platform_post_id.in_(post_ids_in_data),
+                PlatformPost.account_id == account.id,
             )
             .all()
         }
 
-    # 全库作品键唯一；另一个身份已有的作品不能复用、更新或进入本账号的媒体队列。
-    posts_data = [pd for pd in posts_data if (account.platform, pd.platform_post_id) not in existing_posts
-                  or existing_posts[account.platform, pd.platform_post_id].account_id == account.id]
+    conflicts = foreign_conflicts(db, account, post_ids_in_data)
+    seen: set[str] = set()
+    accepted: list[PostData] = []
+    for pd in posts_data:
+        pid = pd.platform_post_id.strip()
+        pd.platform_post_id = pid
+        why = ""
+        if not pid or pid == "aid:" or len(pid) > 200:
+            why = "作品编号无效"
+        elif pid in seen:
+            why = "列表重复"
+        elif pid in conflicts:
+            why = "作品归属待核对"
+        else:
+            try:
+                check_author(account, pd.raw)
+            except ValueError:
+                why = "作品归属待核对"
+        seen.add(pid)
+        if why:
+            stats["media_items"].append({"title": pd.title, "account_id": account.id, "platform": account.platform,
+                                         "data": {"state": "skipped", "reason": why, "retryable": False,
+                                                  "reason_code": "ownership_conflict" if "归属" in why else "invalid"}})
+            _job_progress(db, job_id, done=1)
+            continue
+        accepted.append(pd)
+    posts_data = accepted
 
     # R-269：预加载当天统计行——列表没带指标且当天已拉过的老帖直接复用，不再请求。
     today_stats: dict[int, PlatformPostStat] = {}
@@ -1048,58 +1047,63 @@ def sync_account(
                 pd.stats = fetched_stats
 
     synced: list[PlatformPost] = []
-    new_posts: list[PlatformPost] = []
-    post_data_map: dict[int, PostData] = {}
     total = len(posts_data)
     queue_tasks: list[BackgroundTask] = []
 
     for i, pd in enumerate(posts_data, start=1):
-        if (i - 1) % batch_size == 0 and get_visible_account(db, account.id) is None:
+        if (i - 1) % batch_size == 0 and not active():
             return {"account_id": account.id, "skipped": "deleted"}
         if not pd.platform_post_id:
             continue
         existed = existing_posts.get((account.platform, pd.platform_post_id))
         try:
-            post = _ensure_post(
-                db,
-                account,
-                pd,
-                client,
-                commit=False,
-                existing=existing_posts,
-                today_stat=today_stats.get(existed.id) if existed is not None else None,
-            )
-            synced.append(post)
-            if existed is None:
-                new_posts.append(post)
+            for attempt in range(2):
+                try:
+                    with db.begin_nested():
+                        post = _ensure_post(
+                            db, account, pd, client, commit=False, existing=existing_posts if not attempt else None,
+                            today_stat=today_stats.get(existed.id) if existed is not None else None,
+                            public_list=not creator_mode,
+                        )
+                    break
+                except IntegrityError:
+                    if attempt:
+                        raise
             stats["posts"] += 1
-            _job_progress(db, job_id, done=1, note=f"{label}：已同步 {i}/{total} 条")
-            if post.id:
-                post_data_map[post.id] = pd
-            if queue_rows:
-                qrow = BackgroundTask(
-                    kind="card_sync",
-                    payload=json.dumps({"post_id": post.id, "job_id": job_id}, ensure_ascii=False),
-                )
-                db.add(qrow)
-                queue_tasks.append(qrow)
-            if i % batch_size == 0:
-                db.commit()
+            if not post.library_hidden_at:
+                synced.append(post)
+                if queue_rows:
+                    qrow = BackgroundTask(kind="card_sync", payload=json.dumps({
+                        "post_id": post.id, "job_id": job_id, "account_id": account.id, "creator_id": account.creator_id,
+                    }))
+                    db.add(qrow)
+                    queue_tasks.append(qrow)
+            else:
+                stats["hidden"] = stats.get("hidden", 0) + 1
         except BudgetExceeded:
             raise
-        except Exception:  # noqa: BLE001
-            db.rollback()
+        except Exception:
+            log.exception("本轮作品写入失败 account_id=%s", account.id)
+            stats["media_items"].append({"title": pd.title, "account_id": account.id, "platform": account.platform,
+                                         "data": {"state": "failed", "reason": "作品写入失败", "retryable": False}})
+        if i % batch_size == 0:
+            db.commit()
+        _job_progress(db, job_id, done=1, note=f"{label}：已同步 {i}/{total} 条")
 
     # 最终批量提交作品/统计/队列行
     db.commit()
 
-    # R-222：事务外批量下载封面，不阻塞作品入库
-    _ensure_covers_batch(db, account, synced, post_data_map)
-    # R-251：顺带补齐该账号历史作品缺失的封面（不额外消耗 TikHub 请求；失败静默）
+    # 带视频的队列逐帖检查封面，其他入口也要独立下载封面。
+    synced_ids = {p.id for p in synced}
+    if not queue_rows:
+        for post in synced:
+            stats["media_items"].append({"post_id": post.id, "account_id": account.id, "platform": post.platform,
+                                         "data": {"state": "updated"}, "cover": ensure_post_cover(db, post)})
     try:
-        _backfill_account_covers(db, account)
-    except Exception:  # noqa: BLE001 补封面失败不影响同步结果
+        stats["cover_backfilled"] = _backfill_account_covers(db, account, exclude=synced_ids)
+    except Exception:
         db.rollback()
+        stats["cover_backfill_error"] = "历史封面补齐失败"
 
     # R-222：批量刷新并广播 card_sync 队列行
     if queue_rows and queue_tasks:
@@ -1120,8 +1124,8 @@ def sync_account(
             except (TypeError, ValueError):
                 pass
 
-    if get_visible_account(db, account.id) is None:
-        return {"account_id": account.id, "skipped": "deleted", "queue": queued}
+    if not active():
+        return {"account_id": aid, "skipped": "deleted", "queue": queued}
     if with_comments:
         # R-072：每次同步对最近 10 条作品的评论 Top50 都尝试进池（按天去重）；完整评论照常入库
         targets = synced[:10]
@@ -1130,7 +1134,7 @@ def sync_account(
             # 非队列路径下 _collect_comments 返回的就是「进池条数」（R-140 起走统一限量实现）
             stats["comments"] = _collect_comments(db, account, client, targets, per_post=50)
             stats["pool"] = stats["comments"]
-    if account.platform == "bilibili" and get_visible_account(db, account.id) is not None:
+    if account.platform == "bilibili" and active():
         # B站列表不含赞/藏/评，全量时逐条详情太重；这里每轮补全最多 BACKFILL 条
         stats["backfilled"] = _backfill_bili_stats(db, account, client, job_id=job_id)
     if queue_rows:
@@ -1229,6 +1233,7 @@ def _backfill_bili_stats(db: Session, account: CreatorAccount, client: DataSourc
 
 
 
+@detail_scope()
 def run_sync(
     db: Session,
     *,
@@ -1252,7 +1257,7 @@ def run_sync(
     owner = None
     if account_id:
         acc = get_visible_account(db, account_id)
-        if acc is None or (creator_id and acc.creator_id != creator_id):
+        if acc is None or not acc.enabled or (creator_id and acc.creator_id != creator_id):
             raise ValueError("账号不存在")
         owner = get_visible_creator(db, acc.creator_id)
         accounts = [acc]
@@ -1303,7 +1308,9 @@ def run_sync(
                 plat = acc.platform
                 acc.sync_status = "running"
                 s.commit()
-                st = sync_account(s, acc, scope=scope, top_n=_limit_for(acc), with_comments=with_comments, job_id=job.id, queue_rows=queue_mode)
+                with operation_stage("account", acc_id):
+                    st = sync_account(s, acc, scope=scope, top_n=_limit_for(acc), with_comments=with_comments,
+                                      job_id=job.id, queue_rows=queue_mode)
                 acc = get_visible_account(s, acc_id)
                 if acc is not None and not st.get("skipped"):
                     acc.sync_status = "done"
@@ -1324,9 +1331,10 @@ def run_sync(
                 acc = get_visible_account(s, acc_id)
                 if acc is not None:
                     acc.sync_status = "failed"
-                    acc.sync_message = str(exc)[:200]
+                    acc.sync_message = "平台账号同步失败，请核对授权或稍后重试"
                     s.commit()
-                return {"account_id": acc_id, "platform": acc.platform if acc else "", "error": str(exc)[:200]}
+                log.warning("同步账号失败 account_id=%s error=%s", acc_id, type(exc).__name__)
+                return {"account_id": acc_id, "platform": acc.platform if acc else "", "error": "平台账号同步失败"}
             finally:
                 s.close()
 
@@ -1362,6 +1370,8 @@ def run_sync(
         # R-093：逐素材队列依次处理（每条：评论采集 → 缺视频下载/转写），素材库卡片全程显示状态
         media = {"downloaded": 0, "transcribed": 0, "skipped": 0, "errors": 0, "comments": 0, "pool": 0}
         if queue_mode:
+            job.stats = json.dumps({"accounts": results, "outcome": "running"}, ensure_ascii=False)
+            db.commit()
             from .media_ensure import run_card_sync_queue  # 延迟导入避免循环
 
             media = run_card_sync_queue(db, queue_items, with_media=True)
@@ -1370,10 +1380,8 @@ def run_sync(
         msg = f"同步 {len(results)} 个账号，更新作品 {total_posts}，采集评论 {total_comments}"
         if total_pool:
             msg += f"，灵感池新增 {total_pool}"
-        if queue_mode and (media["downloaded"] or media["transcribed"] or media["errors"] or media["skipped"] or media.get("comments")):
-            msg += f"；入队 {len(queue_items)} 条，下载视频 {media['downloaded']}，转写 {media['transcribed']}"
-            if media["errors"]:
-                msg += f"，素材失败/跳过 {media['errors'] + media['skipped']}"
+        if scope == "initial":
+            msg += "，全量同步只更新数据和封面，不下载视频"
         fails = [f"{r.get('platform')}({str(r.get('error'))[:60]})" for r in results if r.get("error")]
         if fails:
             msg += "；失败账号：" + "、".join(fails) + "（可单独重试该账号）"
@@ -1385,10 +1393,21 @@ def run_sync(
             "failed": len(fails),
         }
         if with_media and scope == "daily":
-            payload["media"] = media
-        _finish_job(db, job, msg, payload)
+            payload["media"] = {k: v for k, v in media.items() if k != "items"}
+        report = summarize(job_items(db, owner_id, payload))
+        if fails and report["outcome"] not in ("running", "pending_check"):
+            report["outcome"] = "failed" if len(fails) == len(results) else "partial"
+        if any(a.get("incomplete") or a.get("cover_backfill_error") for a in results):
+            msg += "，部分分页或历史补图未完成"
+            if report["outcome"] in ("complete", "empty"):
+                report["outcome"] = "partial"
+        detail = summary_message(report["summary"])
+        if detail:
+            msg += "，" + detail
+        payload.update(report)
+        _finish_job(db, job, msg, payload, failed=report["outcome"] == "failed")
         return {
-            "job_id": job.id,
+            **report, "job_id": job.id,
             "message": msg,
             "accounts": results,
             "posts": total_posts,
@@ -1564,6 +1583,7 @@ def _sync_one_post(db: Session, post: PlatformPost, *, reuse_fresh_comments: boo
         results = list(gather(_run, [(0, "stats"), (1, "comments")], workers=2))
         comments_skipped = False
     stats_error: Exception | None = None
+    comments_error = False
     # 复用 sync_pool.gather（并发+异常收集；每个任务自建 Session）
     # gather 返回 [((key, kind), result)]，_run 的 result 自身是 (key, payload) 元组，需先拆 item 再拆 result。
     for item, res in results:
@@ -1571,6 +1591,8 @@ def _sync_one_post(db: Session, post: PlatformPost, *, reuse_fresh_comments: boo
         if isinstance(res, Exception):
             if key == 0:  # 指标失败向上抛（与串行版一致）；评论失败不影响主同步
                 stats_error = res
+            else:
+                comments_error = True
             continue
         if not (isinstance(res, tuple) and len(res) == 2):
             if key == 0:
@@ -1591,6 +1613,8 @@ def _sync_one_post(db: Session, post: PlatformPost, *, reuse_fresh_comments: boo
         "comments_updated": int(comments.get("updated") or 0),
         "pool_added": int(comments.get("pool_added") or 0),  # R-140：本次进灵感池条数
         "comments_skipped": comments_skipped,
+        "comments_phase": (stage("failed", "comments_failed", "评论同步失败") if comments_error
+                           else stage("reused" if comments_skipped else "updated")),
     }
 
 
@@ -1639,6 +1663,7 @@ def sync_post_data(
         "comments_added": int(result["comments_added"]),
         "comments_updated": int(result["comments_updated"]),
         "comments_skipped": bool(result["comments_skipped"]),
+        "media_items": [card_item(post, comments=result.get("comments_phase"))],
     }
     if with_media:
         from .media_ensure import submit_media_task
@@ -1660,9 +1685,9 @@ def sync_items_batch(db: Session, items: list[dict]) -> dict:
     - 评论：同帖 6 小时内已同步 → 复用，不再请求
     - 媒体：每张卡片仍按原逻辑提交缺视频/缺转写的补齐任务
     """
-    from ..models.video import Video
     from ..models.work import Work
-    from .media_ensure import submit_media_task
+    from .media_ensure import has_real_file, submit_media_task
+    from .video_query import get_visible_video
 
     from .operations import OperationPending, run_step
     from .outbound import step_key
@@ -1675,14 +1700,15 @@ def sync_items_batch(db: Session, items: list[dict]) -> dict:
         kind = str(item.get("kind") or "")
         try:
             ident = int(item.get("id") or 0)
+            target: dict[str, Any]
             posts: list[PlatformPost] = []
             if kind == "local":
-                video = db.get(Video, ident)
-                if video is None or video.library_hidden_at or (video.creator_id and not get_visible_creator(db, video.creator_id)):
+                video = get_visible_video(db, ident)
+                if video is None:
                     raise ValueError("素材不存在")
                 posts = _bound_platform_posts(db, video)
-                if not posts:
-                    raise ValueError("没有可同步的关联作品")
+                if not posts and not has_real_file(video):
+                    raise ValueError("缺少本地视频和可同步的关联作品")
                 target = {"video_id": video.id}
             elif kind == "cloud" and str(item.get("type") or "") == "work":
                 work = db.get(Work, ident)
@@ -1698,7 +1724,7 @@ def sync_items_batch(db: Session, items: list[dict]) -> dict:
                     raise ValueError("云端作品不存在")
                 posts = [post]
                 target = {"post_id": post.id}
-            post_ids = tuple(sorted({int(p.id) for p in posts}))
+            post_ids = tuple(sorted({int(p.id) for p in posts})) or (-ident,)
             if post_ids not in media_by_posts:
                 media_by_posts[post_ids] = run_step(
                     step_key("batch_media", post_ids), lambda: submit_media_task(db, **target),
@@ -1776,28 +1802,34 @@ def sync_items_batch(db: Session, items: list[dict]) -> dict:
                 continue
 
     # ---------- 评论（6h 内复用）----------
+    comment_states: dict[int, dict] = {}
     for post in {int(p.id): p for entry in resolved for p in entry["posts"]}.values():
         if int(post.id) not in metrics_done:
             continue
         if _comments_synced_recently(db, post.id):
+            comment_states[post.id] = stage("reused")
             continue
         try:
             account = get_visible_account(db, post.account_id) if post.account_id else None
-            sync_post_comments(db, post, limit=50, client=make_source(post.platform), account=account, charge=True)
-        except BudgetExceeded:
-            raise
-        except Exception:  # noqa: BLE001 评论失败不影响指标
-            continue
+            with operation_stage("account", post.account_id):
+                sync_post_comments(db, post, limit=50, client=make_source(post.platform), account=account, charge=True)
+            comment_states[post.id] = stage("updated")
+        except Exception:
+            db.rollback()
+            comment_states[post.id] = stage("failed", "comments_failed", "评论同步失败")
 
     for entry in resolved:
-        ok = bool(entry["posts"]) and all(int(post.id) in metrics_done for post in entry["posts"])
+        ok = all(int(post.id) in metrics_done for post in entry["posts"])
         position = entry["position"]
         results[position] = {
             "key": str(items[position].get("key") or ""),
             "ok": ok,
-            "message": "同步完成" if ok else "部分作品指标同步失败",
+            "message": ("已跳过未绑定的平台数据" if not entry["posts"] else
+                        "同步完成" if ok else "部分作品指标同步失败"),
             "media": entry["media"],
             "posts": [int(post.id) for post in entry["posts"]],
+            "media_items": [card_item(p, ok=p.id in metrics_done, comments=comment_states.get(p.id))
+                            for p in entry["posts"]],
         }
     for position, result in enumerate(results):
         run_step(f"batch_result:{position}", lambda: {"item_index": position, **result})
@@ -1869,7 +1901,7 @@ def sync_work_posts(db: Session, work_id: int) -> dict:
             results_by_index[int(index)] = {
                 "platform": platform,
                 "post_id": post_id,
-                "error": str(res)[:300],
+                "error": "平台数据同步失败",
             }
         else:
             results_by_index[int(index)] = res[1]
@@ -1894,30 +1926,20 @@ def sync_work_posts(db: Session, work_id: int) -> dict:
         "comments_updated": updated,
     }
     if not synced:
-        _finish_job(db, job, msg, stats_payload, failed=True)
-        raise ValueError(msg)
-    _finish_job(db, job, msg, stats_payload)
+        msg = "平台指标未更新，继续检查本地媒体"
+    _finish_job(db, job, msg, stats_payload, failed=not synced)
     return {
+        "ok": not fails,
         "job_id": job.id,
         "message": msg,
+        "media_items": [card_item(p, ok="error" not in r, comments=r.get("comments_phase"))
+                        for p, r in zip(posts, results)],
         "platforms": synced,
         "stats": totals,
         "comments_added": added,
         "comments_updated": updated,
     }
 
-
-
-def _bound_platform_posts(db: Session, video) -> list[PlatformPost]:
-    """本地素材绑定的平台作品：local_video_id / work 聚合 / platform_post_id 三路汇总去重。"""
-    matches = [PlatformPost.local_video_id == video.id]
-    if video.work_id:
-        matches.append(PlatformPost.work_id == video.work_id)
-    key = (video.platform_post_id or "").strip()
-    if key and ":" in key:
-        platform, ext = key.split(":", 1)
-        matches.append((PlatformPost.platform == platform) & (PlatformPost.platform_post_id == ext))
-    return library_posts(db, video.creator_id).filter(or_(*matches)).all()
 
 
 def _latest_stats_map(db: Session, post_ids: list[int]) -> dict[int, PlatformPostStat]:
@@ -1997,18 +2019,22 @@ def _sync_local_post_isolated(s: Session, job: dict) -> dict:
             blocked = False
     added = 0
     updated = 0
+    comments_phase = stage("not_requested")
     if not blocked:
         try:
             client = make_source(post.platform)
             cres = sync_post_comments(s, post, limit=50, client=client, account=account, charge=True)
             added = int(cres["added"])
             updated = int(cres["updated"])
+            comments_phase = stage("updated")
         except BudgetExceeded:
             raise
         except Exception:  # noqa: BLE001 评论失败不影响该平台指标
             s.rollback()
+            comments_phase = stage("failed", "comments_failed", "评论同步失败")
     return {
         "ok": True,
+        "comments_phase": comments_phase,
         "used_source": used_source,
         "blocked": blocked,
         "nickname": account.nickname if account is not None else str(post.platform),
@@ -2076,6 +2102,11 @@ def sync_local_video_metrics(db: Session, video) -> dict:
     results_by_post: dict[int, dict | Exception] = {}
     for job, res in fetched:
         results_by_post[int(job["post_id"])] = res
+    media_items: list[dict] = []
+    for post in posts:
+        result = results_by_post.get(post.id)
+        phase = result if isinstance(result, dict) else {}
+        media_items.append(card_item(post, ok=bool(phase.get("ok")), comments=phase.get("comments_phase")))
     # 主线程按原 posts 顺序聚合（platforms/errors/warnings 顺序与串行版一致）
     for job in jobs:
         platform = str(job["platform"])
@@ -2110,7 +2141,8 @@ def sync_local_video_metrics(db: Session, video) -> dict:
         reason = "；".join(dict.fromkeys(warnings + errors)) or "没有可同步的平台数据"
         if blocked_accounts:
             raise CredentialError(reason)
-        raise ValueError(reason)
+        return {"ok": False, "message": "作品数据未更新，继续检查本地媒体",
+                "platforms": [], "media_items": media_items}
     # 从 DB 最新统计聚合（含本次未同步平台的旧值），避免内存 totals 漏算
     latest = _latest_stats_map(db, [post.id for post in posts])
     totals = {"plays": 0, "likes": 0, "favorites": 0, "comments": 0, "shares": 0}
@@ -2161,6 +2193,7 @@ def sync_local_video_metrics(db: Session, video) -> dict:
         "warnings": list(dict.fromkeys(warnings)),
         "data_source": data_source,
         "blocked_accounts": list(dict.fromkeys(blocked_accounts)),
+        "media_items": media_items,
         "comments_added": added,
         "comments_updated": updated,
     }
@@ -2435,15 +2468,17 @@ def run_all_top15_sync(db: Session, owner: Creator, entries: list[dict], update=
                 if task_row is not None:
                     task_row.status = "done"
                     task_row.progress = 100
-                    task_row.note = "完成"
+                    task_row.note = str(sync_res.get("message") or "完成")[:255]
+                    task_row.result = json.dumps({k: sync_res[k] for k in ("job_id", "message", "outcome", "summary")
+                                                  if k in sync_res}, ensure_ascii=False)
                     s.commit()
-                    publish("task.update", {"id": task_id, "status": "done", "progress": 100, "note": "完成", "payload": {"creator_id": creator_id}})
-            if acc_errors:
+                    publish("task.update", {"id": task_id, "status": "done", "progress": 100, "note": task_row.note, "payload": {"creator_id": creator_id}})
+            if acc_errors or sync_res.get("outcome") in ("partial", "pending_check", "failed"):
                 return {
                     "status": "partial",
                     "name": name,
                     "creator_id": creator_id,
-                    "reason": acc_reason or "部分账号同步失败",
+                    "reason": acc_reason or sync_res.get("message") or "部分账号同步失败",
                 }
             return {"status": "done", "name": name, "creator_id": creator_id}
         finally:
@@ -2503,6 +2538,7 @@ def run_all_top15_sync(db: Session, owner: Creator, entries: list[dict], update=
         "synced": synced,
         "done": len(done_rows),
         "partial": len(partial_rows),
+        "outcome": ("partial" if synced else "failed") if failed or partial else "complete",
         "failed": failed,
         "rerun": rerun,
     }

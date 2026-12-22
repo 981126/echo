@@ -1,5 +1,12 @@
 // 素材库卡片模型：本地素材 + 云端作品（works）合一
-export interface VideoItem {
+interface CoverFields {
+  cover_candidates?: string[]
+  cover_origin?: 'custom' | 'platform' | 'none'
+  cover_missing_count?: number
+}
+
+export interface VideoItem extends CoverFields {
+  hasVideo?: boolean
   id: number
   filename: string
   title: string
@@ -55,7 +62,11 @@ export interface WorkItem {
   posts?: CloudPost[]
 }
 
-export interface CardItem {
+export interface CardItem extends CoverFields {
+  deletion_state?: 'normal' | 'deleted' | 'partial'
+  deleted_platforms?: string[]
+  restore_version?: string | null
+  can_retry_video?: boolean
   key: string
   kind: 'local' | 'cloud'
   id: number
@@ -81,7 +92,17 @@ export function hasRealFile(filename?: string | null): boolean {
   return !!filename && !filename.startsWith('__cloud__')
 }
 
+export function isDeleted(item: CardItem): boolean {
+  return item.deletion_state === 'deleted' || item.deletion_state === 'partial'
+}
+
+export function cardTarget(item: CardItem) {
+  if (item.kind === 'local') return { video_id: item.id }
+  return item.type === 'work' ? { work_id: item.id } : { post_id: item.id }
+}
+
 export interface Filters {
+  deletion: 'normal' | 'deleted' | 'all'
   creatorId: number
   platforms: string[]
   status: string
@@ -94,6 +115,7 @@ export interface Filters {
 }
 
 export const DEFAULT_FILTERS: Filters = {
+  deletion: 'normal',
   creatorId: 0,
   platforms: [],
   status: '',
@@ -111,7 +133,7 @@ export function loadFilters(): Filters {
   try {
     const raw = localStorage.getItem(FILTERS_KEY)
     if (!raw) return DEFAULT_FILTERS
-    return { ...DEFAULT_FILTERS, ...(JSON.parse(raw) || {}) }
+    return { ...DEFAULT_FILTERS, ...(JSON.parse(raw) || {}), deletion: 'normal' }
   } catch {
     return DEFAULT_FILTERS
   }
@@ -119,7 +141,7 @@ export function loadFilters(): Filters {
 
 export function saveFilters(f: Filters) {
   try {
-    localStorage.setItem(FILTERS_KEY, JSON.stringify(f))
+    localStorage.setItem(FILTERS_KEY, JSON.stringify({ ...f, deletion: undefined }))
   } catch {
     /* ignore */
   }
@@ -145,6 +167,7 @@ export function buildLibraryQuery(f: Filters, cursor: string): string {
   if (cursor) qs.set('cursor', cursor)
   for (const p of f.platforms) qs.append('platforms', p)
   for (const t of f.tags) qs.append('tags', t)
+  if (f.deletion !== 'normal') qs.set('deletion', f.deletion)
   if (f.status) qs.set('status', f.status)
   if (f.video) qs.set('video', f.video)
   if (f.ad) qs.set('ad', f.ad)

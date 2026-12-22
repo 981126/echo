@@ -67,6 +67,10 @@ class PlatformLinkOut(BaseModel):
 
 
 class VideoDetailOut(VideoOut):
+    cover_candidates: list[str] = Field(default_factory=list)
+    cover_origin: str = "none"
+    cover_missing_count: int = 0
+    hasVideo: bool = False
     transcript: Optional[TranscriptOut] = None
     platform_links: list[PlatformLinkOut] = []
 

@@ -1,6 +1,6 @@
 import { forwardRef, memo, useMemo } from 'react'
-import { motion } from 'framer-motion'
-import { Play, RefreshCw, CheckCheck, Trash2, Split, Layers, BadgeCheck, LoaderCircle } from 'lucide-react'
+import { motion, useReducedMotion } from 'framer-motion'
+import { Play, RefreshCw, CheckCheck, Trash2, Split, Layers, LoaderCircle } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { platformName, fmtNum, fmtDate } from '@/lib/format'
 import { EASE_OUT_EXPO, listReplace, softIn } from '@/lib/motion'
@@ -8,7 +8,9 @@ import { Badge } from '@/components/ui/badge'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Progress } from '@/components/ui/progress'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import type { CardItem, LatestStat } from './types'
+import { isDeleted, type CardItem, type LatestStat } from './types'
+import type { MediaPart } from './media-sync'
+import { Button } from '@/components/ui/button'
 import { CoverImage } from '@/components/ui/cover-image'
 import type { CardTaskState } from './use-card-tasks'
 
@@ -63,7 +65,10 @@ interface MaterialCardProps {
   onOpen: (it: CardItem) => void
   onToggle: (it: CardItem) => void
   onPlay: (it: CardItem) => void
-  onSync: (it: CardItem) => void
+  actionError?: string
+  checking?: boolean
+  onCheck?: (key: string) => void
+  onSync: (it: CardItem, part?: MediaPart) => void
   onConfirmTags: (it: CardItem) => void
   onDelete: (it: CardItem) => void
   onSplit: (it: CardItem) => void
@@ -90,6 +95,9 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
     onToggle,
     onPlay,
     onSync,
+    actionError,
+    checking,
+    onCheck,
     onConfirmTags,
     onDelete,
     onSplit,
@@ -106,7 +114,11 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
   const playsSource = knownPlays.length ? knownPlays : stats.filter((s) => !s?.unknown_fields?.includes('plays'))
   const plays = playsSource.reduce((m, s) => Math.max(m, Number(s?.plays || 0)), 0)
   const showPlays = knownPlays.length > 0 || plays > 0
+  const reduce = useReducedMotion()
   const syncing = !!task && task.progress < 100
+  const deleted = isDeleted(item)
+  const retryVideo = task?.retryVideo ?? item.can_retry_video
+  const retryCover = task?.retryCover ?? !!item.cover_missing_count
   // R-260：逐平台指标行——同一平台取互动最高的一条；没有发布作品的平台不出现。
   const statRows = useMemo(() => {
     const best = new Map<string, LatestStat | null>()
@@ -153,9 +165,9 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
   return (
     <motion.div
       ref={ref}
-      layout="position"
+      layout={reduce ? false : 'position'}
       layoutDependency={index}
-      initial={
+      initial={reduce ? false :
         append
           ? { opacity: 0.85, y: 8 }
           : replacing
@@ -165,9 +177,9 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
               : false
       }
       animate={{ opacity: 1, y: 0, scale: 1 }}
-      exit={{ opacity: 0, scale: listReplace.exit.scale, transition: baseTransition }}
-      transition={{ ...enterTransition, layout: softIn }}
-      whileHover={{ y: -4 }}
+      exit={reduce ? undefined : { opacity: 0, scale: listReplace.exit.scale, transition: baseTransition }}
+      transition={reduce ? { duration: 0 } : { ...enterTransition, layout: softIn }}
+      whileHover={reduce || deleted ? undefined : { y: -4 }}
       style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 356px' } as React.CSSProperties}
       className={cn(
         'group relative overflow-hidden rounded-lg border bg-card shadow-[var(--shadow-card)] transition-colors',
@@ -175,21 +187,23 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
       )}
     >
       {/* 封面 */}
-      <div className="relative aspect-[4/3] cursor-pointer overflow-hidden bg-muted" onClick={() => (selectMode ? onToggle(item) : onPlay(item))}>
+      <div className={cn('relative aspect-[4/3] overflow-hidden bg-muted', (!deleted || selectMode) && 'cursor-pointer')}
+        onClick={() => (selectMode ? onToggle(item) : !deleted && onPlay(item))}>
         <CoverImage
           // R-179：封面走缩略图；R-249：缩略图坏图回退原图，再失败用占位，避免裂图
           url={item.cover_url}
+          candidates={item.cover_candidates}
           alt={item.title}
-          className="h-full w-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.04]"
+          className="h-full w-full object-cover transition-transform duration-500 ease-out motion-safe:group-hover:scale-[1.04]"
           placeholder={
             <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-muted to-accent-soft">
-              <span className="text-lg font-bold tracking-widest text-muted-foreground/50">ECHO</span>
+              <span className="text-xs text-muted-foreground">无封面</span>
             </div>
           }
         />
 
         {/* hover 播放按钮 */}
-        {!selectMode && item.hasVideo && (
+        {!selectMode && !deleted && item.hasVideo && (
           <div className="absolute inset-0 flex items-center justify-center bg-black/0 opacity-0 transition-all duration-300 group-hover:bg-black/25 group-hover:opacity-100 max-md:opacity-100">
             <motion.span
               initial={false}
@@ -222,7 +236,7 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
         {/* 多选框 */}
         {selectMode && (
           <div className="absolute right-2 top-2 rounded-md bg-black/45 p-1 backdrop-blur-sm" onClick={(e) => e.stopPropagation()}>
-            <Checkbox checked={selected} onCheckedChange={() => onToggle(item)} className="border-white/60 data-[state=checked]:border-accent" />
+            <Checkbox aria-label={`选择${item.title}`} checked={selected} onCheckedChange={() => onToggle(item)} className="border-white/60 data-[state=checked]:border-accent" />
           </div>
         )}
 
@@ -234,14 +248,9 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
         )}
 
         {/* 同步进度覆盖层 */}
-        {task?.failed && (
-          <button className="absolute inset-x-0 bottom-0 min-h-11 bg-destructive px-2 text-xs text-white" onClick={e => { e.stopPropagation(); onSync(item) }}>
-            {task.note} · 重试
-          </button>
-        )}
-        {task && !task.failed && (
+        {task && syncing && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/55 backdrop-blur-[2px]">
-            {syncing ? <LoaderCircle className="h-5 w-5 animate-spin text-white" /> : <BadgeCheck className="h-5 w-5 text-success" />}
+            <LoaderCircle className="h-5 w-5 animate-spin text-white" />
             <Progress value={task.progress} className="w-3/4 bg-white/20" />
             <span className="max-w-[85%] truncate text-xs md:text-[11px] text-white/90">{task.note}</span>
             <span className="tnum text-xs md:text-[10px] text-white/70">{Math.round(task.progress)}%</span>
@@ -250,7 +259,16 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
       </div>
 
       {/* 信息区 */}
-      <div className="cursor-pointer p-3" onClick={() => (selectMode ? onToggle(item) : onOpen(item))}>
+      <div className={cn('p-3', (!deleted || selectMode) && 'cursor-pointer')}
+        onClick={() => (selectMode ? onToggle(item) : !deleted && onOpen(item))}>
+        {deleted && (
+          <motion.div initial={reduce ? false : { opacity: 0.6 }} animate={{ opacity: 1 }} className="mb-1 space-y-1">
+            <Badge variant="destructive">{item.deletion_state === 'partial' ? '部分已删除' : '已删除'}</Badge>
+            {!!item.deleted_platforms?.length && (
+              <div className="text-xs text-muted-foreground">已删除平台 · {item.deleted_platforms.map(p => platformName(p)).join('、')}</div>
+            )}
+          </motion.div>
+        )}
         <p className="line-clamp-2 text-[13px] font-medium leading-snug">{item.title}</p>
 
         {/* R-260：逐平台 播放/点赞/收藏/评论/转发（桌面端表格）；接口没有的字段置灰「-」 */}
@@ -327,17 +345,38 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
         </div>
       </div>
 
+      {actionError && <p className="px-3 pb-2 text-xs text-destructive">{actionError}</p>}
+      {task && !syncing && (
+        <p role="status" className={cn('break-words px-3 pb-2 text-xs', task.failed || task.check ? 'text-destructive' : 'text-muted-foreground')}>
+          {task.note}
+        </p>
+      )}
+      {!selectMode && deleted && (
+        <div className="flex justify-end border-t border-border p-2">
+          <Button variant="outline" size="sm" disabled={!item.restore_version || checking} onClick={() => onDelete(item)}>
+            {checking ? '正在核对…' : '恢复'}
+          </Button>
+        </div>
+      )}
       {/* 操作行 */}
-      {!selectMode && (
-        <div className="flex flex-wrap items-center gap-0.5 border-t border-border px-2 py-1.5 md:flex-nowrap">
+      {!selectMode && !deleted && (
+        <div className="flex flex-wrap items-center gap-0.5 border-t border-border px-2 py-1.5">
           <Tooltip delayDuration={0}>
             <TooltipTrigger asChild>
-              <button onClick={() => onSync(item)} className="flex h-11 w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground cursor-pointer max-md:flex-1 md:h-7 md:w-7">
+              <button aria-label="数据同步" disabled={syncing || task?.check} onClick={() => onSync(item)} className="flex h-11 w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground cursor-pointer max-md:flex-1 md:h-7 md:w-7">
                 <RefreshCw className="h-3.5 w-3.5" />
               </button>
             </TooltipTrigger>
             <TooltipContent>数据同步</TooltipContent>
           </Tooltip>
+          {task?.check ? (
+            <Button variant="ghost" size="sm" onClick={() => onCheck?.(item.key)}>重新加载</Button>
+          ) : !syncing && (
+            <>
+              {retryVideo && !item.hasVideo && <Button size="sm" variant="ghost" onClick={() => onSync(item, 'video')}>补下载</Button>}
+              {retryCover && <Button size="sm" variant="ghost" onClick={() => onSync(item, 'cover')}>补封面</Button>}
+            </>
+          )}
           {item.kind === 'local' && item.tags_confirmed === false && (
             <Tooltip delayDuration={0}>
               <TooltipTrigger asChild>

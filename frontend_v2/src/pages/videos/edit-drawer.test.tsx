@@ -88,3 +88,28 @@ describe('EditDrawer platform checkboxes (R-225)', () => {
     expect(platformBoxes.every((b) => !(b as HTMLButtonElement).disabled)).toBe(true)
   })
 })
+
+it('补封面只更新图片，不覆盖未保存文案，不把平台图当成自定义封面', async () => {
+  const { fireEvent } = await import('@testing-library/react')
+  let missing = true
+  apiJson.mockImplementation(async (path) => {
+    if (path === '/api/videos/1') return {
+      id: 1, title: '原文', platforms: ['douyin'], platform_links: [{platform:'douyin',post_id:21}],
+      cover_url: missing ? null : '/covers/new.jpg', cover_origin: missing ? 'none' : 'platform', cover_missing_count: missing ? 1 : 0
+    }
+    if (path === '/api/platform/media/retry') {
+      missing = false
+      return { status: 'skip', task_id: null, reason: '已有封面' }
+    }
+    return []
+  })
+  renderDrawer()
+  const input = await screen.findByPlaceholderText('视频标题（选题标题）')
+  fireEvent.change(input, { target: { value: '未保存' } })
+  fireEvent.click(screen.getByText('补封面'))
+  expect((await screen.findByAltText('封面')).getAttribute('src')).toContain('/covers/new.jpg')
+  expect(input).toHaveValue('未保存')
+  expect(screen.queryByText('移除自定义封面')).toBeNull()
+  const retry = apiJson.mock.calls.find(([path]) => path === '/api/platform/media/retry')
+  expect(JSON.parse(String(retry?.[1]?.body))).toEqual({ video_id: 1, part: 'cover' })
+})

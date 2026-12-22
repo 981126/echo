@@ -59,6 +59,7 @@ def operation_stage(*parts: object) -> Iterator[None]:
 
 def paid_call(
     kind: str, inputs: tuple, call: Callable[[], T], *, rejected: tuple[type[Exception], ...] = (),
+    shared_key: str = "",
 ) -> T:
     """按操作和逻辑步骤认领。回执不保存供应方响应，明确失败和未知结果分开记录。"""
     from .operations import DefinitelyFailed, current_operation, run_step
@@ -81,7 +82,7 @@ def paid_call(
         return {"value": response}
 
     try:
-        return run_step(step_key(kind, _stage.get(), *inputs), send)["value"]
+        return run_step(shared_key or step_key(kind, _stage.get(), *inputs), send)["value"]
     except DefinitelyFailed as exc:
         if exc.__cause__ is not None:
             raise exc.__cause__ from None

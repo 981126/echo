@@ -13,7 +13,9 @@ from ..config import get_settings
 from ..core.topics import normalize_platforms, normalize_topics
 from ..db import get_db
 from ..services.creator_service import current_creator_id
-from ..services.video_query import get_visible_video, hide_local_video, library_posts, visible_videos_query
+from ..services.video_query import get_visible_video, hide_local_video, visible_videos_query
+from ..services.local_covers import cover_fields, has_video_file, referenced
+from ..services.public_post import bound_platform_posts as _bound_platform_posts
 from ..models.platform import PlatformPost
 from ..models.task import BackgroundTask
 from ..models.video import Transcript, Video
@@ -70,7 +72,7 @@ def video_media_meta(video_id: int, db: Session = Depends(get_db)):
     video = get_visible_video(db, video_id)
     if video is None:
         raise HTTPException(status_code=404, detail="素材不存在")
-    return {"kind": _media_kind(video), "exists": bool(video.filename and not video.filename.startswith("__cloud__"))}
+    return {"kind": _media_kind(video), "exists": has_video_file(video.filename)}
 
 
 @router.post("/upload", response_model=VideoOut)
@@ -83,7 +85,7 @@ def upload_video(file: UploadFile = File(...), db: Session = Depends(get_db)):
     title = media_stem("", Path(file.filename or "video").stem, "视频")
     owner = current_creator_id(db)
     dest = store_upload(file.file, settings.videos_dir, title, suffix)
-    video = Video(filename=dest.name, title=title, creator_id=owner)
+    video = Video(filename=dest.name, title=title, creator_id=owner, public_source_key="")
     db.add(video)
     try:
         if owner != current_creator_id(db):
@@ -159,6 +161,9 @@ def get_video(video_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="视频不存在")
     out = VideoDetailOut.model_validate(video)
     posts = _bound_platform_posts(db, video)
+    mirrored = bool(video.cover_path and db.query(PlatformPost.id).filter_by(cover_path=video.cover_path).first())
+    out = out.model_copy(update={**cover_fields(video, posts, mirrored=mirrored),
+                                "hasVideo": has_video_file(video.filename)})
     out.platform_links = _platform_links(posts)
     if posts:
         # R-225：抽屉平台勾选与卡片同源——从绑定的 PlatformPost 成员推导
@@ -246,18 +251,28 @@ def update_video(video_id: int, payload: VideoUpdate, db: Session = Depends(get_
     return video
 
 
+def _clear_public_source(video: Video) -> None:
+    video.public_source_key = ""
+    video.public_file_sha256 = None
+    if video.transcript:
+        video.transcript.raw_file_sha256 = None
+    _MEDIA_KIND_CACHE.pop(video.id, None)
+
+
 def _replace_upload(db: Session, video: Video, field: str, dest: Path) -> None:
     old = getattr(video, field)
     try:
         db.refresh(video, with_for_update=True)
         if video.library_hidden_at or getattr(video, field) != old:
             raise HTTPException(409, "素材已变化，请核对后再上传")
+        if field == "filename":
+            _clear_public_source(video)
         setattr(video, field, dest.name)
         db.commit()
     except Exception:
         dest.unlink(missing_ok=True)
         raise
-    if old and not old.startswith("__cloud__"):
+    if old and not old.startswith("__cloud__") and (field != "cover_path" or not referenced(db, old)):
         try:
             (dest.parent / old).unlink(missing_ok=True)
         except OSError:
@@ -289,13 +304,18 @@ def remove_video_file(video_id: int, db: Session = Depends(get_db)):
     if video is None:
         raise HTTPException(status_code=404, detail="素材不存在")
     settings = get_settings()
-    if video.filename and not video.filename.startswith("__cloud__"):
+    db.refresh(video, with_for_update=True)
+    if video.library_hidden_at:
+        raise HTTPException(409, "素材已隐藏")
+    old = video.filename
+    _clear_public_source(video)
+    video.filename = f"__cloud__{video.id}_{uuid.uuid4().hex[:6]}"
+    db.commit()
+    if old and not old.startswith("__cloud__") and Path(old).name == old:
         try:
-            (settings.videos_dir / video.filename).unlink(missing_ok=True)
+            (settings.videos_dir / old).unlink(missing_ok=True)
         except OSError:
             pass
-    video.filename = f"__cloud__{video.id}_{uuid.uuid4().hex[:6]}"  # 占位名唯一且前端识别为“未上传”
-    db.commit()
     db.refresh(video)
     return video
 
@@ -327,12 +347,14 @@ def delete_cover(video_id: int, db: Session = Depends(get_db)):
     if video is None:
         raise HTTPException(status_code=404, detail="视频不存在")
     if video.cover_path:
-        try:
-            (get_settings().covers_dir / video.cover_path).unlink(missing_ok=True)
-        except OSError:
-            pass
+        old = video.cover_path
         video.cover_path = ""
         db.commit()
+        if not referenced(db, old) and Path(old).name == old:
+            try:
+                (get_settings().covers_dir / old).unlink(missing_ok=True)
+            except OSError:
+                pass
         db.refresh(video)
     return video
 
@@ -361,19 +383,6 @@ def _first_platform(video: Video) -> str:
         return arr[0] if arr else ""
     except (TypeError, ValueError):
         return ""
-
-
-def _bound_platform_posts(db: Session, video: Video) -> list[PlatformPost]:
-    """本地素材绑定的平台帖子（local_video_id 或 work 聚合，去重）。"""
-    from sqlalchemy import and_, or_
-
-    bindings = [PlatformPost.local_video_id == video.id]
-    if video.work_id:
-        bindings.append(PlatformPost.work_id == video.work_id)
-    if video.platform_post_id and ":" in video.platform_post_id:
-        platform, ext = video.platform_post_id.split(":", 1)
-        bindings.append(and_(PlatformPost.platform == platform, PlatformPost.platform_post_id == ext))
-    return library_posts(db, video.creator_id).filter(or_(*bindings)).all()
 
 
 def _sync_local_to_posts(db: Session, video: Video) -> None:
@@ -409,7 +418,7 @@ def _rename_by_title(db: Session, video: Video) -> None:
                 video.filename = rename_to(old, stem_v)
         except Exception:  # noqa: BLE001  改名失败保留旧名
             db.rollback()
-    if video.cover_path:
+    if video.cover_path and not referenced(db, video.cover_path, video.id):
         try:
             old = settings.covers_dir / video.cover_path
             if old.name != f"{stem_c}{old.suffix}":

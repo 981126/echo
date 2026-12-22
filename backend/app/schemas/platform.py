@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def _parse_json_field(value, fallback=None):
@@ -161,6 +161,20 @@ class SyncJobOut(BaseModel):
     stats: dict = Field(default_factory=dict)
     started_at: datetime
     finished_at: Optional[datetime] = None
+
+
+class MediaRetry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    part: Literal["video", "cover"]
+    post_id: int | None = Field(default=None, gt=0, strict=True)
+    work_id: int | None = Field(default=None, gt=0, strict=True)
+    video_id: int | None = Field(default=None, gt=0, strict=True)
+
+    @model_validator(mode="after")
+    def one_target(self) -> MediaRetry:
+        if sum(i is not None for i in (self.post_id, self.work_id, self.video_id)) != 1:
+            raise ValueError("请选择一张素材卡")
+        return self
 
 
 class SyncRequest(BaseModel):

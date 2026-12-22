@@ -29,6 +29,8 @@ import { Select, SelectValue, SelectTrigger, SelectContent, SelectItem } from '@
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { toast } from '@/components/ui/toaster'
 import { MediaComments } from './media-comments'
+import { retryMedia, type SyncResponse } from './media-sync'
+import { useMediaTask } from './use-media-task'
 import { hasRealFile, type VideoItem } from './types'
 
 const LINK_PLATFORMS = ['douyin', 'bilibili', 'xiaohongshu'] as const
@@ -114,7 +116,11 @@ export function EditDrawer({
   const [state, setState] = useState<EditState | null>(null)
   const [orig, setOrig] = useState<EditState | null>(null)
   const [saving, setSaving] = useState(false)
-  const [syncing, setSyncing] = useState(false)
+  const media = useMediaTask(open && videoId ? `echo:drawer:${currentCreatorId}:${videoId}` : '', () => {
+    void refreshMedia()
+    onSaved()
+  })
+  const syncing = media.busy
   const [transcribing, setTranscribing] = useState(false)
   const [videoUploading, setVideoUploading] = useState(false)
   const [confirmRemoveVideo, setConfirmRemoveVideo] = useState(false)
@@ -260,19 +266,27 @@ export function EditDrawer({
     }
   }
 
-  async function syncNow() {
-    if (!videoId || syncing) return
-    setSyncing(true)
+  async function refreshMedia() {
+    if (!videoId) return
     try {
-      await applyLinks()
-      const r = await apiJson<{ message?: string }>(`/api/platform/videos/${videoId}/sync`, { method: 'POST' })
-      toast.success(r?.message || '同步完成')
-      onSaved()
+      const d = await apiJson<VideoDetail>(`/api/videos/${videoId}`)
+      // 用户可能还在编辑标题、文稿或平台链接。仅更新服务端的媒体状态。
+      setDetail(prev => prev?.id === videoId ? {
+        ...prev, cover_url: d.cover_url, cover_candidates: d.cover_candidates, cover_origin: d.cover_origin,
+        cover_missing_count: d.cover_missing_count, filename: d.filename, hasVideo: d.hasVideo, transcript: d.transcript
+      } : prev)
     } catch (e) {
       toast.error((e as Error).message)
-    } finally {
-      setSyncing(false)
     }
+  }
+
+  function syncNow() {
+    if (!videoId || syncing) return
+    void media.run(async headers => {
+      const r = await apiJson<SyncResponse>(`/api/platform/videos/${videoId}/sync`, { method: 'POST', headers })
+      if (r.ok === false) toast.warning(r.message || '部分数据未更新')
+      return { ...(r.media || { status: 'skip', reason: r.message }), media_items: r.media_items }
+    }, applyLinks)
   }
 
   async function startTranscribe(force = false) {
@@ -292,7 +306,7 @@ export function EditDrawer({
     setVideoUploading(true)
     try {
       const d = await uploadFile<VideoDetail>(`/api/videos/${videoId}/video`, file)
-      setDetail((prev) => (prev ? { ...prev, filename: d.filename } : prev))
+      setDetail((prev) => (prev?.id === videoId ? { ...prev, filename: d.filename, hasVideo: true } : prev))
       toast.success('视频已上传')
       onSaved()
     } catch (e) {
@@ -306,7 +320,7 @@ export function EditDrawer({
     if (!videoId) return
     try {
       await apiJson(`/api/videos/${videoId}/video`, { method: 'DELETE' })
-      setDetail((prev) => (prev ? { ...prev, filename: '' } : prev))
+      setDetail((prev) => (prev?.id === videoId ? { ...prev, filename: '', hasVideo: false } : prev))
       toast.success('已移除视频文件')
       onSaved()
     } catch (e) {
@@ -319,8 +333,8 @@ export function EditDrawer({
   async function onCoverFile(file: File) {
     if (!videoId) return
     try {
-      const d = await uploadFile<VideoDetail>(`/api/videos/${videoId}/cover`, file)
-      setDetail((prev) => (prev ? { ...prev, cover_url: d.cover_url } : prev))
+      await uploadFile(`/api/videos/${videoId}/cover`, file)
+      await refreshMedia()
       toast.success('封面已更新')
       onSaved()
     } catch (e) {
@@ -332,7 +346,7 @@ export function EditDrawer({
     if (!videoId) return
     try {
       await apiJson(`/api/videos/${videoId}/cover`, { method: 'DELETE' })
-      setDetail((prev) => (prev ? { ...prev, cover_url: null } : prev))
+      await refreshMedia()
       toast.success('封面已移除')
       onSaved()
     } catch (e) {
@@ -342,6 +356,7 @@ export function EditDrawer({
     }
   }
 
+  const hasVideo = detail?.hasVideo ?? hasRealFile(detail?.filename)
   const transcript = detail?.transcript
   const asrLabel = transcript?.asr_provider
     ? { aliyun: '阿里云', siliconflow: '硅基流动', tencent: '腾讯云', deepseek: 'DeepSeek', mock: 'mock' }[transcript.asr_provider] || transcript.asr_provider
@@ -358,7 +373,7 @@ export function EditDrawer({
       </DrawerHeader>
 
       <DrawerBody>
-        {loading || !state || !detail ? (
+        {loading || !state || !detail || (open && detail.id !== videoId) ? (
           <div className="space-y-3">
             {Array.from({ length: 6 }).map((_, i) => (
               <Skeleton key={i} className="h-10 w-full" />
@@ -399,15 +414,16 @@ export function EditDrawer({
               {/* 封面 */}
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-muted-foreground">封面</label>
-                <div className="flex items-start gap-3">
+                <div className="flex flex-wrap items-start gap-3">
                   <div className="relative h-24 w-32 overflow-hidden rounded-md border border-border bg-muted">
                     <CoverImage
                       url={detail.cover_url}
+                      candidates={detail.cover_candidates}
                       alt="封面"
                       className="h-full w-full object-cover"
                       placeholder={<div className="flex h-full items-center justify-center text-xs md:text-[10px] text-muted-foreground">无封面</div>}
                     />
-                    {hasRealFile(detail.filename) && (
+                    {hasVideo && (
                       <button
                         onClick={() => onPlay(detail.id, state.title)}
                         className="absolute inset-0 flex items-center justify-center bg-black/0 opacity-0 transition-all hover:bg-black/30 hover:opacity-100 max-md:items-end max-md:justify-end max-md:p-1 max-md:opacity-100 cursor-pointer"
@@ -423,19 +439,31 @@ export function EditDrawer({
                         <span><ImagePlus className="h-3.5 w-3.5" /> 上传封面</span>
                       </Button>
                     </label>
-                    {detail.cover_url && (
+                    {!!detail.cover_missing_count && !!detail.platform_links?.length && (
+                      <Button variant="outline" size="sm" disabled={syncing} onClick={() => media.run(headers => retryMedia({ video_id: detail.id }, 'cover', headers))}>
+                        {syncing && <LoaderCircle className="h-3.5 w-3.5 animate-spin" />} 补封面
+                      </Button>
+                    )}
+                    {detail.cover_origin === 'custom' && (
                       <Button variant="ghost" size="sm" className="text-destructive" onClick={() => setConfirmRemoveCover(true)}>
-                        <Trash2 className="h-3.5 w-3.5" /> 移除
+                        <Trash2 className="h-3.5 w-3.5" /> 移除自定义封面
                       </Button>
                     )}
                   </div>
                 </div>
               </div>
 
+              {media.message && (
+                <div role="status" className={cn('break-words text-xs', media.issue ? 'text-destructive' : 'text-muted-foreground')}>
+                  {media.message}
+                  {syncing && media.issue && <Button size="sm" variant="ghost" onClick={media.check}>重新加载</Button>}
+                </div>
+              )}
+
               {/* 视频文件 */}
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-muted-foreground">视频文件</label>
-                {hasRealFile(detail.filename) ? (
+                {hasVideo ? (
                   <div className="flex items-center gap-2 rounded-md border border-border bg-muted/50 px-3 py-2">
                     <FileText className="h-4 w-4 text-muted-foreground" />
                     <span className="min-w-0 flex-1 truncate text-xs">{detail.filename}</span>
@@ -550,7 +578,7 @@ export function EditDrawer({
               </div>
 
               {/* 转写 */}
-              {hasRealFile(detail.filename) && (
+              {hasVideo && (
                 <div className="rounded-lg border border-border p-3">
                   <div className="flex items-center gap-2">
                     <Mic className="h-4 w-4 text-accent" />
@@ -645,7 +673,7 @@ export function EditDrawer({
       <ConfirmDialog
         open={confirmRemoveCover}
         onOpenChange={setConfirmRemoveCover}
-        title="移除封面？"
+        title="移除自定义封面？"
         confirmText="移除"
         destructive
         onConfirm={removeCover}

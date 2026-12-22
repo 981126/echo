@@ -38,7 +38,12 @@ def _notify(db, *, kind: str, payload: dict, status: str, result=None, error: st
         created = int(result.get("created") or 0) if isinstance(result, dict) else 0
         if not created:
             return
-    if status == "done" and result_status in {"needs_input", "needs_review"}:
+    outcome = result.get("outcome") if isinstance(result, dict) else None
+    if kind in ("platform_media", "platform_sync", "platform_sync_all") and outcome in ("partial", "failed", "pending_check"):
+        status = "failed"
+        title = label + {"failed": "失败", "partial": "部分完成", "pending_check": "待核对"}[outcome]
+        message = str(result.get("message") or title)[:240]
+    elif status == "done" and result_status in {"needs_input", "needs_review"}:
         title = f"{label}待补充" if result_status == "needs_input" else f"{label}待作者修改"
         message = str(result.get("message") or title)[:240]
     elif status == "done":
@@ -167,10 +172,13 @@ def start_task(kind: str, payload: dict, fn, *, dedupe: bool = True, session: Se
     finally:
         if session is None:
             db.close()
+    from .services.platform.details import current_details, detail_scope
+
     op = current_operation()
+    details = current_details.get()
 
     def worker() -> None:
-        with operation_context(op):
+        with operation_context(op), detail_scope(details):
             _run_worker(task_id, kind, payload, fn)
 
     thread = threading.Thread(target=worker, daemon=True)
@@ -225,7 +233,8 @@ def _execute_task(db: Session, task_id: int, kind: str, payload: dict, fn: Calla
             "status": status,
             "progress": progress,
             "note": note or "",
-            "payload": payload,
+            "payload": ({k: v for k, v in payload.items() if k in ("post_id", "work_id", "video_id", "creator_id", "part")}
+                        if kind == "platform_media" else payload),
         }
         if error:
             data["error"] = error
@@ -254,7 +263,7 @@ def _execute_task(db: Session, task_id: int, kind: str, payload: dict, fn: Calla
         task.progress = 5
         db.commit()
         _emit("running", task.progress, task.note or "")
-        if kind in ("benchmark_rewrite", "draft_discuss") or (
+        if kind in ("benchmark_rewrite", "draft_discuss", "platform_media") or (
             kind == "platform_sync" and payload.get("reason") == "restore"
         ):
             payload = {**payload, "task_id": task_id}
@@ -268,6 +277,11 @@ def _execute_task(db: Session, task_id: int, kind: str, payload: dict, fn: Calla
             task.status = "done"
             task.progress = 100
             task.note = "完成"
+            if kind in ("platform_media", "platform_sync", "platform_sync_all") and isinstance(result, dict):
+                task.note = str(result.get("message") or "完成")[:255]
+                if result.get("outcome") == "failed":
+                    task.status = "failed"
+                    task.error = task.note
             if kind == "generate_draft" and isinstance(result, dict):
                 task.note = {"needs_input": "待补充", "needs_review": "待作者修改"}.get(str(result.get("status")), "完成")
             if result is not None:
@@ -276,7 +290,7 @@ def _execute_task(db: Session, task_id: int, kind: str, payload: dict, fn: Calla
                 except (TypeError, ValueError):
                     task.result = str(result)
             db.commit()
-            _emit("done", 100, task.note)
+            _emit(task.status, 100, task.note, task.error)
         try:
             _notify(db, kind=kind, payload=payload, status="done", result=result)
         except Exception:  # noqa: BLE001

@@ -107,7 +107,6 @@ def cloud_to_local(
         tags=json.dumps(video_tags, ensure_ascii=False),
         platform_post_id=f"{first.platform}:{first.platform_post_id}",
         work_id=posts[0].work_id,
-        cover_path=first.cover_path or "",
         status="published",  # 云端有真实发布链接/时间 => 已发布
         published_at=first.publish_time,
         is_ad=ad_flag if is_ad else False,

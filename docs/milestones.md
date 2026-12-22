@@ -1,7 +1,9 @@
 # 里程碑与进度
 
 > 状态图例：✅ 已完成 / 🔨 进行中 / 🔲 待排期
-> 最后更新于 2026-12-22。M291（R-290）已将质量检查移至「AI思考」最后，四个区域按同一条创作记录展示。
+> 最后更新于 2026-12-23。M292（R-291）已修复同步漏下视频和封面的问题。同一账号可复用核验过的公开视频与原始转写。素材库支持删除状态筛选和单条、批量恢复。
+>
+> M291（R-290）已将质量检查移至「AI思考」最后，四个区域按同一条创作记录展示。
 >
 > M290（R-289）已实现「AI思考」第一版「重点速览」。创作依据置顶，联网搜索和创作过程跟随同一条记录，沿用系统主题与抽屉交互。
 >
@@ -21,6 +23,7 @@
 ## 总览
 | 阶段 | 主题 | 状态 |
 |---|---|---|
+| M292 | [R-291](../requirements/R-291-sync-video-download.md) 同步补齐视频和平台封面，卡片与抽屉使用本地原图，跨身份复用公开视频和原始转写。素材库按删除状态筛选、单条和批量恢复，去掉点赞输入框箭头 | ✅ 已完成 · [开发设计](../development-design/R-291-sync-video-download.md) |
 | M291 | [R-290](../requirements/R-290-draft-thinking-quality.md) 「AI思考」末尾展示质量检查，历史报告只读，当前稿保留定位和采用建议 | ✅ 已完成 · [开发设计](../development-design/R-290-draft-thinking-quality.md) |
 | M290 | [R-289](../requirements/R-289-draft-ai-thinking.md) 脚本工作台抽屉整合「AI思考」，创作依据置顶，联网搜索与创作过程跟随同一条记录 | ✅ 已完成 · [开发设计](../development-design/R-289-draft-ai-thinking.md) |
 | M289 | [R-288](../requirements/R-288-performance-and-idempotency.md) 全站性能优化、数据幂等与功能缺陷修复，每个核心页面和接口分别验收耗时降至原来的 1% | 🔨 [开发设计](../development-design/R-288-performance-and-idempotency.md) · [实测与差距](R-288-verification.md) |

@@ -10,6 +10,8 @@ import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { toast } from '@/components/ui/toaster'
 import { EASE_OUT_EXPO } from '@/lib/motion'
+import { isIssue, type SyncResponse } from '../videos/media-sync'
+import { useMediaTask } from '../videos/use-media-task'
 import type { AccountMeta, PlatformPostItem } from './types'
 
 export function PostsDialog({
@@ -62,12 +64,13 @@ export function PostsDialog({
     anchor.current = null
   }, [items, isFetching])
 
-  const onAction = useCallback(async (postId: number, action: PostAction) => {
+  const onAction = useCallback(async (postId: number, action: PostAction, headers?: HeadersInit) => {
     const el = scroller.current
     try {
-      const result = await apiJson<{ media?: { task_id?: number } }>(`/api/platform/posts/${postId}/${action}`, { method: 'POST' })
+      const result = await apiJson<SyncResponse>(`/api/platform/posts/${postId}/${action}`, { method: 'POST', headers })
       if (action === 'sync') {
-        toast.success(result.media?.task_id ? '作品数据已更新，视频或转写将在后台补齐' : '作品数据已更新')
+        if (result.ok !== false && !result.media_items?.some(isIssue))
+          toast.success(result.media?.task_id ? '作品数据已更新，视频或转写将在后台补齐' : '作品数据已更新')
       } else {
         toast.success('已转入素材库')
         void qc.invalidateQueries({ queryKey: ['works'] })
@@ -79,8 +82,11 @@ export function PostsDialog({
         anchor.current = row ? { id: row.dataset.post!, top: row.getBoundingClientRect().top } : null
       }
       void qc.invalidateQueries({ queryKey: ['account-posts', id] })
+      return result
     } catch (e) {
+      if (action === 'sync') throw e
       toast.error((e as Error).message)
+      return {}
     }
   }, [id, qc])
 
@@ -135,9 +141,18 @@ type PostAction = 'sync' | 'to-material'
 const PostCard = memo(function PostCard({ post: p, index, onAction }: {
   post: PlatformPostItem
   index: number
-  onAction: (postId: number, action: PostAction) => void
+  onAction: (postId: number, action: PostAction, headers?: HeadersInit) => Promise<SyncResponse>
 }) {
   const first = index < 6
+  const qc = useQueryClient()
+  const media = useMediaTask(`echo:post:${p.id}`, () => {
+    void qc.invalidateQueries({ queryKey: ['library'] })
+    void qc.invalidateQueries({ queryKey: ['account-posts', p.account_id] })
+  })
+  const sync = () => media.run(async headers => {
+    const result = await onAction(p.id, 'sync', headers)
+    return { ...(result.media || { status: 'skip', reason: result.message }), media_items: result.media_items }
+  })
   return (
     <li
       data-post={p.id}
@@ -185,10 +200,16 @@ const PostCard = memo(function PostCard({ post: p, index, onAction }: {
             </Button>
           )}
           <span className="flex-1" />
-          <Button variant="ghost" size="icon" className="h-11 w-11 md:h-7 md:w-7" aria-label="同步作品" onClick={() => onAction(p.id, 'sync')}>
-            <RefreshCw className="h-3 w-3" />
+          <Button variant="ghost" size="icon" className="h-11 w-11 md:h-7 md:w-7" aria-label="同步作品" disabled={media.busy} onClick={sync}>
+            <RefreshCw className={media.busy ? 'h-3 w-3 animate-spin' : 'h-3 w-3'} />
           </Button>
         </div>
+        {media.message && (
+          <p role="status" className={`mt-1 break-words text-xs ${media.issue ? 'text-destructive' : 'text-muted-foreground'}`}>
+            {media.message}
+            {media.busy && media.issue && <Button size="sm" variant="ghost" onClick={media.check}>重新加载</Button>}
+          </p>
+        )}
       </div>
     </li>
   )

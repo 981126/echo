@@ -54,7 +54,7 @@ def test_empty_database_upgrade_and_repeat(migration_url):
         # R-284 新增构思、口播与独审，52 条版本记录和 58 条注册项（契约不版本化）
         assert connection.exec_driver_sql("SELECT count(*) FROM ai_prompts").scalar() == 52
         assert connection.exec_driver_sql("SELECT count(*) FROM ai_prompt_defs").scalar() == 58
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "r288operations"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "r291syncmedia"
     engine.dispose()
 
 
@@ -68,7 +68,7 @@ def test_matching_legacy_database_is_baselines(migration_url):
     run_migrations(migration_url)
 
     with engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "r288operations"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "r291syncmedia"
     engine.dispose()
 
 
@@ -171,3 +171,31 @@ def test_receipt_migration_preserves_existing_draft(migration_url: str) -> None:
                 assert not inspect(engine).has_table("operation_receipts")
     finally:
         engine.dispose()
+
+
+def test_r291_downgrade_guards_shared_posts(migration_url: str) -> None:
+    from alembic import command
+    from sqlalchemy.orm import Session
+
+    from app.migrations import _config
+    from app.models.platform import Creator, CreatorAccount, PlatformPost
+
+    run_migrations(migration_url)
+    engine = create_engine(migration_url)
+    command.downgrade(_config(migration_url), "r288operations")
+    assert "uq_platform_post" in {k["name"] for k in inspect(engine).get_unique_constraints("platform_posts")}
+    run_migrations(migration_url)
+    with Session(engine) as db:
+        for name in ("原身份", "对标"):
+            creator = Creator(name=name)
+            db.add(creator)
+            db.flush()
+            account = CreatorAccount(creator_id=creator.id, platform="douyin", platform_user_id="uid")
+            db.add(account)
+            db.flush()
+            db.add(PlatformPost(account_id=account.id, platform="douyin", platform_post_id="one"))
+        db.commit()
+        with pytest.raises(RuntimeError, match="多账号作品"):
+            command.downgrade(_config(migration_url), "r288operations")
+        assert db.query(PlatformPost).count() == 2
+    engine.dispose()

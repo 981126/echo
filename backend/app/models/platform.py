@@ -97,7 +97,7 @@ class PlatformPost(Base):
     """同步回来的云端作品（默认无本地视频文件）。"""
 
     __tablename__ = "platform_posts"
-    __table_args__ = (UniqueConstraint("platform", "platform_post_id", name="uq_platform_post"),)
+    __table_args__ = (UniqueConstraint("account_id", "platform", "platform_post_id", name="uq_account_platform_post"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     account_id: Mapped[int] = mapped_column(ForeignKey("creator_accounts.id"), index=True)
@@ -111,6 +111,7 @@ class PlatformPost(Base):
     ad_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
     cover_url: Mapped[str] = mapped_column(String(1000), default="")  # 远端封面 URL
     cover_path: Mapped[str] = mapped_column(String(255), default="")  # 本地封面缓存文件名
+    cover_source_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     video_url: Mapped[str] = mapped_column(String(1000), default="")  # 默认空：不下载视频
     publish_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)  # R-265：作品时长（秒），来自 raw

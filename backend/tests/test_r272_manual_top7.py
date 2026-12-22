@@ -72,6 +72,7 @@ def _capture(monkeypatch) -> list[dict]:
         return {"accounts": [], "posts": 0, "comments": 0}
 
     monkeypatch.setattr(ps, "run_sync", _fake_run_sync)
+    monkeypatch.setattr("app.services.benchmark.maybe_start_benchmark_rerun", lambda *a, **kw: "no_sync")
     return captured
 
 

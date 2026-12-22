@@ -1,6 +1,6 @@
 import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { type InfiniteData, keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
   Upload,
@@ -8,13 +8,16 @@ import {
   Merge,
   RefreshCw,
   Trash2,
+  RotateCcw,
   X,
   CheckSquare,
   Layers
 } from 'lucide-react'
 import { apiJson, uploadFile } from '@/api/client'
 import { useMediaQuery } from '@/hooks/use-media-query'
-import { refreshCreatorData } from '@/hooks/use-events'
+import { randomUuid } from '@/lib/uuid'
+import { platformName } from '@/lib/format'
+import { changeVisibility, updateVisibility } from './library-actions'
 import { listVariants } from '@/lib/motion'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -30,6 +33,8 @@ import {
   buildLibraryQuery,
   loadFilters,
   saveFilters,
+  isDeleted,
+  cardTarget,
   PAGE_SIZE,
   type CardItem,
   type Filters,
@@ -38,6 +43,7 @@ import {
 } from './types'
 import { settleBatch, waitRewrite, type BatchRow } from './sync-batch'
 import { useCardTasks } from './use-card-tasks'
+import { retryMedia, mediaFeedback, type MediaPart, type SyncResponse } from './media-sync'
 import { MaterialCard } from './material-card'
 import { EditDrawer } from './edit-drawer'
 import { CloudDrawer } from './cloud-drawer'
@@ -114,9 +120,12 @@ export default function VideosPage() {
   const [editId, setEditId] = useState<number | null>(null)
   const [cloudItem, setCloudItem] = useState<CardItem | null>(null)
   const [player, setPlayer] = useState<{ id: number; title: string } | null>(null)
-  const [deleteItems, setDeleteItems] = useState<CardItem[]>([])
+  const [actionItems, setActionItems] = useState<CardItem[]>([])
   const [splitItem, setSplitItem] = useState<CardItem | null>(null)
-  const [deleting, setDeleting] = useState(false)
+  const restoring = !!actionItems[0] && isDeleted(actionItems[0])
+  const [processed, setProcessed] = useState<number | null>(null)
+  const changing = processed !== null
+  const [actionErrors, setActionErrors] = useState<Record<string, string>>({})
   const [rewriting, setRewriting] = useState(false)
   const uploadInputRef = useRef<HTMLInputElement>(null)
 
@@ -129,15 +138,15 @@ export default function VideosPage() {
   const currentCreatorId = currentQ.data?.id ?? 0
 
   // R-179：素材库改成服务端统一分页（合并去重/筛选/计数都在后端），前端只发参数 + 无限滚动
-  // R-199：key 只用 applied（= 请求参数），之前额外拼了 `filters.creatorId` → 只切博主下拉、没点查询
-  // 也会换 key 触发一次「参数没变」的空请求，并把旧博主数据写进新博主的缓存条目。
+  const owner = applied.creatorId || currentCreatorId
   const libQ = useInfiniteQuery({
-    queryKey: ['library', applied],
+    queryKey: ['library', owner, applied],
+    enabled: !!currentQ.data,
     queryFn: ({ pageParam, signal }) =>
       apiJson<LibraryPage>(`/api/library?${buildLibraryQuery(applied, pageParam as string)}`, { signal }),
     initialPageParam: '',
     getNextPageParam: (last) => last.next_cursor || undefined,
-    placeholderData: keepPreviousData, // 切筛选先留住旧列表，避免整页空白
+    placeholderData: (old, previous) => previous?.queryKey[1] === owner ? old : undefined,
     staleTime: 30_000
   })
 
@@ -174,7 +183,7 @@ export default function VideosPage() {
     qc.invalidateQueries({ queryKey: ['works'] })
   }, [qc])
 
-  const { tasks, begin, claim, finish, refreshActive, hasTask } = useCardTasks(cards, reload)
+  const { tasks, begin, claim, finish, refreshActive, hasTask, checkTask, submit } = useCardTasks(cards, reload, currentCreatorId)
 
   // 已删除的博主可能仍在上次保存的筛选中，保留其余条件。
   useEffect(() => {
@@ -224,7 +233,7 @@ export default function VideosPage() {
 
   const onPlay = useCallback(async (it: CardItem) => {
     const vid = it.kind === 'local' ? it.id : it.local_video_id
-    if (it.kind === 'cloud' && (!it.local_video_id || !it.hasVideo)) {
+    if (!it.hasVideo || (it.kind === 'cloud' && !it.local_video_id)) {
       openItem(it)
       return
     }
@@ -235,36 +244,31 @@ export default function VideosPage() {
     setPlayer({ id: vid, title: it.title })
   }, [openItem])
 
-  const onDeleteCb = useCallback((it: CardItem) => setDeleteItems([it]), [])
+  const onVisibility = useCallback((it: CardItem) => setActionItems([it]), [])
   const onSplitCb = useCallback((it: CardItem) => setSplitItem(it), [])
 
-  const onSyncCb = useCallback(async (it: CardItem) => {
-    if (hasTask(it.key)) return
-    begin(it.key) // 本地即时过渡动画，不等服务端任务注册
+  const onSyncCb = useCallback(async (it: CardItem, part?: MediaPart) => {
+    if (hasTask(it.key) || isDeleted(it)) return
+    begin(it.key, part ? '提交中…' : undefined)
     try {
-      let r: { media?: { task_id?: number; status?: string }; message?: string } | null = null
-      if (it.kind === 'local') {
-        r = await apiJson(`/api/platform/videos/${it.id}/sync`, { method: 'POST' })
-      } else if (it.type === 'work') {
-        r = await apiJson(`/api/platform/works/${it.id}/sync`, { method: 'POST' })
-      } else if (it.cloudPosts[0]) {
-        r = await apiJson(`/api/platform/posts/${it.cloudPosts[0].id}/sync`, { method: 'POST' })
-      }
-      const taskId = r?.media?.task_id
-      if (taskId) {
-        claim(it.key, taskId) // 服务端媒体补齐任务接管进度
-      } else if (r?.media?.status === 'skip') {
-        finish(it.key, true, '已是最新，无需补齐')
+      const resource = it.kind === 'local' ? 'videos' : it.type === 'work' ? 'works' : 'posts'
+      const r = await submit<SyncResponse>([it.key], async headers => part
+        ? { media: await retryMedia(cardTarget(it), part, headers) }
+        : apiJson(`/api/platform/${resource}/${it.id}/sync`, { method: 'POST', headers }))
+      if (r.media?.task_id) {
+        claim(it.key, r.media.task_id, r.media_items)
       } else {
-        await refreshActive() // 兜底：扫描认领
-        if (!hasTask(it.key)) finish(it.key, true, r?.message || '同步完成')
+        if (!r.media) await refreshActive()
+        const feedback = mediaFeedback({ id: 0, status: 'done' }, r.media_items)
+        const note = [r.media_items?.length ? feedback.note : r.message, r.media?.reason].filter(Boolean).join('；')
+        finish(it.key, r.ok !== false && !feedback.failed && !feedback.check, note || '本次未记录明细', false)
       }
       reload()
     } catch (e) {
-      finish(it.key, false)
+      finish(it.key, false, (e as Error).message)
       toast.error((e as Error).message)
     }
-  }, [begin, claim, finish, refreshActive, reload, hasTask])
+  }, [begin, claim, finish, refreshActive, reload, hasTask, submit])
 
   const onConfirmTags = useCallback(async (it: CardItem) => {
     try {
@@ -276,55 +280,90 @@ export default function VideosPage() {
     }
   }, [reload])
 
-  async function doDelete() {
-    if (!deleteItems.length || deleting) return
-    const removed = new Set<string>()
-    const failed = new Map<string, string>()
-    setDeleting(true)
-    try {
-      for (const c of deleteItems) {
-        if (removed.has(c.key) || failed.has(c.key)) continue
-        const url = c.kind === 'local' ? `/api/videos/${c.id}` : `/api/works/${c.id}?kind=${c.type === 'work' ? 'work' : 'post'}`
-        try {
-          await apiJson(url, { method: 'DELETE' })
-          removed.add(c.key)
-        } catch (e) {
-          failed.set(c.key, (e as Error).message)
-        }
-      }
+  // 恢复请求只保留当前身份及操作编号。失联或刷新后只读回执，不自动重发。
+  const receiptsKey = 'echo:library:restore:' + currentCreatorId
+  const [pending, setPending] = useState<Record<string, string>>({})
+  useEffect(() => {
+    try { setPending(JSON.parse(sessionStorage.getItem(receiptsKey) || '{}')) } catch { setPending({}) }
+    setActionErrors({})
+  }, [receiptsKey])
 
-      if (removed.size) {
-        await qc.cancelQueries({ queryKey: ['library'] })
-        // 同一张卡可能已在多个筛选结果中加载，回源前先移除成功项。
-        qc.setQueriesData<InfiniteData<LibraryPage>>({ queryKey: ['library'] }, (old) => {
-          if (!old) return old
-          const count = old.pages.reduce((n, p) => n + p.items.filter((it) => removed.has(it.key)).length, 0)
-          if (!count) return old
-          return {
-            ...old,
-            pages: old.pages.map((page) => ({
-              ...page,
-              items: page.items.filter((it) => !removed.has(it.key)),
-              total: Math.max(0, page.total - count),
-              filtered_total: Math.max(0, page.filtered_total - count)
-            }))
+  const track = useCallback((key: string, id?: string) => {
+    let next: Record<string, string> = {}
+    try { next = JSON.parse(sessionStorage.getItem(receiptsKey) || '{}') } catch { /* 内存兜底 */ }
+    if (id) next[key] = id
+    else delete next[key]
+    try { sessionStorage.setItem(receiptsKey, JSON.stringify(next)) } catch { /* 仅本页核对 */ }
+    setPending(next)
+  }, [receiptsKey])
+
+  useEffect(() => {
+    if (changing || !Object.keys(pending).length) return
+    let stopped = false
+    async function check() {
+      for (const [key, id] of Object.entries(pending)) {
+        try {
+          const r = await apiJson<{ state: string; result_ref?: { ok: boolean; changed: boolean } }>('/api/operations/' + id)
+          if (stopped) return
+          if (r.state === 'completed' && r.result_ref?.ok) {
+            track(key)
+            const remaining = new Set([...selected].filter(k => k !== key))
+            setSelected(remaining)
+            if (!remaining.size) setSelectMode(false)
+            toast.success(r.result_ref.changed ? '已恢复素材' : '素材已是正常')
+            await updateVisibility(qc, new Set([key]), true, owner)
+          } else if (r.state === 'failed') {
+            track(key)
+            setActionErrors(prev => ({ ...prev, [key]: '恢复失败，请刷新后重试' }))
           }
-        })
-        refreshCreatorData(qc)
+        } catch { /* 无法核对时保留原编号 */ }
       }
+    }
+    void check()
+    const timer = setInterval(check, 5000)
+    return () => { stopped = true; clearInterval(timer) }
+  }, [changing, pending, qc, track, owner, selected])
+
+  async function confirmVisibility() {
+    if (!actionItems.length || changing) return
+    const success = new Set<string>()
+    const failed = new Map<string, string>()
+    let unchanged = 0
+    let unknown = 0
+    setProcessed(0)
+    try {
+      for (const [key, c] of new Map(actionItems.map(it => [it.key, it]))) {
+        const id = randomUuid()
+        if (restoring) track(key, id)
+        try {
+          if (!await changeVisibility(c, id)) unchanged++
+          success.add(key)
+          if (restoring) track(key)
+        } catch (e) {
+          const error = e as Error & { status?: number }
+          if (restoring && (e instanceof TypeError || !error.status || error.status >= 500)) unknown++
+          else {
+            if (restoring) track(key)
+            failed.set(key, error.message)
+          }
+        }
+        setProcessed(success.size + failed.size + unknown)
+      }
+      await updateVisibility(qc, success, restoring, owner)
       if (selectMode) {
-        setSelected(new Set(failed.keys()))
-        setSelectMode(failed.size > 0)
+        const remaining = new Set([...selected].filter(k => !success.has(k)))
+        setSelected(remaining)
+        setSelectMode(remaining.size > 0)
       }
-      setDeleteItems([])
-      if (failed.size) {
-        const summary = selectMode ? `已隐藏 ${removed.size} 项，失败 ${failed.size} 项。` : ''
-        toast.error(summary + [...new Set(failed.values())].join('。'))
-      } else {
-        toast.success(selectMode ? `已隐藏 ${removed.size} 项` : '已从素材库隐藏')
-      }
+      setActionErrors(Object.fromEntries(failed))
+      setActionItems([])
+      const summary = restoring
+        ? `已恢复 ${success.size - unchanged} 项，已是正常 ${unchanged} 项，失败 ${failed.size} 项，待核对 ${unknown} 项`
+        : `已隐藏 ${success.size} 项，失败 ${failed.size} 项`
+      if (failed.size || unknown) toast.warning([summary, ...new Set(failed.values())].join('。'))
+      else toast.success(restoring ? summary : selectMode ? `已隐藏 ${success.size} 项` : '已从素材库隐藏')
     } finally {
-      setDeleting(false)
+      setProcessed(null)
     }
   }
 
@@ -412,14 +451,21 @@ export default function VideosPage() {
   }, [])
 
   // 换筛选/查询 = 新的结果集 → 回到顶部（其它情况保持滚动位置）
-  const prevAppliedRef = useRef(applied)
+  const prevAppliedRef = useRef({ applied, owner })
   useEffect(() => {
-    if (prevAppliedRef.current === applied) return
-    prevAppliedRef.current = applied
+    if (prevAppliedRef.current.applied === applied && prevAppliedRef.current.owner === owner) return
+    prevAppliedRef.current = { applied, owner }
+    setActionItems([])
     setSelected(new Set())
     savedScroll = { top: null, count: 0 }
     document.querySelector('main')?.scrollTo({ top: 0 })
-  }, [applied])
+  }, [applied, owner])
+
+  function applyFilters(next: Filters) {
+    // 相同身份切换条件时留住当前画面。曾经翻过页的目标条件也要从第一页重新查询。
+    qc.removeQueries({ queryKey: ['library', next.creatorId || currentCreatorId, next], type: 'inactive', exact: true })
+    setApplied({ ...next })
+  }
 
   const toggleSel = useCallback((it: CardItem) => {
     setSelected((prev) => {
@@ -431,7 +477,11 @@ export default function VideosPage() {
   }, [])
 
   const selectedCards = cards.filter((c) => selected.has(c.key))
-  const cloudCount = selectedCards.filter((c) => c.kind === 'cloud').length
+  const normal = selectedCards.filter(c => !isDeleted(c))
+  const recoverable = selectedCards.filter(c => isDeleted(c) && c.restore_version && !pending[c.key])
+  const hasDeleted = normal.length !== selectedCards.length
+  const blocked = !!batchBusy || changing || libQ.isPlaceholderData
+  const cloudCount = normal.filter((c) => c.kind === 'cloud').length
 
   async function batch(action: 'merge' | 'sync') {
     setBatchBusy(action)
@@ -446,21 +496,25 @@ export default function VideosPage() {
         if (!items.length) return
         const started = items.map(c => c.key)
         begin(started)
-        let rows: BatchRow[] | undefined
+        const rows: BatchRow[] = []
         let failed: string[] = []
         try {
-          const res = await apiJson<{items: BatchRow[]}>('/api/platform/posts/sync-batch', {
-            method: 'POST', body: JSON.stringify({ items })
-          })
-          rows = res?.items
+          for (let i = 0; i < items.length; i += 20) {
+            const group = items.slice(i, i + 20)
+            const res = await submit(group.map(item => item.key), headers =>
+              apiJson<{ items: BatchRow[] }>('/api/platform/posts/sync-batch', {
+                method: 'POST', headers, body: JSON.stringify({ items: group })
+              }))
+            if (Array.isArray(res?.items)) rows.push(...res.items)
+          }
         } finally {
           failed = settleBatch(started, rows, { claim, finish, hasTask })
           void refreshActive()
           if (failed.length) {
             setSelected(new Set(failed))
-            if (rows) toast.warning(`有 ${failed.length} 项未完成，请核对后重试`)
+            if (rows.length) toast.warning(`有 ${failed.length} 项未完成，请核对后重试`)
           }
-          if (rows) reload()
+          if (rows.length) reload()
         }
         if (!failed.length) { setSelectMode(false); setSelected(new Set()) }
         return
@@ -506,7 +560,8 @@ export default function VideosPage() {
 
   // ---------- 渲染 ----------
   const creatorOptions = creatorsQ.data ?? []
-  const loading = libQ.isLoading // 首次加载才铺骨架；切筛选靠 keepPreviousData 留住旧列表
+  const loadError = currentQ.error || libQ.error
+  const loading = currentQ.isLoading || libQ.isLoading // 首次加载才铺骨架；切筛选靠 keepPreviousData 留住旧列表
   const refreshing = libQ.isFetching && !libQ.isFetchingNextPage && !loading
 
   return (
@@ -568,6 +623,17 @@ export default function VideosPage() {
             <SelectItem value="published">已发布</SelectItem>
           </SelectContent>
         </Select>
+        <Select value={filters.deletion} onValueChange={(v: Filters['deletion']) => setFilters({ ...filters, deletion: v })}>
+          <SelectTrigger aria-label="删除状态" className="h-9 w-full gap-1 whitespace-nowrap md:w-36">
+            <span aria-hidden="true" className="text-xs text-muted-foreground">删除状态</span>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">全部</SelectItem>
+            <SelectItem value="normal">正常</SelectItem>
+            <SelectItem value="deleted">删除</SelectItem>
+          </SelectContent>
+        </Select>
         <Select value={filters.video || 'all'} onValueChange={(v) => setFilters({ ...filters, video: v === 'all' ? '' : v })}>
           <SelectTrigger className="h-9 w-full md:w-28">
             <SelectValue placeholder="有无视频">
@@ -581,7 +647,7 @@ export default function VideosPage() {
           </SelectContent>
         </Select>
         <Select value={filters.ad || 'all'} onValueChange={(v) => setFilters({ ...filters, ad: v === 'all' ? '' : v })}>
-          <SelectTrigger className="h-9 w-full md:w-28">
+          <SelectTrigger className="h-9 w-full max-md:col-span-2 md:w-28">
             <SelectValue placeholder="是否广告">
               <FilterValue active={!!filters.ad} name="是否广告" label={filters.ad === 'ad' ? '仅广告' : '非广告'} />
             </SelectValue>
@@ -597,27 +663,29 @@ export default function VideosPage() {
           onChange={(e) => setFilters({ ...filters, kw: e.target.value })}
           placeholder="搜索标题…"
           className="h-9 w-full max-md:col-span-2 md:w-36"
-          onKeyDown={(e) => e.key === 'Enter' && setApplied({ ...filters })}
+          onKeyDown={(e) => e.key === 'Enter' && applyFilters(filters)}
         />
         <MultiSelect options={allTags} value={filters.tags} onChange={(v) => setFilters({ ...filters, tags: v })} placeholder="标签" className="w-full max-md:col-span-2 md:w-32" />
-        <Input
-          type="number"
-          min={0}
-          value={filters.likesMin ?? ''}
-          onChange={(e) => setFilters({ ...filters, likesMin: e.target.value === '' ? null : Number(e.target.value) })}
-          placeholder="≥ 点赞"
-          className="h-9 w-full md:w-24"
-        />
-        <Input
-          type="number"
-          min={0}
-          value={filters.likesMax ?? ''}
-          onChange={(e) => setFilters({ ...filters, likesMax: e.target.value === '' ? null : Number(e.target.value) })}
-          placeholder="≤ 点赞"
-          className="h-9 w-full md:w-24"
-        />
-        <Button size="sm" className="max-md:w-full" onClick={() => setApplied({ ...filters })}>查询</Button>
-        <Button variant="outline" size="sm" className="max-md:w-full" onClick={autoMergeAll}>
+        <div className="grid grid-cols-2 gap-2 max-md:col-span-2">
+          <Input
+            type="number"
+            min={0}
+            value={filters.likesMin ?? ''}
+            onChange={(e) => setFilters({ ...filters, likesMin: e.target.value === '' ? null : Number(e.target.value) })}
+            placeholder="≥ 点赞"
+            className="h-9 w-full md:w-24 [appearance:textfield] [&::-webkit-inner-spin-button]:m-0 [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:m-0 [&::-webkit-outer-spin-button]:appearance-none"
+          />
+          <Input
+            type="number"
+            min={0}
+            value={filters.likesMax ?? ''}
+            onChange={(e) => setFilters({ ...filters, likesMax: e.target.value === '' ? null : Number(e.target.value) })}
+            placeholder="≤ 点赞"
+            className="h-9 w-full md:w-24 [appearance:textfield] [&::-webkit-inner-spin-button]:m-0 [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:m-0 [&::-webkit-outer-spin-button]:appearance-none"
+          />
+        </div>
+        <Button size="sm" className="max-md:w-full" onClick={() => applyFilters(filters)}>查询</Button>
+        <Button variant="outline" size="sm" className="max-md:w-full" disabled={applied.deletion === 'deleted' || hasDeleted || blocked} onClick={autoMergeAll}>
           <Merge className="h-3.5 w-3.5" /> 自动合并
         </Button>
       </motion.div>
@@ -635,19 +703,25 @@ export default function VideosPage() {
             className="flex flex-wrap items-center gap-2 rounded-lg border border-accent/40 bg-accent-soft px-3 py-1.5"
           >
             <span className="text-xs text-muted-foreground">已选 {selectedCards.length} 项</span>
-            <Button size="sm" disabled={!!batchBusy || cloudCount < 2} onClick={() => batch('merge')}>
+            {applied.deletion === 'all' && <span className="text-xs">正常 {normal.length} · 可恢复 {recoverable.length}</span>}
+            <Button size="sm" disabled={blocked || hasDeleted || cloudCount < 2} onClick={() => batch('merge')}>
               {batchBusy === 'merge' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Layers className="h-3.5 w-3.5" />}
               合并所选
             </Button>
-            <Button variant="secondary" size="sm" disabled={!!batchBusy || !selectedCards.length} onClick={() => batch('sync')}>
+            <Button variant="secondary" size="sm" disabled={blocked || hasDeleted || !selectedCards.length} onClick={() => batch('sync')}>
               {batchBusy === 'sync' ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
               同步所选
             </Button>
-            <Button variant="destructive" size="sm" disabled={!!batchBusy || !selectedCards.length} onClick={() => setDeleteItems(selectedCards)}>
-              {deleting ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+            <Button variant="destructive" size="sm" disabled={blocked || !normal.length} onClick={() => setActionItems(normal)}>
+              {changing && !restoring ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
               删除所选
             </Button>
-            <Button variant="ghost" size="sm" disabled={!!batchBusy} onClick={() => { setSelectMode(false); setSelected(new Set()) }}>
+            {applied.deletion !== 'normal' && (
+              <Button size="sm" disabled={blocked || !recoverable.length} onClick={() => setActionItems(recoverable)}>
+                <RotateCcw className="h-3.5 w-3.5" /> 恢复所选（{recoverable.length}）
+              </Button>
+            )}
+            <Button variant="ghost" size="sm" disabled={blocked} onClick={() => { setSelectMode(false); setSelected(new Set()) }}>
               <X className="h-3.5 w-3.5" /> 取消
             </Button>
           </motion.div>
@@ -669,11 +743,15 @@ export default function VideosPage() {
         </AnimatePresence>
       </div>
 
-      {libQ.isError && (
+      {loadError && (
         <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
-          {libQ.error.message}
-          <Button size="sm" variant="outline" onClick={() => libQ.refetch()}>重试</Button>
+          {loadError.message}
+          <Button size="sm" variant="outline" onClick={() => currentQ.isError ? currentQ.refetch() : libQ.refetch()}>重试</Button>
         </div>
+      )}
+
+      {Object.keys(pending).length > 0 && !changing && (
+        <p role="status" className="text-sm text-muted-foreground">正在核对 {Object.keys(pending).length} 项恢复结果…</p>
       )}
 
       {/* 卡片墙 */}
@@ -698,7 +776,7 @@ export default function VideosPage() {
           ))}
         </div>
       ) : (
-        <div className="flex items-start gap-3">
+        <div key={owner} inert={libQ.isPlaceholderData || changing} className="flex items-start gap-3">
           {cardColumns.map((col, ci) => (
             <div key={ci} className="relative flex min-w-0 flex-1 flex-col gap-3">
               <AnimatePresence mode="popLayout">
@@ -713,14 +791,17 @@ export default function VideosPage() {
                       replace={replaced}
                       selectMode={selectMode}
                       selected={selected.has(it.key)}
-                      task={tasks[it.key]}
+                      task={isDeleted(it) ? undefined : tasks[it.key]}
+                      actionError={actionErrors[it.key]}
+                      checking={!!pending[it.key]}
                       busy={!!busy[it.key]}
                       onOpen={openItem}
                       onToggle={toggleSel}
                       onPlay={onPlay}
                       onSync={onSyncCb}
+                      onCheck={checkTask}
                       onConfirmTags={onConfirmTags}
-                      onDelete={onDeleteCb}
+                      onDelete={onVisibility}
                       onSplit={onSplitCb}
                     />
                   )
@@ -731,14 +812,14 @@ export default function VideosPage() {
         </div>
       )}
 
-      {!loading && !filtered.length && !libQ.isError && !(refreshing && libQ.hasNextPage) && (
+      {!loading && !filtered.length && !loadError && !(refreshing && libQ.hasNextPage) && (
         <motion.div initial={{ opacity: 0.85 }} animate={{ opacity: 1 }} className="flex h-48 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border text-sm text-muted-foreground">
-          {total ? '没有匹配的素材' : '暂无素材，可上传视频或去「博主管理」同步'}
-          {total > 0 && (
+          {total ? '没有匹配的素材，请调整筛选条件' : applied.deletion === 'deleted' ? '暂无已删除素材' : '暂无素材，可上传视频或去「博主管理」同步'}
+          {(total > 0 || applied.deletion !== 'normal') && (
             <Button size="sm" variant="outline" onClick={() => {
               const cleared = { ...DEFAULT_FILTERS, creatorId: applied.creatorId }
               setFilters(cleared)
-              setApplied(cleared)
+              applyFilters(cleared)
             }}>清除筛选</Button>
           )}
         </motion.div>
@@ -777,14 +858,20 @@ export default function VideosPage() {
         onOpenChange={(v) => !v && setPlayer(null)}
       />
       <ConfirmDialog
-        open={deleteItems.length > 0}
-        onOpenChange={(v) => !v && !deleting && setDeleteItems([])}
-        title={selectMode ? `删除选中的 ${deleteItems.length} 张素材卡？` : '删除这张素材卡？'}
-        description="仅从素材库隐藏，视频、封面、文案和历史数据都会保留。"
-        confirmText={deleting ? '删除中…' : '删除'}
-        destructive
-        loading={deleting}
-        onConfirm={doDelete}
+        open={actionItems.length > 0}
+        onOpenChange={(v) => !v && !changing && setActionItems([])}
+        title={restoring
+          ? selectMode ? `恢复选中的 ${actionItems.length} 张素材卡？` : `恢复「${actionItems[0].title}」？`
+          : selectMode ? `删除选中的 ${actionItems.length} 张素材卡？` : '删除这张素材卡？'}
+        description={restoring
+          ? `恢复${[...new Set(actionItems.flatMap(c => c.deleted_platforms || []))].map(p => platformName(p)).join('、') || '本地'}素材，保留原有文件与文案。`
+          : '仅从素材库隐藏，视频、封面、文案和历史数据都会保留。'}
+        confirmText={changing
+          ? (restoring ? '恢复中…' : '删除中…') + (actionItems.length > 1 ? ` ${processed}/${actionItems.length}` : '')
+          : restoring ? '确认恢复' : '删除'}
+        destructive={!restoring}
+        loading={changing}
+        onConfirm={confirmVisibility}
       />
       <ConfirmDialog
         open={splitItem !== null}
@@ -808,7 +895,7 @@ export default function VideosPage() {
         ) : (
           <span />
         )}
-        <Badge variant="secondary" className="tnum">{filtered.length} / {cards.length}</Badge>
+        <Badge variant="secondary" className="tnum">{filtered.length} / {filteredTotal}</Badge>
       </div>
     </motion.div>
   )

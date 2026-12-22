@@ -7,6 +7,7 @@
 ## 索引
 | 编号 | 日期 | 摘要 | 状态 | 排期 | 关联 |
 |------|------|------|------|------|------|
+| R-291 | 2026-12-23 | 博主管理和素材库同步补齐视频与本地封面，跨身份复用公开视频和原始转写。素材库按删除状态筛选、单条和批量恢复，去掉点赞输入框箭头 | ✅ 已完成 | M292 | [需求](R-291-sync-video-download.md) · [开发设计](../development-design/R-291-sync-video-download.md) |
 | R-290 | 2026-12-22 | 脚本工作台将质量检查移至「AI思考」最后，按所选创作记录展示报告和修改建议 | 已完成 | M291 | [需求](R-290-draft-thinking-quality.md) · [开发设计](../development-design/R-290-draft-thinking-quality.md) |
 | R-289 | 2026-12-22 | 脚本工作台抽屉「AI思考」依次展示创作依据、联网搜索和 AI 创作过程 | 已完成 | M290 | [需求](R-289-draft-ai-thinking.md) · [开发设计](../development-design/R-289-draft-ai-thinking.md) |
 | R-288 | 2026-12-22 | 全站 100 倍提速与缺陷修复，隔离真实数据，逐字段核对新旧结果，防止多窗口覆盖和重复扣费 | 实施中，性能未达标 | M289 | [实测](../docs/R-288-verification.md) · [需求](R-288-performance-and-idempotency.md) · [开发设计](../development-design/R-288-performance-and-idempotency.md) |

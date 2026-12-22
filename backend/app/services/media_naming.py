@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import shutil
@@ -22,10 +23,32 @@ def unique_path(directory: Path, stem: str, ext: str) -> Path:
     ext = ext if ext.startswith(".") else f".{ext}"
     target = directory / f"{stem}{ext}"
     index = 2
-    while target.exists():
+    while os.path.lexists(target):
         target = directory / f"{stem}-{index}{ext}"
         index += 1
     return target
+
+
+def publish_file(source: Path, directory: Path, stem: str, ext: str) -> Path:
+    """同卷独占发布。仅在明确不支持硬链接时退回独立副本。"""
+    while True:
+        dest = unique_path(directory, stem, ext)
+        try:
+            try:
+                os.link(source, dest, follow_symlinks=False)
+            except OSError as exc:
+                if exc.errno not in (errno.EXDEV, errno.ENOTSUP, errno.ENOSYS):
+                    raise
+                with source.open("rb") as src, dest.open("xb") as copy:
+                    try:
+                        shutil.copyfileobj(src, copy)
+                        copy.flush()
+                    except Exception:
+                        dest.unlink(missing_ok=True)
+                        raise
+            return dest
+        except FileExistsError:
+            continue
 
 
 def store_upload(source: BinaryIO, directory: Path, stem: str, ext: str) -> Path:
@@ -33,13 +56,7 @@ def store_upload(source: BinaryIO, directory: Path, stem: str, ext: str) -> Path
     with NamedTemporaryFile(dir=directory) as temp:
         shutil.copyfileobj(source, temp)
         temp.flush()
-        while True:
-            dest = unique_path(directory, stem, ext)
-            try:
-                os.link(temp.name, dest)
-                return dest
-            except FileExistsError:
-                continue
+        return publish_file(Path(temp.name), directory, stem, ext)
 
 
 def rename_to(path: Path, new_stem: str) -> str:
@@ -47,8 +64,8 @@ def rename_to(path: Path, new_stem: str) -> str:
     if not path.exists():
         return path.name
     ext = path.suffix or ""
-    dest = unique_path(path.parent, new_stem, ext)
-    path.replace(dest)
+    dest = publish_file(path, path.parent, new_stem, ext)
+    path.unlink()
     return dest.name
 
 

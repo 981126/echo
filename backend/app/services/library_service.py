@@ -14,18 +14,25 @@ R-179 把这段口径从 `frontend_v2/src/pages/videos/types.ts` 的 `buildCards
 
 from __future__ import annotations
 
+from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field
 
+from fastapi import HTTPException
+from sqlalchemy import and_, case, cast, func, or_, tuple_
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import Session, load_only
+from sqlalchemy.orm import Session, aliased, load_only
 
-from ..models.platform import CreatorAccount, PlatformPost
+from ..config import get_settings
+from ..models.platform import Creator, CreatorAccount, PlatformPost
 from ..models.video import Video
 from ..models.work import Work
-from .creator_service import current_creator_id
+from .creator_service import current_creator_id, visible_creators
+from .local_covers import can_retry_video, cover_fields, has_video_file
+from .operations import digest_input
 from .text_tags import extract_hashtags, strip_hashtags
-from .video_query import display_posts, library_posts, visible_videos_query
+from .video_query import Deletion, display_posts, library_posts, post_bindings_match_creator, visible_videos_query
 from .works_service import _LIST_WORK_FIELDS, cached_cards, cards_version, latest_stats_map, stat_field_states
 
 # R-226：卡片标签与标题的固定顺序（抖音→小红书→B站，其余排最后）
@@ -40,6 +47,8 @@ _CLOUD_POST_FIELDS = load_only(
     PlatformPost.id,
     PlatformPost.account_id,
     PlatformPost.platform,
+    PlatformPost.platform_post_id,
+    PlatformPost.library_hidden_at,
     PlatformPost.title,
     PlatformPost.desc,
     PlatformPost.tags,
@@ -47,6 +56,8 @@ _CLOUD_POST_FIELDS = load_only(
     PlatformPost.ad_price,
     PlatformPost.cover_url,
     PlatformPost.cover_path,
+    PlatformPost.cover_source_key,
+    PlatformPost.video_url,
     PlatformPost.publish_time,
     PlatformPost.local_video_id,
     PlatformPost.work_id,
@@ -54,6 +65,10 @@ _CLOUD_POST_FIELDS = load_only(
 _BOUND_VIDEO_FIELDS = load_only(
     Video.id,
     Video.filename,
+    Video.creator_id,
+    Video.cover_path,
+    Video.work_id,
+    Video.platform_post_id,
     Video.main_topics,
     Video.tags,
     Video.is_ad,
@@ -89,9 +104,28 @@ class CardFilters:
     likes_max: int | None = None
 
 
-def has_real_file(filename: str | None) -> bool:
-    """占位稿（`__cloud__` 前缀）不算有视频文件——与前端 `hasRealFile` 同语义。"""
-    return bool(filename) and not str(filename).startswith("__cloud__")
+def _restore_version(creator_id: int | None, key: str, rows: list[Video] | list[PlatformPost]) -> str:
+    """分开记录绑定和隐藏时间。原卡已恢复时仍须核对成员，避免把停用或改绑误报为成功。"""
+    bindings = [
+        (r.id, r.work_id, r.platform_post_id, r.account_id, r.platform, r.local_video_id)
+        if isinstance(r, PlatformPost) else (r.id, r.work_id, r.platform_post_id)
+        for r in rows
+    ]
+    hidden = [(r.id, r.library_hidden_at.isoformat() if r.library_hidden_at else None) for r in rows]
+    return digest_input([creator_id, key, sorted(bindings)])[:32] + digest_input(sorted(hidden))[:32]
+
+
+def _covers(video: Video | None, posts: list[PlatformPost], mirrors: set[str]) -> dict:
+    fields = cover_fields(video, posts, mirrored=bool(video and video.cover_path in mirrors))
+    fields["cover_url"] = fields["cover_url"] or ""
+    return fields
+
+
+def _mirrors(db: Session, videos: list[Video]) -> set[str]:
+    names = {v.cover_path for v in videos if v.cover_path}
+    if not names:
+        return set()
+    return {name for name, in db.query(PlatformPost.cover_path).filter(PlatformPost.cover_path.in_(names))}
 
 
 def _date_of(value) -> str:
@@ -111,22 +145,27 @@ def _json_list(value) -> list[str]:
     return [str(x) for x in data if x] if isinstance(data, list) else []
 
 
-def _local_cards(videos: list[Video], linked: set[int]) -> list[dict]:
+def _local_cards(videos: list[Video], linked: set[int], mirrors: set[str]) -> list[dict]:
     out: list[dict] = []
     for v in videos:
         if v.id in linked:
             continue
         tags: list[str] = []
         _merge_tags(tags, set(), _json_list(v.main_topics) + _json_list(v.tags))
+        key = f"v{v.id}"
+        deleted = v.library_hidden_at is not None
         out.append(
             {
-                "key": f"v{v.id}",
+                "key": key,
+                "deletion_state": "deleted" if deleted else "normal",
+                "deleted_platforms": [],
+                "restore_version": _restore_version(v.creator_id, key, [v]) if deleted else None,
                 "kind": "local",
                 "id": v.id,
                 "type": None,
                 "creator_id": v.creator_id,
                 "title": strip_hashtags(v.title or "") or v.filename or "",
-                "cover_url": v.cover_url or "",
+                **_covers(v, [], mirrors),
                 "platforms": sorted(set(_json_list(v.platforms))),
                 "tags": tags,
                 "status": v.status or "",
@@ -135,7 +174,8 @@ def _local_cards(videos: list[Video], linked: set[int]) -> list[dict]:
                 "merged": 0,
                 "cloudPosts": [],
                 "local_video_id": None,
-                "hasVideo": has_real_file(v.filename),
+                "hasVideo": has_video_file(v.filename),
+                "can_retry_video": False,
                 "filename": v.filename,
                 "tags_confirmed": bool(v.tags_confirmed),
                 "date": _date_of(v.published_at or v.planned_publish_at or v.created_at),
@@ -189,11 +229,69 @@ def _slim_post(p: PlatformPost, stat) -> dict:
     }
 
 
-def _cloud_cards(db: Session, creator_id: int) -> tuple[list[dict], set[int]]:
-    """云端作品 → 卡片；同时返回被绑定的本地素材 id（本地卡片要剔除它们）。"""
-    q = library_posts(db, creator_id, for_display=True).options(_CLOUD_POST_FIELDS)
-    posts = display_posts(q.order_by(PlatformPost.publish_time.desc().nullslast(), PlatformPost.id.desc()))
+def _bound_videos(
+    db: Session, posts: list[PlatformPost], owners: dict[int, int],
+) -> tuple[dict[int, list[Video]], dict[int, list[PlatformPost]], set[str]]:
+    """批量处理双向及历史单向绑定。外部编号可能在不同博主下重复，不能仅凭编号串用本地稿。"""
+    direct: dict[int, list[PlatformPost]] = defaultdict(list)
+    works: dict[int, list[PlatformPost]] = defaultdict(list)
+    external: dict[tuple[int, str], list[PlatformPost]] = defaultdict(list)
+    for post in posts:
+        if post.local_video_id:
+            direct[post.local_video_id].append(post)
+        if post.work_id:
+            works[post.work_id].append(post)
+        if post.platform_post_id and post.account_id in owners:
+            external[owners[post.account_id], f"{post.platform}:{post.platform_post_id}"].append(post)
+    videos = db.query(Video).options(_BOUND_VIDEO_FIELDS).filter(
+        Video.library_hidden_at.is_(None),
+        or_(Video.id.in_(direct.keys()), Video.work_id.in_(works.keys()),
+            tuple_(Video.creator_id, Video.platform_post_id).in_(external.keys())),
+    ).all() if posts else []
+    by_post: dict[int, list[Video]] = defaultdict(list)
+    by_video: dict[int, list[PlatformPost]] = defaultdict(list)
+    for video in videos:
+        linked = direct.get(video.id, []) + works.get(video.work_id or 0, [])
+        # 与 bound_platform_posts 一致。外部编号仅补全唯一未绑定、同平台又没有直接关联的旧帖。
+        fallback = external.get((video.creator_id or 0, video.platform_post_id), [])
+        if (len(fallback) == 1 and not fallback[0].local_video_id
+                and not any(p.platform == fallback[0].platform for p in linked)):
+            linked.append(fallback[0])
+        for post in set(linked):
+            if video.creator_id is None or owners.get(post.account_id) == video.creator_id:
+                by_post[post.id].append(video)
+                by_video[video.id].append(post)
+    return by_post, by_video, _mirrors(db, videos)
 
+
+def _image_only_ids(db: Session, ids: list[int]) -> set[int]:
+    """只回传明确图文的编号。旧 PG 无安全 JSON 校验时保留任务侧判断。"""
+    if not ids or (db.get_bind().dialect.server_version_info or ()) < (16,):
+        return set()
+    source = aliased(PlatformPost)
+    data = case((func.pg_input_is_valid(source.raw, "jsonb"), cast(source.raw, JSONB)))
+    # 与 media_ensure._image_only 一致，不能按缺播放地址猜测图文。
+    empty = ("", "[]", "{}", "false", "0")
+    images = func.coalesce(data["images"].astext, "")
+    video = func.coalesce(data["video"].astext, "")
+    video_info = func.coalesce(data["video_info_v2"].astext, "")
+    return {pid for pid, in db.query(source.id).filter(source.id.in_(ids), or_(
+        and_(source.platform == "douyin", source.raw.contains('"images"'), images.notin_(empty), video.in_(empty)),
+        and_(source.platform == "xiaohongshu", data["type"].astext.in_(("normal", "image")), video_info.in_(empty)),
+    ))}
+
+
+def _cloud_cards(db: Session, creator_id: int, deletion: Deletion = "normal") -> tuple[list[dict], set[int]]:
+    """云端作品 → 卡片；同时返回被绑定的本地素材 id（本地卡片要剔除它们）。"""
+    q = library_posts(db, creator_id, for_display=True, include_hidden=deletion != "normal").options(_CLOUD_POST_FIELDS)
+    masked: set[int] = set()
+    visible = display_posts(q.order_by(PlatformPost.publish_time.desc().nullslast(), PlatformPost.id.desc()), masked=masked)
+    posts = [p for p in visible if p.library_hidden_at] if deletion == "deleted" else visible
+
+    complete: dict[int, list[PlatformPost]] = defaultdict(list)
+    for p in visible:
+        if p.work_id:
+            complete[p.work_id].append(p)
     work_map: dict[int, list[PlatformPost]] = {}
     singles: list[PlatformPost] = []
     for p in posts:
@@ -209,15 +307,16 @@ def _cloud_cards(db: Session, creator_id: int) -> tuple[list[dict], set[int]]:
     )
     owners = {
         aid: cid for aid, cid in db.query(CreatorAccount.id, CreatorAccount.creator_id)
-        .filter(CreatorAccount.id.in_({p.account_id for p in singles}))
-    } if singles else {}
+        .filter(CreatorAccount.id.in_({p.account_id for p in visible}))
+    } if visible else {}
     stat_map = latest_stats_map(db, [p.id for p in posts])
     linked = {p.local_video_id for p in posts if p.local_video_id}
-    bound_videos = (
-        {v.id: v for v in db.query(Video).options(_BOUND_VIDEO_FIELDS).filter(Video.id.in_(linked)).all()}
-        if linked
-        else {}
-    )
+    by_post, by_video, mirrors = _bound_videos(db, posts, owners)
+    videos = {v for values in by_post.values() for v in values}
+    available = {v.id for v in videos if has_video_file(v.filename)}
+    images = _image_only_ids(db, [
+        p.id for p in posts if not p.library_hidden_at and not any(v.id in available for v in by_post.get(p.id, []))
+    ])
 
     groups: list[tuple[str, int, list[PlatformPost], int | None, str]] = []
     for wid, members in work_map.items():
@@ -225,14 +324,24 @@ def _cloud_cards(db: Session, creator_id: int) -> tuple[list[dict], set[int]]:
         if work is None:
             continue
         members.sort(key=lambda m: m.platform)
-        groups.append(("work", wid, members, work.creator_id, work.title or members[0].title))
+        owner = work.creator_id or owners.get(members[0].account_id)
+        groups.append(("work", wid, members, owner, work.title or members[0].title))
     for p in singles:
         groups.append(("post", p.id, [p], owners.get(p.account_id), p.title))
 
     out: list[dict] = []
     for kind, gid, members, owner_id, title in groups:
-        any_local = next((m.local_video_id for m in members if m.local_video_id), None)
-        bound = bound_videos.get(any_local) if any_local else None
+        key = ("w" if kind == "work" else "p") + str(gid)
+        deleted = [m for m in members if m.library_hidden_at]
+        state = "normal" if not deleted else "deleted" if len(deleted) == len(members) else "partial"
+        group = complete[gid] if kind == "work" else members
+        valid = owner_id and all(m.id not in masked and owners.get(m.account_id) == owner_id for m in group)
+        version = _restore_version(owner_id, key, group) if deleted and valid else None
+        direct = {m.local_video_id for m in members}
+        candidates = {v for m in members for v in by_post.get(m.id, [])}
+        bound = min(candidates, key=lambda v: (v.id not in available, v.id not in direct, v.id), default=None)
+        has_video = bool(bound and bound.id in available)
+        covers = list(set(members + [p for p in by_video[bound.id] if not p.library_hidden_at])) if bound else members
         # R-226：标签=三平台已存 tags + 标题/简介补提 #话题（覆盖抖音 top15 帖 tags 为空），
         # 再并入绑定本地素材标签；忽略大小写去重，按平台顺序（成员已排序）。
         tags: list[str] = []
@@ -247,7 +356,10 @@ def _cloud_cards(db: Session, creator_id: int) -> tuple[list[dict], set[int]]:
             prices.append(int(bound.ad_price))
         out.append(
             {
-                "key": ("w" if kind == "work" else "p") + str(gid),
+                "key": key,
+                "deletion_state": state,
+                "deleted_platforms": sorted({m.platform for m in deleted}),
+                "restore_version": version,
                 "kind": "cloud",
                 "id": gid,
                 "type": kind,
@@ -255,7 +367,7 @@ def _cloud_cards(db: Session, creator_id: int) -> tuple[list[dict], set[int]]:
                 "title": strip_hashtags(title or "")
                 or strip_hashtags((members[0].desc or "") if members else "")
                 or "（无标题）",
-                "cover_url": next((m.cover_url_local for m in members if m.cover_url_local), "") or "",
+                **_covers(bound, covers, mirrors),
                 "platforms": sorted({m.platform for m in members if m.platform}),
                 "tags": tags,
                 "status": "published",
@@ -263,8 +375,10 @@ def _cloud_cards(db: Session, creator_id: int) -> tuple[list[dict], set[int]]:
                 "ad_price": max(prices) if prices else None,
                 "merged": len(members) if kind == "work" else 0,
                 "cloudPosts": [_slim_post(m, stat_map.get(m.id)) for m in members],
-                "local_video_id": any_local,
-                "hasVideo": has_real_file(bound.filename) if bound is not None else False,
+                "local_video_id": bound.id if bound else None,
+                "hasVideo": has_video,
+                "can_retry_video": bool(valid and not deleted and not has_video
+                                        and can_retry_video([m for m in members if m.id not in images])),
                 "filename": bound.filename if bound is not None else None,
                 "tags_confirmed": None,
                 "date": _date_of(members[0].publish_time) if members else "",
@@ -273,16 +387,26 @@ def _cloud_cards(db: Session, creator_id: int) -> tuple[list[dict], set[int]]:
     return out, linked
 
 
-def _snapshot(db: Session, creator_id: int) -> _Snapshot:
+def _snapshot(db: Session, creator_id: int, deletion: Deletion = "normal") -> _Snapshot:
     # 当前博主可能在另一个窗口切换。只在入口解析一次，未选中时也要沿用该范围。
     cid = creator_id or current_creator_id(db) or 0
+
+    # cards_version 只追踪正常素材。其余范围须读取实时状态及恢复版本。
+    if deletion != "normal":
+        cards = _build_cards(db, cid, deletion)
+        return cards, facets(cards)["tags"]
 
     def build() -> _Snapshot:
         cards = _build_cards(db, cid)
         return cards, facets(cards)["tags"]
 
     try:
-        key = cards_version(db, cid)
+        # 文件增删也可能发生在数据库以外。无需每次翻页扫描所有文件。
+        settings = get_settings()
+        key = cards_version(db, cid) + tuple(
+            path.stat().st_mtime_ns if path.is_dir() else None
+            for path in (settings.videos_dir, settings.covers_dir)
+        )
     except Exception as exc:  # noqa: BLE001 版本失败时回到同范围的无缓存查询
         if isinstance(exc, DBAPIError):
             db.rollback()
@@ -295,17 +419,16 @@ def build_cards(db: Session, creator_id: int = 0) -> list[dict]:
     return deepcopy(_snapshot(db, creator_id)[0])
 
 
-def _build_cards(db: Session, creator_id: int = 0) -> list[dict]:
+def _build_cards(db: Session, creator_id: int = 0, deletion: Deletion = "normal") -> list[dict]:
     """全量构建卡片（缓存未命中时执行）。"""
-    cloud, linked = _cloud_cards(db, creator_id)
+    cloud, linked = _cloud_cards(db, creator_id, deletion)
     videos = (
-        visible_videos_query(db, creator_id, standalone=True, resolve_current=False)
+        visible_videos_query(db, creator_id, standalone=True, resolve_current=False, deletion=deletion)
         .order_by(Video.created_at.desc())
         .all()
     )
-    cards = _local_cards(videos, linked) + cloud
-    # 日期倒序；同日用 kind/id 兜底 → 顺序确定，游标分页才稳定
-    return sorted(cards, key=lambda c: (c["date"], c["kind"], c["id"]), reverse=True)
+    cards = _local_cards(videos, linked, _mirrors(db, videos)) + cloud
+    return sorted(cards, key=_sort_key, reverse=True)
 
 
 def _likes_of(card: dict) -> list[int]:
@@ -355,23 +478,27 @@ def facets(cards: list[dict]) -> dict:
     return {"tags": sorted({t for c in cards for t in (c.get("tags") or []) if t})}
 
 
-def _sort_key(card: dict) -> tuple[str, str, int]:
-    return (str(card.get("date") or ""), str(card.get("kind") or ""), int(card.get("id") or 0))
+_Cursor = tuple[str, str, int] | tuple[str, str, int, str]
+
+
+def _sort_key(card: dict) -> tuple[str, str, int, str]:
+    return (str(card["date"]), str(card["kind"]), int(card["id"]), card.get("key", ""))
 
 
 def page(
     db: Session,
     *,
     creator_id: int = 0,
+    deletion: Deletion = "normal",
     filters: CardFilters | None = None,
-    cursor: tuple[str, str, int] | None = None,
+    cursor: _Cursor | None = None,
     limit: int = 20,
 ) -> dict:
     """一页卡片：`{total, filtered_total, facets, items, next_cursor}`。
 
-    `cursor` 是上一页最后一条的 `(date, kind, id)`：滚动期间后台同步插入新条目也**不会重复/漏条**。
+    同日同号的单帖与合并作品按 key 区分，旧三段游标继续按原规则跳过同号条目。
     """
-    cards, tags = _snapshot(db, creator_id)
+    cards, tags = _snapshot(db, creator_id, deletion)
     filtered = apply_filters(cards, filters) if filters and filters != CardFilters() else cards
     start, end = 0, len(filtered)
     if cursor is not None:
@@ -399,12 +526,12 @@ def _encode_cursor(card: dict) -> str:
     import base64
     import json
 
-    date, kind, cid = _sort_key(card)
-    raw = json.dumps({"d": date, "k": kind, "i": cid}, ensure_ascii=False).encode()
+    date, kind, cid, key = _sort_key(card)
+    raw = json.dumps({"d": date, "k": kind, "i": cid, "key": key}, ensure_ascii=False).encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-def decode_cursor(token: str) -> tuple[str, str, int] | None:
+def decode_cursor(token: str) -> _Cursor | None:
     """坏游标不致命：解不出来就当作从头开始。"""
     import base64
     import json
@@ -414,6 +541,75 @@ def decode_cursor(token: str) -> tuple[str, str, int] | None:
     try:
         pad = "=" * (-len(token) % 4)
         data = json.loads(base64.urlsafe_b64decode(token + pad).decode())
-        return (str(data["d"]), str(data["k"]), int(data["i"]))
+        base = (str(data["d"]), str(data["k"]), int(data["i"]))
+        return (*base, str(data["key"])) if data.get("key") else base
     except Exception:  # noqa: BLE001
         return None
+
+
+def _restore_rows(
+    db: Session, creator_id: int | None, target: dict[str, int], *, lock: bool,
+) -> tuple[str, list[Video] | list[PlatformPost]]:
+    """与列表使用相同的可见成员集合。回执只核对身份和关联，不再修改隐藏状态。"""
+    if creator_id is not None:
+        owner = visible_creators(db).filter(Creator.id == creator_id)
+        if lock:
+            owner = owner.with_for_update(read=True)
+        if owner.first() is None:
+            raise HTTPException(404, "博主不可见")
+    if vid := target.get("video_id"):
+        video = db.get(Video, vid, populate_existing=True, with_for_update=lock)
+        if video is None:
+            raise HTTPException(404, "素材不存在")
+        standalone = visible_videos_query(db, creator_id or 0, standalone=True, resolve_current=False, deletion="all")
+        if video.creator_id != creator_id or not standalone.filter(Video.id == vid).first():
+            raise HTTPException(409, "素材绑定或归属已变化，请刷新后重试")
+        return f"v{vid}", [video]
+
+    query = library_posts(db, for_display=True, include_hidden=True).join(CreatorAccount).filter(
+        CreatorAccount.enabled.is_(True), CreatorAccount.deleted_at.is_(None),
+    )
+    wid = target.get("work_id")
+    if wid:
+        work = db.get(Work, wid, populate_existing=True, with_for_update=lock)
+        if work is None:
+            raise HTTPException(404, "合并作品不存在")
+        if work.creator_id is not None and work.creator_id != creator_id:
+            raise HTTPException(409, "作品归属已变化，请刷新后重试")
+        key = f"w{wid}"
+        query = query.filter(PlatformPost.work_id == wid)
+    else:
+        pid = target["post_id"]
+        key = f"p{pid}"
+        query = query.filter(PlatformPost.id == pid)
+    if lock:
+        query = query.with_for_update()
+    rows = query.populate_existing().order_by(PlatformPost.id).add_columns(
+        CreatorAccount.creator_id, post_bindings_match_creator(),
+    ).all()
+    if not rows:
+        raise HTTPException(404, "云端素材不可见")
+    if any(cid != creator_id or post.work_id != wid or not valid for post, cid, valid in rows):
+        raise HTTPException(409, "作品归属或绑定已变化，请刷新后重试")
+    return key, [post for post, _, _ in rows]
+
+
+def check_restore_receipt(db: Session, ref: dict) -> None:
+    target = {name: ref[name] for name in ("video_id", "post_id", "work_id") if ref.get(name)}
+    try:
+        _restore_rows(db, ref["creator_id"], target, lock=False)
+    except HTTPException as exc:
+        raise HTTPException(404, "素材不可见") from exc
+
+
+def restore_item(db: Session, creator_id: int | None, target: dict[str, int], version: str) -> dict:
+    """一张卡同一事务，只有列表所确认的删除才能撤销。"""
+    key, rows = _restore_rows(db, creator_id, target, lock=True)
+    current = _restore_version(creator_id, key, rows)
+    pending = [r for r in rows if r.library_hidden_at is not None]
+    if current[:32] != version[:32] or (pending and current != version):
+        raise HTTPException(409, "素材成员、绑定或删除状态已变化，请刷新后重试")
+    for row in pending:
+        row.library_hidden_at = None
+    db.commit()
+    return {"ok": True, "creator_id": creator_id, **target, "changed": bool(pending)}

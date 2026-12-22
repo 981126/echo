@@ -28,6 +28,7 @@ from ...core.log import get_logger
 from ...core.timeutil import now as _app_now
 from ..text_tags import extract_hashtags
 from .budget import BudgetExceeded, _charge, release_unsent
+from .details import DETAILS, PUBLIC_PATHS, current_details, detail_key, refresh_details as refresh_details
 from .base import CommentData, PostData, ProfileData  # noqa: E402,F401
 from .readings import PROFILE_FIELDS, count_value, public_stats
 from .link_utils import parse_link, parse_post_id  # noqa: F401  re-export：保持旧导入路径
@@ -387,6 +388,10 @@ def _find_urls_like(obj, needles) -> list[str]:
     return out
 
 
+class IncompletePosts(list[PostData]):
+    """首屏成功但后续页获取失败，保留能确认的作品。"""
+
+
 class TikHubClient:
     """三平台统一客户端。mock 返回确定性数据；real 走 REST（无 key 时抛错）。"""
 
@@ -456,10 +461,37 @@ class TikHubClient:
     def _get(self, path: str, params: dict | None = None) -> dict:
         from ..outbound import paid_call
 
-        return paid_call(
-            "tikhub_get", (path, params), lambda: self._get_once(path, params),
-            rejected=(BudgetExceeded, TikHubError, TikHubBusinessError),
-        )
+        scope = current_details.get()
+        key = detail_key(self.base_url, path, params) if scope and path in PUBLIC_PATHS else ""
+
+        def send() -> dict:
+            return paid_call(
+                "tikhub_get", (path, params), lambda: self._get_once(path, params),
+                rejected=(BudgetExceeded, TikHubError, TikHubBusinessError), shared_key=key,
+            )
+
+        return scope.fetch(key, send) if scope and key else send()
+
+    def post_detail(self, platform: str, post_id: str, *, cached_only: bool = False) -> dict:
+        if self.mode != "real" or platform not in DETAILS:
+            return {}
+        path, param = DETAILS[platform]
+        pid = post_id.removeprefix("aid:") if platform == "bilibili" else post_id
+        params = {param: pid}
+        if cached_only:
+            scope = current_details.get()
+            if not scope or detail_key(self.base_url, path, params) not in scope.results:
+                return {}
+        data = self._get(path, params)
+        if platform == "douyin":
+            detail = (data.get("data") or {}).get("aweme_detail") or {}
+        elif platform == "xiaohongshu":
+            detail = _note_payload(data) or {}
+        else:
+            detail = ((data.get("data") or {}).get("data") or {}).get("View") or {}
+        if str(detail.get(param) or detail.get("id") or pid) != pid:
+            raise TikHubError("平台返回作品编号不符")
+        return detail
 
     def _get_once(self, path: str, params: dict | None = None) -> dict:
         """GET 一个 TikHub 接口，带同路由限速与瞬时故障重试（R-151）。
@@ -937,7 +969,9 @@ class TikHubClient:
                 try:
                     data = self._get("/douyin/app/v3/fetch_user_post_videos", params)
                 except TikHubError:
-                    break  # 单页失败跳过，不让整批失败
+                    if not out:
+                        raise
+                    return IncompletePosts(out)
                 d = data.get("data") or {}
                 aweme_list = d.get("aweme_list") or []
                 for aw in aweme_list:
@@ -974,7 +1008,9 @@ class TikHubClient:
                 try:
                     data = self._get("/xiaohongshu/app_v2/get_user_posted_notes", {"user_id": user_id, "cursor": cursor or ""})
                 except TikHubError:
-                    break
+                    if not out:
+                        raise
+                    return IncompletePosts(out)
                 inner = (((data.get("data") or {}).get("data")) or {})
                 notes = inner.get("notes") or []
                 for n in notes:
@@ -1017,7 +1053,9 @@ class TikHubClient:
                 try:
                     data = self._get("/bilibili/web/fetch_user_post_videos_v2", {"uid": user_id, "pn": page, "ps": 30})
                 except TikHubError:
-                    break
+                    if not out:
+                        raise
+                    return IncompletePosts(out)
                 inner_data = (((data.get("data") or {}).get("data")) or {})
                 vlist = inner_data.get("archives") or []
                 page_info = inner_data.get("page") or {}
@@ -1282,15 +1320,12 @@ class TikHubClient:
         """
         if self.mode != "real":
             return None
-        try:
-            if platform == "douyin":
-                return self._douyin_video_source(post_id, prefer_url)
-            if platform == "xiaohongshu":
-                return self._xiaohongshu_video_source(post_id)
-            if platform == "bilibili":
-                return self._bilibili_video_source(post_id)
-        except TikHubError:
-            return None
+        if platform == "douyin":
+            return self._douyin_video_source(post_id, prefer_url)
+        if platform == "xiaohongshu":
+            return self._xiaohongshu_video_source(post_id)
+        if platform == "bilibili":
+            return self._bilibili_video_source(post_id)
         return None
 
     def _douyin_video_source(self, post_id: str, prefer_url: str = "") -> dict | None:
@@ -1351,7 +1386,7 @@ class TikHubClient:
         detail = self._get("/bilibili/web/fetch_video_detail", {"aid": aid})
         view = (((detail.get("data") or {}).get("data")) or {}).get("View") or {}
         pages = view.get("pages") or []
-        cid = (pages[0] or {}).get("cid") or 0
+        cid = (pages[0] or {}).get("cid") if pages else None
         if not cid:
             return None
         bvid = view.get("bvid") or ""

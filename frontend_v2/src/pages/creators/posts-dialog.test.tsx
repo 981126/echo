@@ -15,6 +15,7 @@ vi.mock('@/components/ui/cover-image', () => ({ CoverImage: renderCover }))
 
 beforeEach(() => {
   vi.clearAllMocks()
+  sessionStorage.clear()
 })
 
 function openDialog() {
@@ -75,4 +76,22 @@ it('首批不足请求数时按实际条数推进，整页重复则停止自动�
   expect(api.mock.calls.at(-1)?.[0]).toContain('offset=1')
   expect(screen.getAllByText('作品1')).toHaveLength(1)
   expect(screen.getByRole('button', { name: '重试' })).toBeEnabled()
+})
+
+it('单个作品指标更新失败仍跟进视频，最终状态不报全成功', async () => {
+  api.mockImplementation(async (path: string) => {
+    if (path.endsWith('/sync')) return {
+      ok: false, media: { status:'started', task_id:22 },
+      media_items:[{post_id:1,data:{state:'failed',reason:'平台未更新'}}]
+    }
+    if (path === '/api/tasks/22') return {
+      id:22, status:'done', result: JSON.stringify({download:{state:'downloaded'}})
+    }
+    return {items:[{id:1, title:'作品1'}],total:1}
+  })
+  openDialog()
+  fireEvent.click(await screen.findByRole('button', { name: '同步作品' }))
+  await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(/视频已下载/))
+  expect(screen.getByRole('status')).toHaveTextContent('平台未更新')
+  expect(success).not.toHaveBeenCalled()
 })

@@ -35,7 +35,7 @@
 | `pipeline_runs` | 每日流水线运行记录：当日幂等（同 run_date 不重跑）、成功/失败状态与摘要。 |
 | `platform_post_comments` | 平台作品评论（入库本地查询，R-067 后带点赞数 likes，按点赞 Top50 入库展示）：post_id+text 去重。 |
 | `platform_post_stats` | 平台作品互动指标按天快照：播放/点赞/收藏/评论/转发 + extra 平台特有字段。(post_id, stat_date) 唯一。 |
-| `platform_posts` | 云端作品（平台原样数据，默认无本地视频）：platform+platform_post_id 唯一；local_video_id 绑定本地素材、work_id 跨平台同作品合并。 |
+| `platform_posts` | 云端作品（平台原样数据，默认无本地视频）：account_id+platform+platform_post_id 唯一；local_video_id 绑定本地素材、work_id 跨平台同作品合并。 |
 | `prompt_evals` | 提示词候选的金样本回放评分（R-129 M115）：候选版 vs 当前启用版在同一批金样本上的格式合法率/红线命中率/像作者率与综合分；supported=False 表示该功能暂不支持回放评分。 |
 | `sync_jobs` | 平台同步任务留痕：类型(initial/daily/weekly/single/manual)/账号/状态/统计 + R-070 实时进度(progress_done/total/note)。 |
 | `topic_candidates` | 选题候选：热点匹配/生成的候选稿，供每日选题流水线产出。 |
@@ -726,7 +726,7 @@ R-281 在 `raw.source_kind` 区分真实榜单、联想等来源，旧记录无�
 
 R-285 用 `library_hidden_at` 记录素材库单帖或合并卡成员的隐藏时间。账号恢复和数据同步均不清空。
 
-云端作品（平台原样数据，默认无本地视频）：platform+platform_post_id 唯一；local_video_id 绑定本地素材、work_id 跨平台同作品合并。R-265 起 `duration_seconds` 存作品时长（秒，来自 raw 毫秒字段；缺失为 NULL），供复盘按时长分桶比较。
+云端作品（平台原样数据，默认无本地视频）：account_id+platform+platform_post_id 唯一；local_video_id 绑定本地素材、work_id 跨平台同作品合并。R-265 起 `duration_seconds` 存作品时长（秒，来自 raw 毫秒字段；缺失为 NULL），供复盘按时长分桶比较。
 
 | 字段 | 类型 | 主键 | 可空 | 默认 |
 |---|---|---|---|---|
@@ -742,6 +742,7 @@ R-285 用 `library_hidden_at` 记录素材库单帖或合并卡成员的隐藏�
 | `ad_price` | INTEGER |  | 是 |  |
 | `cover_url` | VARCHAR(1000) |  | 否 |  |
 | `cover_path` | VARCHAR(255) |  | 否 |  |
+| `cover_source_key` | VARCHAR(64) |  | 是 | NULL，已保存平台原图的来源标识摘要 |
 | `video_url` | VARCHAR(1000) |  | 否 |  |
 | `publish_time` | DATETIME |  | 是 |  |
 | `duration_seconds` | INTEGER |  | 是 |  |
@@ -753,7 +754,7 @@ R-285 用 `library_hidden_at` 记录素材库单帖或合并卡成员的隐藏�
 
 **索引**：`ix_platform_posts_work_id`（work_id）；`ix_platform_posts_platform`（platform）；`ix_platform_posts_platform_post_id`（platform_post_id）；`ix_platform_posts_account_id`（account_id）
 
-**唯一约束**：`uq_platform_post`（platform, platform_post_id）
+**唯一约束**：`uq_account_platform_post`（account_id, platform, platform_post_id）
 
 **外键**：`account_id` → `creator_accounts.id`；`local_video_id` → `videos.id`；`work_id` → `works.id`
 
@@ -872,6 +873,7 @@ R-285 用 `library_hidden_at` 记录素材库单帖或合并卡成员的隐藏�
 | `id` | INTEGER | ✔ | 否 |  |
 | `video_id` | INTEGER |  | 否 |  |
 | `source_text` | TEXT |  | 否 |  |
+| `raw_file_sha256` | VARCHAR(64) |  | 是 | NULL，原始转写对应的输入文件摘要 |
 | `transcript_text` | TEXT |  | 否 |  |
 | `corrected_text` | TEXT |  | 否 |  |
 | `asr_status` | VARCHAR(20) |  | 否 | pending |
@@ -899,6 +901,8 @@ R-285 用 `library_hidden_at` 记录本地素材卡片隐藏时间。视频、�
 | 字段 | 类型 | 主键 | 可空 | 默认 |
 |---|---|---|---|---|
 | `id` | INTEGER | ✔ | 否 |  |
+| `public_source_key` | VARCHAR(64) |  | 是 | NULL 为历史未知，空字符串为禁止复用，非空为公开视频来源摘要 |
+| `public_file_sha256` | VARCHAR(64) |  | 是 | NULL，公开文件内容摘要 |
 | `filename` | VARCHAR(255) |  | 否 |  |
 | `library_hidden_at` | DATETIME |  | 是 | NULL |
 | `title` | VARCHAR(255) |  | 否 |  |
@@ -918,7 +922,7 @@ R-285 用 `library_hidden_at` 记录本地素材卡片隐藏时间。视频、�
 | `created_at` | DATETIME |  | 否 | 当前时间（北京） |
 | `updated_at` | DATETIME |  | 否 | 当前时间（北京）/更新时刷新（R-241：卡片缓存版本键；库默认 `now() AT TIME ZONE 'Asia/Shanghai'`） |
 
-**索引**：`ix_videos_work_id`（work_id）；`ix_videos_creator_id`（creator_id）；`ix_videos_filename`（filename）
+**索引**：`ix_videos_public_source_key`（public_source_key）、`ix_videos_work_id`（work_id）；`ix_videos_creator_id`（creator_id）；`ix_videos_filename`（filename）
 
 **外键**：`creator_id` → `creators.id`；`work_id` → `works.id`
 

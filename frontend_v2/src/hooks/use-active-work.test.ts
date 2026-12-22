@@ -45,3 +45,7 @@ describe('进行中任务映射（R-202）', () => {
     expect(item.payload).toEqual({ creator_id: 5, scope: undefined })
   })
 })
+
+it('正在处理最后一条作品时同步进度不提前到 100%', () => {
+  expect(syncJobToActiveItem({id: 1, status: 'running', progress_done: 7, progress_total: 7}).progress).toBe(99)
+})

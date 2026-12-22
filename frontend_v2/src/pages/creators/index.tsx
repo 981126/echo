@@ -37,6 +37,7 @@ import { restoreNeedsRetry, type CreatorMeta, type AccountMeta, type DouyinCrede
 import { AccountRow } from './account-row'
 import { SyncProgressBar, SyncSkippedBar } from './sync-progress-bar'
 import { PostsDialog } from './posts-dialog'
+import { SyncDetails } from './sync-details'
 import { TimelineCard } from '@/components/timeline-card'
 
 interface CreatorForm {
@@ -91,7 +92,7 @@ function jobAgeMs(job: SyncJob): number {
 
 function visibleJob(job: SyncJob | null): SyncJob | null {
   if (!job) return null
-  if (job.status === 'running' || restoreNeedsRetry(job)) return job
+  if (job.status === 'running' || job.status === 'pending' || restoreNeedsRetry(job)) return job
   return jobAgeMs(job) < (job.status === 'failed' ? FAILED_LINGER_MS : DONE_LINGER_MS) ? job : null
 }
 
@@ -129,6 +130,7 @@ function CreatorBlock({
   skipped: SyncSkipped | null
   h: CreatorBlockHandlers
 }) {
+  const showProgress = visibleJob(job)
   return (
     <motion.div variants={itemVariants} className="space-y-2">
       <div className="flex flex-wrap items-center gap-2.5">
@@ -164,9 +166,14 @@ function CreatorBlock({
             {running ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
             同步
           </Button>
-          <Button size="sm" variant="outline" disabled={running} onClick={() => h.onSync({ scope: 'initial', creator_id: c.id }, '已入队全量同步')}>
-            全量同步
-          </Button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button size="sm" variant="outline" disabled={running} onClick={() => h.onSync({ scope: 'initial', creator_id: c.id }, '已入队全量同步，更新数据和封面，不下载视频')}>
+                全量同步
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>更新数据和封面，不下载视频</TooltipContent>
+          </Tooltip>
           {!benchmark && !c.is_current && (
             <Button size="sm" variant="secondary" onClick={() => h.onSwitch(c)}>切换</Button>
           )}
@@ -202,9 +209,10 @@ function CreatorBlock({
       </div>
 
       <AnimatePresence>
-        {job && <SyncProgressBar job={job} onRetry={() => h.onSync(restoreRequest(c.id, job.account_id, job.stats?.task_id), '已重新安排数据更新')} />}
+        {showProgress && job && <SyncProgressBar job={job} onRetry={() => h.onSync(restoreRequest(c.id, job.account_id, job.stats?.task_id), '已重新安排数据更新')} />}
       </AnimatePresence>
-      <AnimatePresence>{!job && skipped && <SyncSkippedBar reason={skipped.reason} />}</AnimatePresence>
+      <AnimatePresence>{!showProgress && skipped && <SyncSkippedBar reason={skipped.reason} />}</AnimatePresence>
+      {(job || c.accounts.length > 0) && <SyncDetails creator={c} job={job?.creator_id ? job : null} />}
 
       <div className="space-y-2">
         <AnimatePresence>{c.accounts.map((a) => (
@@ -243,7 +251,8 @@ export default function CreatorsPage() {
   const [postsAccount, setPostsAccount] = useState<AccountMeta | null>(null)
   const [showBudget, setShowBudget] = useState(false)
   const [budgetLimit, setBudgetLimit] = useState<number>(2000)
-  const [syncingAll, setSyncingAll] = useState(false)
+  const [sendingAll, setSyncingAll] = useState(false)
+  const [submitting, setSubmitting] = useState<number[]>([])
   const [skippedAll, setSkippedAll] = useState<SyncSkipped[]>([])
 
   const creatorsQ = useQuery({ queryKey: ['creators', 'meta'], queryFn: () => apiJson<CreatorMeta[]>('/api/creators') })
@@ -283,7 +292,8 @@ export default function CreatorsPage() {
 
   // SSE 中断时，最近任务轮询仍可刷新恢复后的数据。排队任务在 worker 启动前还没有同步记录。
   const { tasks, rescan } = useActiveWork()
-  const restoring = tasks.filter((t) => t.kind === 'platform_sync' && t.payload.reason === 'restore')
+  const syncing = tasks.filter(t => t.kind === 'platform_sync')
+  const syncingAll = sendingAll || syncing.some(t => t.payload.scope === 'all_top15')
   const finishedRestores = useRef(new Set<number>())
   useEffect(() => {
     const finished = jobsQ.data?.items.filter((job) =>
@@ -296,25 +306,28 @@ export default function CreatorsPage() {
   // 优先显示运行中、排队的任务，恢复失败时保留重试入口。
   const jobFor = (c: CreatorMeta): SyncJob | null => {
     const jobs = (jobsQ.data?.items ?? []).filter((j) =>
-      Number(j.creator_id) === c.id && (!j.account_id || c.accounts.some((a) => a.id === j.account_id))
+      j.job_type !== 'single' && Number(j.creator_id) === c.id && (!j.account_id || c.accounts.some((a) => a.id === j.account_id))
     )
     const active = jobs.find((j) => j.status === 'running')
     if (active) return active
-    const task = restoring.find((t) =>
+    const task = syncing.find((t) =>
       Number(t.payload.creator_id) === c.id && (!t.payload.account_id || c.accounts.some((a) => a.id === t.payload.account_id))
     )
     if (task) {
+      const restore = task.payload.reason === 'restore'
+      const note = restore ? '更新主页和最新 7 条作品' : '同步作品'
       return {
-        id: task.id, status: task.status, scope: 'daily', job_type: 'restore', message: '',
-        progress_note: task.status === 'pending' ? '更新主页和最新 7 条作品，排队中…' : task.note || '正在更新主页和最新 7 条作品…',
+        id: task.id, status: task.status, scope: String(task.payload.scope || 'daily'), job_type: restore ? 'restore' : 'daily', message: '',
+        progress_note: task.status === 'pending' ? note + '，排队中…' : task.note || '正在' + note + '…',
         progress_done: task.progress, progress_total: task.progress ? 100 : 0
       }
     }
-    return visibleJob(jobs[0] ?? null)
+    return jobs[0] ?? null
   }
   const runningCreators = new Set([
     ...(jobsQ.data?.items ?? []).filter((j) => j.status === 'running').map((j) => Number(j.creator_id)),
-    ...restoring.map((t) => Number(t.payload.creator_id))
+    ...syncing.map((t) => Number(t.payload.creator_id)),
+    ...submitting
   ])
   // R-219：本轮 sync-all 被跳过的博主显示灰条；该博主真跑起来（有 running job）后移除
   const skipFor = (c: CreatorMeta): SyncSkipped | null => {
@@ -491,16 +504,19 @@ export default function CreatorsPage() {
 
   // ---------- 同步 ----------
   async function runSync(body: Record<string, unknown>, msg = '已入队同步任务') {
+    const cid = Number(body.creator_id)
+    setSubmitting(prev => [...prev, cid])
     try {
       await apiJson('/api/platform/sync', { method: 'POST', body: JSON.stringify(body) })
       toast.success(msg)
-      if (body.reason === 'restore') void rescan()
+      await rescan()
       // R-219：手动重试即清掉该博主的「本轮跳过」提示
-      const cid = Number(body.creator_id)
       if (Number.isFinite(cid) && cid > 0) setSkippedAll((prev) => prev.filter((s) => s.creator_id !== cid))
       qc.invalidateQueries({ queryKey: ['sync-jobs'] })
     } catch (e) {
       toast.error((e as Error).message)
+    } finally {
+      setSubmitting(prev => prev.filter(id => id !== cid))
     }
   }
 
@@ -510,6 +526,7 @@ export default function CreatorsPage() {
       const r = await apiJson<{ creator_count: number; skipped?: SyncSkipped[] }>('/api/platform/sync-all', { method: 'POST' })
       // R-219：跳过者落为卡片下的灰条（而不是只弹一次 toast）
       setSkippedAll(r.skipped ?? [])
+      await rescan()
       toast.success(
         `已为 ${r.creator_count} 个博主入队同步${
           r.skipped?.length ? `（跳过：${r.skipped.map((s) => `${s.name}(${s.reason})`).join('、')}）` : ''

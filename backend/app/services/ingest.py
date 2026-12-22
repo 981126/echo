@@ -17,6 +17,7 @@ from ..models.persona import PersonaCheck
 from ..models.video import Transcript, Video
 from . import budget_settings, llm_router, model_settings
 from .llm import LLMError
+from .media_reuse import file_digest
 from .persona import PersonaService
 from .prompt_service import get_prompt
 from .transcription import Transcriber, TranscriptResult, TranscriptionError
@@ -289,7 +290,8 @@ def notify_asr_give_up_once(db, video: Video) -> bool:
 
 
 def _post_asr_llm(
-    db, video_id: int, text: str, asr: dict, timeline: TranscriptResult | None = None, version: str = ""
+    db: Session, video_id: int, text: str, asr: dict, timeline: TranscriptResult | None = None,
+    version: str = "", digest: str | None = None, auto_target: dict | None = None,
 ) -> None:
     """R-240 M8：ASR 落库 +「LLM 校对」∥「LLM 预打标」并发（2 线程、各自独立 Session）。
 
@@ -312,53 +314,36 @@ def _post_asr_llm(
         s = SessionLocal()
         try:
             corrected = correct_transcript(text, db=s)
-            # R-242：transcripts.video_id 唯一 → 先锁视频行，串行化同视频并发落稿
-            video = s.get(Video, video_id, with_for_update=True)
-            if video is None:
-                raise RuntimeError(f"素材不存在: {video_id}")
-            if version:
-                _check_input(video, version)
-            transcript = video.transcript
-            if transcript is None:
-                s.add(
-                    Transcript(
-                        video_id=video_id,
-                        transcript_text=text,
-                        corrected_text=corrected,
-                        asr_status="done",
-                        asr_provider=provider,
-                        asr_model=model,
-                        sentences=sentences,
-                        timeline_source=timeline_source,
-                        timeline_precision=timeline_precision,
-                    )
-                )
-            else:
-                transcript.transcript_text = text
-                transcript.corrected_text = corrected
-                transcript.asr_status = "done"
-                transcript.asr_provider = provider
-                transcript.asr_model = model
-                transcript.sentences = sentences
-                transcript.timeline_source = timeline_source
-                transcript.timeline_precision = timeline_precision
-            try:
-                s.commit()
-            except IntegrityError:  # 唯一约束兜底：极端并发下别的写入者已建行 → 更新它
-                s.rollback()
-                video = s.get(Video, video_id)
-                transcript = video.transcript if video is not None else None
+            # R-242：先锁视频行，再锁定并重读转写，保留任务期间保存的人工校对。
+            for attempt in range(2):
+                video = s.get(Video, video_id, with_for_update=True, populate_existing=True)
+                if video is None:
+                    raise RuntimeError("素材不存在")
+                if version:
+                    _check_input(video, version)
+                if auto_target is not None:
+                    _check_auto_target(s, video, auto_target)
+                transcript = s.query(Transcript).filter_by(video_id=video_id).with_for_update().one_or_none()
                 if transcript is None:
-                    raise
+                    transcript = Transcript(video_id=video_id)
+                    s.add(transcript)
+                if auto_target is None or not (transcript.corrected_text or "").strip():
+                    transcript.corrected_text = corrected
                 transcript.transcript_text = text
-                transcript.corrected_text = corrected
+                transcript.raw_file_sha256 = digest
                 transcript.asr_status = "done"
                 transcript.asr_provider = provider
                 transcript.asr_model = model
                 transcript.sentences = sentences
                 transcript.timeline_source = timeline_source
                 transcript.timeline_precision = timeline_precision
-                s.commit()
+                try:
+                    s.commit()
+                    break
+                except IntegrityError:
+                    s.rollback()
+                    if attempt:
+                        raise
         except Exception:
             s.rollback()
             raise
@@ -375,6 +360,8 @@ def _post_asr_llm(
             if version:
                 s.refresh(video, with_for_update=True)
                 _check_input(video, version)
+                if auto_target is not None:
+                    _check_auto_target(s, video, auto_target)
                 if video.tags_confirmed:
                     return
             if suggestion.get("main_topics"):
@@ -410,10 +397,25 @@ def _check_input(video: Video, version: str) -> None:
         raise TranscriptionError("转写期间素材已更换或不可用，未覆盖当前文案")
 
 
+def _check_auto_target(db: Session, video: Video, payload: dict) -> None:
+    from ..models.platform import PlatformPost
+    from .video_query import get_visible_video, library_posts
+
+    if video.creator_id != payload.get("creator_id", video.creator_id) or not get_visible_video(db, video.id):
+        raise TranscriptionError("转写目标归属已变化")
+    if pid := payload.get("source_post_id"):
+        source = library_posts(db, video.creator_id).filter(PlatformPost.id == pid).first()
+        if (not source or source.account_id != payload.get("account_id")
+                or source.local_video_id != payload.get("binding") or source.work_id != payload.get("work_id")):
+            raise TranscriptionError("转写来源已不可用")
+
+
 def import_video_task(db: Session, payload: dict) -> None:
     video = db.get(Video, int(payload["video_id"]), populate_existing=True)
     if video is None or video.library_hidden_at:
         return
+    if payload.get("auto"):
+        _check_auto_target(db, video, payload)
     version = input_version(get_settings().videos_dir / video.filename)
     if payload.get("input_version") and payload["input_version"] != version:
         raise TranscriptionError("视频文件已更换，请重新发起转写")
@@ -447,13 +449,16 @@ def _run_import(db: Session, payload: dict, video: Video, asr: dict, version: st
 
     force = bool(payload.get("force"))
     if force or video.transcript is None or (
-        not video.transcript.transcript_text and video.transcript.asr_status != "done"
+        not (video.transcript.transcript_text or "").strip() or video.transcript.asr_status != "done"
     ):
         path = settings.videos_dir / video.filename
+        digest = file_digest(path) if path.is_file() else None
         transcriber = Transcriber(settings, mode=asr["mode"], model=asr["model"])
         try:
             result = transcriber.transcribe_detailed(path)
             text = result.text
+            if not text.strip():
+                raise TranscriptionError("识别结果为空")
         except TranscriptionError as exc:
             db.refresh(video, with_for_update=True)
             _check_input(video, version)
@@ -478,7 +483,7 @@ def _run_import(db: Session, payload: dict, video: Video, asr: dict, version: st
             raise type(exc)(msg) from exc
         db.refresh(video)
         _check_input(video, version)
-        _post_asr_llm(db, video.id, text, asr, result, version)
+        _post_asr_llm(db, video.id, text, asr, result, version, digest, payload if payload.get("auto") else None)
         clear_progress()
         clear_asr_failure(db, video.id)  # R-240 S7：成功后清退避计数
         db.expire_all()

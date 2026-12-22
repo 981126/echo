@@ -16,6 +16,8 @@ class Video(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     filename: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    public_source_key: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    public_file_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     library_hidden_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     title: Mapped[str] = mapped_column(String(255), default="")  # 视频标题（选题标题）
     cover_path: Mapped[str] = mapped_column(String(255), default="")  # data/covers 下的封面文件名
@@ -56,6 +58,7 @@ class Transcript(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     video_id: Mapped[int] = mapped_column(ForeignKey("videos.id"), unique=True, index=True)  # R-242：一视频一条转写
     source_text: Mapped[str] = mapped_column(Text, default="")  # 原始文案（可能与口播不一致）
+    raw_file_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     transcript_text: Mapped[str] = mapped_column(Text, default="")  # ASR 转写稿
     corrected_text: Mapped[str] = mapped_column(Text, default="")  # AI 校对后（分析以此为准）
     asr_status: Mapped[str] = mapped_column(String(20), default="pending")  # pending|done|failed

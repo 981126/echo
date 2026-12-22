@@ -37,9 +37,12 @@ def current_operation() -> str | None:
 
 @contextmanager
 def operation_context(operation_id: str | None) -> Iterator[None]:
+    from .platform.details import detail_scope
+
     token = _current.set(operation_id)
     try:
-        yield
+        with detail_scope():
+            yield
     finally:
         _current.reset(token)
 
@@ -181,6 +184,13 @@ _RESULT_KEYS = frozenset((
 
 def finish(op: str, action: str, code: int, body: dict[str, Any], *, failed: bool = False) -> None:
     ref: dict[str, Any] = {k: v for k, v in body.items() if k in _RESULT_KEYS and isinstance(v, (int, bool, str, type(None)))}
+    if action.startswith("POST /api/platform/") and isinstance(body.get("media"), dict):
+        media = body["media"]
+        ref["media"] = {k: media[k] for k in ("status", "task_id", "part", "reason_code") if k in media}
+        if media.get("task_id"):
+            ref["task_id"] = media["task_id"]
+    if action == "POST /api/platform/media/retry":
+        ref.update({k: body[k] for k in ("status", "part", "reason_code", "reason") if k in body})
     if action.startswith("POST /api/creators") and body.get("sync_warning"):
         ref["sync_warning"] = True
     if action == "POST /api/uploads/image" and body.get("url"):
@@ -214,6 +224,20 @@ def _visible(db: Session, row: OperationReceipt) -> Draft | None:
     if row.scope not in ("global", f"owner:{owner or 0}"):
         raise HTTPException(404, "操作不可见")
     ref = row.result_ref
+    if row.action == "POST /api/library/restore" and ref.get("ok"):
+        from .library_service import check_restore_receipt
+
+        check_restore_receipt(db, ref)
+    if row.action.startswith("POST /api/platform/"):
+        from ..models.task import BackgroundTask
+        from .sync_results import visible_tasks
+
+        ids = {item["media"]["task_id"] for item in ref.get("items", []) if (item.get("media") or {}).get("task_id")}
+        if ref.get("task_id"):
+            ids.add(ref["task_id"])
+        tasks = db.query(BackgroundTask).filter(BackgroundTask.id.in_(ids)).all() if ids else []
+        if len(visible_tasks(db, tasks)) != len(tasks):
+            raise HTTPException(404, "素材任务不可见")
     if ref.get("deleted"):
         return None
     did = ref.get("draft_id")

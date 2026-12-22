@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { coverThumb } from '@/lib/covers'
 
 /**
@@ -6,41 +6,36 @@ import { coverThumb } from '@/lib/covers'
  *
  * 1) 先按显示宽度取缩略图（本地 `/covers/*` 会追加 `?w=`）；
  * 2) 缩略图加载/解码失败（历史坏缩略图缓存、缩略生成失败）→ 回退**原图**（URL 不同，跳过坏缓存）；
- * 3) 原图仍失败（远程签名 URL 过期/防盗链）→ 渲染传入的占位内容，绝不显示裂图。
+ * 3) 原图仍失败时依次尝试其余候选，全部失败才渲染传入的占位内容。
  */
 export function CoverImage({
   url,
+  candidates,
   alt,
   width = 400,
   className,
   placeholder = null
 }: {
   url?: string | null
+  candidates?: string[]
   alt: string
   width?: number
   className?: string
   placeholder?: ReactNode
 }) {
-  const [original, setOriginal] = useState(false)
-  const [failed, setFailed] = useState(false)
+  const sources = [
+    ...new Set([url, ...(candidates || [])].flatMap((src) => (src ? [coverThumb(src, width), src] : [])))
+  ]
+  const key = JSON.stringify(sources)
+  const [failure, setFailure] = useState({ key, next: 0 })
+  const index = failure.key === key ? failure.next : 0
 
-  // 卡片复用到另一个素材（无 key / 同位置换数据）时重置兜底状态
-  useEffect(() => {
-    setOriginal(false)
-    setFailed(false)
-  }, [url])
-
-  if (!url || failed) return <>{placeholder}</>
-
-  const thumb = coverThumb(url, width)
-  const fallbackable = thumb !== url
-  const fail = () => {
-    if (fallbackable && !original) setOriginal(true)
-    else setFailed(true)
-  }
+  if (!sources[index]) return <>{placeholder}</>
+  const fail = () => setFailure({ key, next: index + 1 })
   return (
     <img
-      src={original || !fallbackable ? url : thumb}
+      key={sources[index]}
+      src={sources[index]}
       alt={alt}
       loading="lazy"
       decoding="async"

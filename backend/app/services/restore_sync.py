@@ -20,18 +20,21 @@ from .platform.base import DataSource, PostData
 from .platform.budget import BudgetExceeded, charge_legacy, ensure_budget
 from .platform.readings import POST_FIELDS, PROFILE_FIELDS, count_value, public_stats
 from .platform.tikhub import TikHubClient
-from .platform_assets import _ensure_account_avatar
+from .platform_assets import _ensure_account_avatar, ensure_post_cover
+from .public_post import foreign_conflicts
+from .outbound import operation_stage
 
 
 class RestoreError(ValueError):
     """可以直接展示给作者的恢复失败原因。"""
 
 
-def _save_post(db: Session, account: CreatorAccount, item: PostData, client: DataSource) -> bool:
-    post = sync._ensure_post(db, account, item, client, commit=False, metadata_only=True)
+def _save_post(db: Session, account: CreatorAccount, item: PostData, client: DataSource,
+               *, public_list: bool) -> tuple[PlatformPost, bool]:
+    post = sync._ensure_post(db, account, item, client, commit=False, metadata_only=True, public_list=public_list)
     incoming = {k: v for k in POST_FIELDS if (v := count_value(item.stats.get(k))) is not None}
     if not incoming:
-        return False
+        return post, False
     history = []
     if len(incoming) < len(POST_FIELDS):
         history = (db.query(PlatformPostStat).filter_by(post_id=post.id)
@@ -42,7 +45,7 @@ def _save_post(db: Session, account: CreatorAccount, item: PostData, client: Dat
     if "plays" not in incoming and history and "plays" in values:
         source = history[0].source
     sync._write_stat(db, post, values, commit=False, source=source)
-    return True
+    return post, True
 
 
 def _target(db: Session, payload: dict, account_id: int) -> CreatorAccount:
@@ -190,12 +193,7 @@ def _refresh_account(db: Session, payload: dict, account_id: int, job: SyncJob) 
 
     candidates = _latest(db, account, client, policy.is_creator, before_request, warnings)
     ids = [p.platform_post_id for p in candidates]
-    others = {
-        p.platform_post_id for p in db.query(PlatformPost).filter(
-            PlatformPost.platform == platform, PlatformPost.platform_post_id.in_(ids),
-            PlatformPost.account_id != account_id,
-        )
-    }
+    others = foreign_conflicts(db, account, ids)
     if others:
         warnings.append(f"{len(others)} 条作品归属冲突")
     posts = [p for p in candidates if p.platform_post_id not in others]
@@ -206,13 +204,19 @@ def _refresh_account(db: Session, payload: dict, account_id: int, job: SyncJob) 
         # 列表已取回的有效指标仍可更新，停止继续付费补查。
         warnings.append("预算不足，部分指标未补齐")
     updated = 0
+    media_items: list[dict] = []
     missing: set[str] = set()
     for index, item in enumerate(posts, start=1):
         _target(db, payload, account_id)
         for attempt in range(2):
             try:
                 with db.begin_nested():
-                    saved = _save_post(db, account, item, client)
+                    post, saved = _save_post(db, account, item, client, public_list=not policy.is_creator)
+                db.commit()
+                if not post.library_hidden_at:
+                    cover = ensure_post_cover(db, post)
+                    media_items.append({"post_id": post.id, "account_id": account.id, "platform": platform,
+                                        "data": {"state": "updated"}, "cover": cover})
                 updated += int(saved)
                 missing.update(set(POST_FIELDS).difference(item.stats))
                 break
@@ -223,6 +227,8 @@ def _refresh_account(db: Session, payload: dict, account_id: int, job: SyncJob) 
                 warnings.append("作品归属冲突" if str(exc) == "作品归属冲突" else "作品数据格式错误")
                 break
         sync._job_progress(db, job.id, done=1, note=f"{label}：已处理 {index}/{len(posts)} 条")
+    if any(item["cover"]["state"] in ("failed", "pending_check") for item in media_items):
+        warnings.append("部分平台封面未保存")
     if missing:
         names = dict(zip(POST_FIELDS, ("播放", "点赞", "收藏", "分享", "评论")))
         warnings.append("部分作品未取得" + "、".join(names[k] for k in POST_FIELDS if k in missing))
@@ -230,7 +236,7 @@ def _refresh_account(db: Session, payload: dict, account_id: int, job: SyncJob) 
     if warnings:
         message += "，" + "，".join(warnings)
     failed = not updated and bool(candidates or "主页同步失败" in warnings)
-    return {"account_id": account_id, "posts": updated, "failed": failed,
+    return {"account_id": account_id, "posts": updated, "failed": failed, "media_items": media_items,
             "partial": bool(warnings) and not failed, "message": message}
 
 
@@ -244,7 +250,8 @@ def restore_worker(db: Session, payload: dict, update: Callable[[int, str], None
     for index, aid in enumerate(ids):
         update(max(5, index * 100 // len(ids)), f"正在刷新第 {index + 1}/{len(ids)} 个账号")
         try:
-            result = _refresh_account(db, payload, aid, job)
+            with operation_stage("account", aid):
+                result = _refresh_account(db, payload, aid, job)
         except Exception as exc:
             db.rollback()
             account = get_visible_account(db, aid)
@@ -272,7 +279,10 @@ def restore_worker(db: Session, payload: dict, update: Callable[[int, str], None
         "posts": sum(a["posts"] for a in accounts), "failed": sum(a["failed"] for a in accounts),
         "partial": sum(a["partial"] for a in accounts),
     }
+    stats.update(sync.summarize(sync.job_items(db, payload["creator_id"], stats)))
     failed = stats["failed"] == len(ids)
+    if (failed or stats["partial"] or stats["failed"]) and stats["outcome"] not in ("pending_check", "running"):
+        stats["outcome"] = "failed" if failed else "partial"
     message = "；".join(a["message"] for a in accounts)
     sync._finish_job(db, job, message, stats, failed=failed)
     if failed:

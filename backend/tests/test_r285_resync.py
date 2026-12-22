@@ -99,17 +99,20 @@ def test_restore_same_day_sorted_dedup_hidden_and_isolated(db: Session, monkeypa
     result = _run(db, task)
     assert result["job_id"] == db.query(SyncJob).one().id
     assert json.loads(db.query(SyncJob).one().stats)["task_id"] == 831
-    assert len(batches) == 3 and all(len(batch) == 2 for batch in batches)
-    assert sorted(pid for batch in batches for pid in batch) == list("345678")
+    assert [len(batch) for batch in batches] == [2, 2, 2, 1]
+    assert sorted(pid for batch in batches for pid in batch) == list("3456789")
     assert db.query(BackgroundTask).count() == 0
-    assert db.query(PlatformPost).count() == 10
+    assert db.query(PlatformPost).count() == 11
+    copy = db.query(PlatformPost).filter_by(account_id=account.id, platform_post_id="9").one()
+    assert copy.id != posts[9].id and copy.local_video_id is None
+    assert db.query(PlatformPostStat).filter_by(post_id=copy.id).one().plays == 109
     assert video.transcript is not None and video.transcript.corrected_text == "手改稿"
     assert posts[8].library_hidden_at is not None and posts[8].local_video_id == video.id
     for i, post in enumerate(posts):
         stat = db.query(PlatformPostStat).filter_by(post_id=post.id).one()
         assert (stat.likes, stat.plays) == ((0, 100 + i) if 3 <= i <= 8 else (999, 450))
     assert account.nickname == "新昵称"
-    assert "归属" in db.query(SyncJob).one().message
+    assert "归属" not in db.query(SyncJob).one().message
 
 
 @pytest.mark.parametrize("second_page_fails", [False, True])
@@ -339,7 +342,8 @@ def test_restore_creator_uses_own_credential_and_trusted_zero(db: Session, monke
     monkeypatch.setattr(sync, "make_source", lambda platform: client)
     result = _run(db, _capture(db, monkeypatch, a))
     assert calls == [a.id]
-    assert result["posts"] == 7 and result["partial"] == result["failed"] == 0
+    assert result["posts"] == 7 and result["partial"] == 1 and result["failed"] == 0
+    assert "封面未保存" in result["message"]
     rows = db.query(PlatformPostStat).all()
     assert len(rows) == 7
     assert all(row.source == "tikhub_creator" and row.plays == 0 for row in rows)

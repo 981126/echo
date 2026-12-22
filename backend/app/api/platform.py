@@ -20,13 +20,20 @@ from ..models.platform import (
     SyncJob,
 )
 from ..models.video import Video
-from ..schemas.platform import SyncRequest
+from ..schemas.platform import MediaRetry, SyncRequest
+from ..services.platform.details import detail_scope
+from ..services.sync_results import card_item, job_items, remember_stages
+from ..services.public_post import bound_platform_posts
+from ..services.operations import OperationPending
+from ..services.platform.budget import BudgetExceeded
+from ..services.platform.tikhub import TikHubUnknownResult
 from ..services.creator_service import (
     current_creator_id, get_current_creator, get_visible_account, get_visible_creator,
     visible_accounts, visible_creators,
 )
 from ..services.video_query import get_visible_video, library_posts, visible_platform_posts
 from ..services.media_ensure import inspect_media, submit_media_task
+from ..services.local_covers import referenced
 from ..services.platform.base import make_source
 from ..services.platform.budget import get_budget, set_budget
 from ..services.platform_sync import (
@@ -123,21 +130,20 @@ def bind_video_links(video_id: int, payload: dict, db: Session = Depends(get_db)
         if parsed_platform != platform:
             errors.append(f"该链接是 {parsed_platform}，却填在了 {platform} 栏")
             continue
-        post = (
-            db.query(PlatformPost)
-            .filter(PlatformPost.platform == platform, PlatformPost.platform_post_id == ext)
-            .first()
-        )
-        if post is not None and not library_posts(db, video.creator_id).filter(PlatformPost.id == post.id).first():
-            errors.append(f"{platform}：作品不可用或归属不符")
+        matches = library_posts(db, cid).filter_by(platform=platform, platform_post_id=ext).all()
+        if len(matches) > 1 or (matches and matches[0].local_video_id not in (None, video.id)):
+            errors.append(f"{platform}：存在多个来源或已绑定其他素材")
             continue
+        post = matches[0] if matches else None
         if post is None:
-            account = visible_accounts(db).filter(
-                CreatorAccount.creator_id == cid, CreatorAccount.platform == platform, CreatorAccount.enabled.is_(True)
-            ).first()
-            if account is None:
-                errors.append(f"{platform}：未配置该平台账号（请先在博主管理添加）")
+            if db.query(PlatformPost.id).filter_by(platform=platform, platform_post_id=ext).first():
+                errors.append(f"{platform}：作品不可用或归属不符")
                 continue
+            accounts = visible_accounts(db).filter_by(creator_id=cid, platform=platform, enabled=True).limit(2).all()
+            if len(accounts) != 1:
+                errors.append(f"{platform}：请先确认该平台唯一可用账号")
+                continue
+            account = accounts[0]
             post = PlatformPost(
                 account_id=account.id,
                 platform=platform,
@@ -191,7 +197,35 @@ def _read_comments(db: Session, post_id: int, limit: int = 50) -> list[dict]:
     return items
 
 
+@router.post("/media/retry", response_model=dict)
+def retry_media(payload: MediaRetry, db: Session = Depends(get_db)) -> dict:
+    """只补选中的资源，重新核对素材归属与可用性。"""
+    from ..services.douyin_account_policy import resolve_data_policy
+
+    if payload.video_id:
+        video = get_visible_video(db, payload.video_id)
+        if not video:
+            raise HTTPException(404, "素材不可见")
+        posts = bound_platform_posts(db, video)
+    elif payload.post_id:
+        posts = library_posts(db).filter_by(id=payload.post_id).all()
+    else:
+        posts = library_posts(db).filter_by(work_id=payload.work_id).all()
+    if not posts:
+        raise HTTPException(404, "没有可用的平台来源")
+    if payload.part == "video" and payload.post_id and posts[0].work_id:
+        posts = library_posts(db).filter_by(work_id=posts[0].work_id).all()
+    from ..services.media_ensure import retry_pending
+
+    if retry_pending(db, posts, payload.part):
+        raise HTTPException(409, "上次请求结果待核对，请先查看原任务")
+    if all(resolve_data_policy(db, get_visible_account(db, p.account_id)).is_blocked for p in posts):
+        raise HTTPException(409, "账号凭据失效，请先更新授权")
+    return submit_media_task(db, **payload.model_dump(exclude_none=True))
+
+
 @router.post("/works/{work_id}/sync", response_model=dict)
+@detail_scope()
 def sync_work(work_id: int, db: Session = Depends(get_db)):
     """云端合并作品卡「同步数据」（R-067/R-077）：同步全部平台帖指标+评论 Top50；缺视频/转写则补齐。"""
     if not library_posts(db).filter(PlatformPost.work_id == work_id).first():
@@ -201,31 +235,46 @@ def sync_work(work_id: int, db: Session = Depends(get_db)):
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     res["media"] = submit_media_task(db, work_id=work_id)  # R-077
-    return res
+    return remember_stages(db, res)
 
 
 @router.post("/posts/{post_id}/sync", response_model=dict)
+@detail_scope()
 def sync_post(post_id: int, db: Session = Depends(get_db)):
     """云端单条作品卡「同步数据」（R-067/R-077）：指标+评论 Top50；缺视频/转写则补齐。"""
-    if not library_posts(db).filter(PlatformPost.id == post_id).first():
+    post = library_posts(db).filter(PlatformPost.id == post_id).first()
+    if post is None:
         raise HTTPException(status_code=404, detail="云端作品不可见")
     try:
         res = sync_single_post(db, post_id)
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (OperationPending, TikHubUnknownResult, BudgetExceeded) as exc:
+        raise HTTPException(status_code=409, detail="平台预算不足" if isinstance(exc, BudgetExceeded) else "平台查询待核对") from exc
+    except Exception as exc:
+        from ..services.douyin_creator_sync import CredentialError
+
+        if isinstance(exc, CredentialError):
+            raise HTTPException(409, "账号凭据失效，请先更新授权") from exc
+        db.rollback()
+        res = {"ok": False, "message": "作品数据未更新，继续检查本地媒体", "media_items": [card_item(post, ok=False)]}
     res["media"] = submit_media_task(db, post_id=post_id)  # R-077
-    return res
+    return remember_stages(db, res)
 
 
 @router.post("/posts/sync-batch", response_model=dict)
+@detail_scope()
 def sync_posts_batch(payload: dict, db: Session = Depends(get_db)):
     """素材库「批量数据同步」（R-244 v33）：多卡片一次请求。
 
     同账号抖音创作者作品合并成一次 overview（ids 批量 ≤20/次），评论 6 小时内复用；
     每张卡片仍按原逻辑提交媒体补齐任务。items: [{key, kind, type?, id}]
     """
+    items = payload.get("items")
+    if not isinstance(items, list) or not 1 <= len(items) <= 20 or not all(isinstance(i, dict) for i in items):
+        raise HTTPException(422, "每次请选择 1 至 20 张素材卡")
     try:
-        return sync_items_batch(db, list(payload.get("items") or []))
+        return remember_stages(db, sync_items_batch(db, items))
+    except OperationPending:
+        raise
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -255,7 +304,6 @@ def post_to_material(post_id: int, db: Session = Depends(get_db)):
         platform_post_id=f"{post.platform}:{post.platform_post_id}",
         platforms=json.dumps(work_platforms, ensure_ascii=False),
         status="planned",
-        cover_path=post.cover_path,
         work_id=post.work_id,
     )
     db.add(video)
@@ -541,6 +589,7 @@ def trigger_backfill_plays(payload: dict | None = None, db: Session = Depends(ge
 
 
 @router.post("/videos/{video_id}/sync", response_model=dict)
+@detail_scope()
 def sync_video_data(video_id: int, db: Session = Depends(get_db)):
     """素材库本地卡"同步数据"（R-067/R-077）：同步绑定平台指标+评论 Top50；缺转写则自动补齐。
 
@@ -563,37 +612,41 @@ def sync_video_data(video_id: int, db: Session = Depends(get_db)):
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     res["media"] = submit_media_task(db, video_id=video.id)  # R-077
-    return res
+    return remember_stages(db, res)
 
 
 @router.get("/jobs", response_model=dict)
-def list_jobs(limit: int = 30, status: str = "", db: Session = Depends(get_db), job_id: int | None = None):
-    q = db.query(SyncJob)
+def list_jobs(limit: int = 30, status: str = "", db: Session = Depends(get_db),
+              job_id: int | None = None, creator_id: int | None = None) -> dict:
+    q = db.query(SyncJob).filter(
+        SyncJob.creator_id.is_(None) | SyncJob.creator_id.in_(visible_creators(db).with_entities(Creator.id)),
+        SyncJob.account_id.is_(None) | SyncJob.account_id.in_(visible_accounts(db).with_entities(CreatorAccount.id)),
+    )
     if job_id is not None:
         q = q.filter(SyncJob.id == job_id)
+    if creator_id is not None:
+        q = q.filter(SyncJob.creator_id == creator_id)
     if status:
         q = q.filter(SyncJob.status == status)
-    rows = q.order_by(SyncJob.id.desc()).limit(limit).all()
-    return {
-        "items": [
-            {
-                "id": r.id,
-                "job_type": r.job_type,
-                "scope": r.scope,
-                "status": r.status,
-                "message": r.message,
-                "stats": json.loads(r.stats or "{}"),
-                "creator_id": r.creator_id,
-                "account_id": r.account_id,
-                "progress_done": r.progress_done or 0,
-                "progress_total": r.progress_total or 0,
-                "progress_note": r.progress_note or "",
-                "started_at": r.started_at.isoformat() if r.started_at else None,
-                "finished_at": r.finished_at.isoformat() if r.finished_at else None,
-            }
-            for r in rows
-        ]
-    }
+    rows = q.order_by(SyncJob.id.desc()).limit(max(1, min(limit, 200))).all()
+    items = []
+    for r in rows:
+        stats = json.loads(r.stats or "{}")
+        details = job_items(db, r.creator_id, stats) if job_id is not None else None
+        for account in stats.get("accounts") or []:
+            account.pop("media_items", None)
+            account.pop("queue", None)
+        items.append({
+            "id": r.id, "job_type": r.job_type, "scope": r.scope, "status": r.status, "message": r.message,
+            "stats": stats, "creator_id": r.creator_id, "account_id": r.account_id,
+            "summary": stats.get("summary"), "outcome": stats.get("outcome"),
+            "progress_done": r.progress_done or 0, "progress_total": r.progress_total or 0,
+            "progress_note": r.progress_note or "",
+            "started_at": r.started_at.isoformat() if r.started_at else None,
+            "finished_at": r.finished_at.isoformat() if r.finished_at else None,
+            **({"media_items": details} if job_id is not None else {}),
+        })
+    return {"items": items}
 
 
 # ---------- 预算 / 余额 ----------
@@ -783,7 +836,7 @@ def _rename_media_after_bind(db: Session, video: Video) -> None:
             old = settings.videos_dir / video.filename
             if old.exists():
                 video.filename = rename_to(old, media_stem(plat, video.title, "视频"))
-        if video.cover_path and not video.cover_path.startswith("avatar_"):
+        if video.cover_path and not video.cover_path.startswith("avatar_") and not referenced(db, video.cover_path, video.id):
             old = settings.covers_dir / video.cover_path
             if old.exists():
                 video.cover_path = rename_to(old, media_stem(plat, video.title, "封面"))

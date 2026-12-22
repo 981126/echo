@@ -1,3 +1,5 @@
+import type { MediaItem } from '../videos/media-sync'
+
 // 博主管理数据类型
 export interface DouyinCredential {
   account_id: number
@@ -50,7 +52,9 @@ export interface CreatorMeta {
 export interface SyncJob {
   id: number
   job_type: string
-  stats?: { task_id?: number; partial?: number; failed?: number }
+  stats?: { task_id?: number; partial?: number; failed?: number; outcome?: string }
+  outcome?: string
+  media_items?: MediaItem[] | null
   scope: string
   status: string
   message: string

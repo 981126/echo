@@ -90,7 +90,7 @@ export function syncJobToActiveItem(j: SyncJob): ActiveItem {
     kind: 'platform_sync',
     label: '平台数据同步',
     status: j.status,
-    progress: Math.max(0, Math.min(100, pct)),
+    progress: Math.max(0, Math.min(ACTIVE.has(j.status) ? 99 : 100, pct)),
     note: j.progress_note || j.message || '同步中…',
     target: '/creators',
     payload: { creator_id: j.creator_id ?? undefined, scope: j.scope }

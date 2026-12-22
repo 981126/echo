@@ -53,6 +53,7 @@ async def _digest(request: Request, expected: str | None) -> str:
 
 
 _ATOMIC = {
+    "restore_library_item",
     "generate_async", "draft_rework", "draft_discuss", "create_draft", "update_draft",
     "draft_finalize", "draft_version_rollback", "feedback", "review_edit", "develop_note",
     "create_conversation", "rename_conversation", "delete_conversation", "publish_draft", "unpublish_draft",

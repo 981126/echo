@@ -1,35 +1,37 @@
-"""R-077：素材卡「同步数据」后的媒体补齐——缺视频则下载（低清），缺转写则自动 ASR。
-
-- API 端先做轻量预判（只查库/文件，不联网）：
-  - 已有本地视频文件 + 已完成转写 → skip（不下载、不转写）
-  - 缺视频或缺转写 → 投递后台任务 platform_media（下载/转写完成后右上角通知）
-- 后台任务按平台优先级（抖音→小红书→B站）逐条尝试解析视频源并下载；
-  B站 TikHub 取不到流时回落 yt-dlp 直连下载低清视频+音频（R-078）；
-  下载成功才建本地素材行；尚无转写稿时复用现有转写流水线 import_video_task。
-- mock/无真实视频源（如图文笔记）→ 不下载不编造，明确告知原因。
-"""
-
+"""博主与素材卡同步共用的视频、转写和封面补齐。"""
 from __future__ import annotations
 
 import json
+import tempfile
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
 from ..models.platform import CreatorAccount, PlatformPost
-from ..models.video import Video
-from .creator_service import current_creator_id, get_visible_account
-from .video_query import post_bindings_match_creator, visible_platform_posts
+from ..models.video import Transcript, Video
+from .creator_service import get_visible_account
+from .video_query import get_visible_video, library_posts
+from .local_covers import has_post_cover, has_video_file
+from .media_progress import (
+    InvalidCredential, NoVideo, TargetChanged, claim, failure, lock_media, outcome, save, stage,
+)
+from .media_reuse import file_digest, find_copy, json_object, public_key
+from .operations import OperationPending
+from .outbound import operation_stage
+from .platform.details import detail_scope, refresh_details
+from .platform.tikhub import TikHubError, TikHubUnknownResult
 from .media_downloader import (
-    MediaDownloadError,
+    ExpiredVideoURL, MediaDownloadError,
     download_bilibili_via_ytdlp,
     download_platform_video,
 )
-from .media_naming import media_stem, unique_path
+from .media_naming import media_stem, publish_file
 from .platform.budget import BudgetExceeded, charge_legacy, ensure_budget
-from .platform_sync import _bound_platform_posts
+from .public_post import bound_platform_posts
 from .text_tags import extract_hashtags, strip_hashtags
 from ..tasks import push_notification, start_task
 from ..models.task import BackgroundTask
@@ -41,10 +43,9 @@ log = get_logger("media_ensure")
 # 下载源平台优先级：抖音单文件最简单，其次小红书，B站最重（需合并）放最后
 _PLATFORM_PRIORITY = ["douyin", "xiaohongshu", "bilibili"]
 
-# R-094 fix：work 级「下载/转写」进程内互斥声明（进程内单 uvicorn 有效；多进程部署需换 DB 锁）
+# 对标分析直接调用时无任务号，保留进程内互斥。同步任务使用数据库认领。
 _active_work_media: set[int] = set()
 _active_work_media_lock = threading.Lock()
-_PLACEHOLDER_PREFIX = "__cloud__"  # 与 /to-local、/to-material 的占位命名保持一致
 
 
 def _videos_dir() -> Path:
@@ -53,19 +54,14 @@ def _videos_dir() -> Path:
 
 def has_real_file(video: Video | None) -> bool:
     """是否有真实落盘的视频文件（占位 __cloud__* 不算）。"""
-    if video is None:
-        return False
-    fn = video.filename or ""
-    if not fn or fn.startswith(_PLACEHOLDER_PREFIX):
-        return False
-    return (_videos_dir() / fn).is_file()
+    return bool(video and has_video_file(video.filename, _videos_dir()))
 
 
 def has_transcript(video: Video | None) -> bool:
     if video is None or video.transcript is None:
         return False
     tr = video.transcript
-    return bool(tr.transcript_text and tr.asr_status == "done")
+    return bool((tr.transcript_text or "").strip() and tr.asr_status == "done")
 
 
 def _posts_of(
@@ -75,7 +71,7 @@ def _posts_of(
     work_id: int | None = None,
     post_id: int | None = None,
 ) -> list[PlatformPost]:
-    query = visible_platform_posts(db).filter(post_bindings_match_creator())
+    query = library_posts(db)
     if work_id is not None:
         return query.filter(PlatformPost.work_id == work_id).all()
     if post_id is not None:
@@ -86,8 +82,8 @@ def _posts_of(
             return query.filter(PlatformPost.work_id == post.work_id).all()
         return [post]
     if video_id is not None:
-        video = db.get(Video, video_id)
-        return _bound_platform_posts(db, video) if video else []
+        video = get_visible_video(db, video_id)
+        return bound_platform_posts(db, video) if video else []
     return []
 
 
@@ -101,7 +97,7 @@ def _find_video(
     owner = posts_creator_id(db, posts) if posts else None
 
     def matching(video: Video | None) -> bool:
-        if video is None or (owner is not None and video.creator_id not in (None, owner)):
+        if video is None or video.library_hidden_at or (owner is not None and video.creator_id not in (None, owner)):
             return False
         if video.work_id:
             work = db.get(Work, video.work_id)
@@ -110,33 +106,33 @@ def _find_video(
         return True
 
     if video_id is not None:
-        video = db.get(Video, video_id)
-        return video if matching(video) and video and not video.library_hidden_at else None
-    ids: list[int] = []
-    for p in posts:
-        if p.local_video_id:
-            ids.append(p.local_video_id)
-    work_ids = {p.work_id for p in posts if p.work_id}
-    for wid in work_ids:
-        for wv in db.query(Video).filter(Video.work_id == wid).all():
-            ids.append(wv.id)
-    rows: list[Video] = []
-    for vid in dict.fromkeys(ids):
-        got = db.get(Video, vid)
-        if got is not None and matching(got):
-            rows.append(got)
-    if not rows:
+        video = get_visible_video(db, video_id)
+        return video if matching(video) else None
+    if not posts:
         return None
-    for item in rows:  # 优先已有真实文件的那条
-        if has_real_file(item):
-            return item
-    return rows[0]
+    direct = {p.local_video_id for p in posts if p.local_video_id}
+    work_ids = {p.work_id for p in posts if p.work_id}
+    legacy = {f"{p.platform}:{p.platform_post_id}": p for p in posts
+              if not p.local_video_id and p.platform_post_id not in ("", "aid:")}
+    candidates = db.query(Video).filter(
+        Video.library_hidden_at.is_(None),
+        or_(Video.id.in_(direct), Video.work_id.in_(work_ids),
+            (Video.creator_id == owner) & Video.platform_post_id.in_(legacy.keys())),
+    )
+    rows = [v for v in candidates if matching(v)]
+    bound = [v for v in rows if v.id in direct or v.work_id in work_ids]
+    # 旧版只写了视频一侧的关联。必须双向都唯一，且当前博主能看到这条作品。
+    for key, post in legacy.items():
+        choices = [v for v in rows if v.creator_id == owner and v.platform_post_id == key]
+        if len(choices) == 1 and choices[0] not in bound and post in bound_platform_posts(db, choices[0]):
+            bound.append(choices[0])
+    return min(bound, key=lambda v: (not has_real_file(v), v.id not in direct, v.id), default=None)
 
 
 def _video_owner_id(db: Session, posts: list[PlatformPost]) -> int | None:
     """自动下载的本地素材应归属「素材所属博主」，而不是全局当前主博主（R-082 修复跨博主错挂）。
 
-    优先级：合并作品 work.creator_id → 平台帖账号的 creator_id → 当前主博主兜底。
+    优先级：合并作品 work.creator_id → 平台帖账号的 creator_id。无归属不写入。
     """
     if not posts:
         return None
@@ -150,7 +146,7 @@ def _video_owner_id(db: Session, posts: list[PlatformPost]) -> int | None:
     account = db.get(CreatorAccount, posts[0].account_id) if posts[0].account_id else None
     if account is not None and account.creator_id:
         return account.creator_id
-    return current_creator_id(db)
+    return None
 
 
 def _work_id_of(posts: list[PlatformPost]) -> int | None:
@@ -195,95 +191,157 @@ def _create_video(db: Session, posts: list[PlatformPost], *, filename: str) -> V
         main_topics=json.dumps(main_topics, ensure_ascii=False),
         tags=json.dumps(tags, ensure_ascii=False),
         work_id=first.work_id,
-        cover_path=first.cover_path or "",
         status="published",  # 平台已发布 => 本地素材视为已发布
         published_at=first.publish_time,
     )
     db.add(video)
-    db.commit()
-    db.refresh(video)
+    db.flush()
     for p in posts:
         p.local_video_id = video.id
-    db.commit()
     return video
 
 
+def _scope(db: Session, payload: dict) -> tuple[list[PlatformPost], Video | None, str]:
+    vid, pid, wid = (payload.get(k) for k in ("video_id", "post_id", "work_id"))
+    posts = _pick_source_posts(_posts_of(db, video_id=vid, work_id=wid, post_id=pid))
+    if "source_ids" in payload:
+        posts = [p for p in posts if p.id in payload["source_ids"]]
+    video = _find_video(db, posts, video_id=vid)
+    owner = _video_owner_id(db, posts) if posts else (video.creator_id if video else None)
+    work = _work_id_of(posts) or wid
+    key = f"work:{work}" if work else (f"video:{video.id}" if video else f"post:{pid}")
+    return posts, video, f"{owner}:{key}"
+
+
+def _target(db: Session, payload: dict) -> tuple[list[PlatformPost], Video | None, str]:
+    posts, video, key = _scope(db, payload)
+    if (payload.get("video_id") and not video) or (not posts and not video):
+        raise TargetChanged()
+    if "creator_id" in payload and payload["creator_id"] != (
+        _video_owner_id(db, posts) if posts else video.creator_id if video else None
+    ):
+        raise TargetChanged()
+    if payload.get("account_id") and not any(
+        p.account_id == payload["account_id"] and p.id == payload.get("post_id") for p in posts
+    ):
+        raise TargetChanged()
+    if payload.get("source_ids") and not posts:
+        raise TargetChanged()
+    return posts, video, key
+
+
+def _cover_targets(posts: list[PlatformPost], payload: dict) -> list[PlatformPost]:
+    if payload.get("part") == "video":
+        return []
+    if payload.get("post_id") and (payload.get("part") == "cover" or payload.get("queue")):
+        return [p for p in posts if p.id == payload["post_id"]]
+    return posts
+
+
+def retry_pending(db: Session, posts: list[PlatformPost], part: str) -> bool:
+    """只检查目标缺项。评论或转写待核对不妨碍已知失败的视频或封面。"""
+    ids = {p.id for p in posts if part == "video" or not has_post_cover(p)}
+    if not ids or (part == "video" and has_real_file(_find_video(db, posts))):
+        return False
+    works = {p.work_id for p in posts if p.work_id}
+    videos = {p.local_video_id for p in posts if p.local_video_id}
+    tasks = db.query(BackgroundTask).filter(
+        BackgroundTask.kind.in_(("card_sync", "platform_media")),
+        BackgroundTask.result.contains('"pending_check"'),
+    )
+    for row in tasks:
+        payload, result = row.payload_dict(), json_object(row.result)
+        if part == "cover":
+            if any(p.get("post_id") in ids and (p.get("cover") or {}).get("state") == "pending_check"
+                   for p in result.get("posts", [])):
+                return True
+        elif (result.get("download") or {}).get("state") == "pending_check" and (
+            payload.get("post_id") in ids or payload.get("work_id") in works or payload.get("video_id") in videos
+            or ids.intersection(payload.get("source_ids", []))
+        ):
+            return True
+    return False
+
+
 def inspect_media(
-    db: Session,
-    *,
-    video_id: int | None = None,
-    work_id: int | None = None,
-    post_id: int | None = None,
+    db: Session, *, video_id: int | None = None, work_id: int | None = None, post_id: int | None = None,
+    part: str = "all",
 ) -> dict:
-    """轻量预判（不联网）：返回卡片是否需要补齐视频/转写。"""
-    posts = _posts_of(db, video_id=video_id, work_id=work_id, post_id=post_id)
-    video = _find_video(db, posts, video_id=video_id)
-    file_ok = has_real_file(video)
-    tr_ok = has_transcript(video)
-    if file_ok and tr_ok:
-        action = "skip"
-    elif file_ok:
+    """只查本地。视频、原文和各平台封面独立判断。"""
+    payload = dict(video_id=video_id, work_id=work_id, post_id=post_id, part=part)
+    posts, video, _ = _scope(db, payload)
+    file_ok, tr_ok = has_real_file(video), has_transcript(video)
+    covers = [p.id for p in _cover_targets(posts, payload) if not has_post_cover(p)]
+    if part != "cover" and not file_ok:
+        action = "download_transcribe"
+    elif part == "all" and not tr_ok:
         action = "transcribe"
+    elif covers and (part == "cover" or any(p.raw or p.cover_path or p.cover_url for p in posts)):
+        action = "cover"
     else:
-        action = "download_transcribe"  # 云端卡无本地素材/占位 或本地卡缺文件
+        action = "skip"
     return {
-        "action": action,
-        "video_id": video.id if video else None,
-        "has_file": file_ok,
-        "has_transcript": tr_ok,
-        "source_posts": len(posts),
-        "source_platforms": sorted({p.platform for p in posts if p.platform in _PLATFORM_PRIORITY}),
+        "action": action, "video_id": video.id if video else None,
+        "has_file": file_ok, "has_transcript": tr_ok, "missing_covers": covers,
+        "source_posts": len(posts), "source_platforms": sorted({p.platform for p in posts}),
     }
 
 
 def submit_media_task(
-    db: Session,
-    *,
-    video_id: int | None = None,
-    work_id: int | None = None,
-    post_id: int | None = None,
+    db: Session, *, video_id: int | None = None, work_id: int | None = None, post_id: int | None = None,
+    part: str = "all",
 ) -> dict:
-    """API 在数据同步成功后调用：预判 + 投递后台补齐任务（下载→自动转写）。"""
-    info = inspect_media(db, video_id=video_id, work_id=work_id, post_id=post_id)
-    if info["action"] == "skip":
-        return {"status": "skip", "action": info["action"], "reason": "已有本地视频与转写，跳过"}
-    asr_plan = None
-    if info["action"] == "transcribe" and info["video_id"]:
+    """同一目标的两个入口短事务去重。仅补图不能吞掉补视频请求，反之亦然。"""
+    ids = {k: v for k, v in dict(video_id=video_id, post_id=post_id, work_id=work_id).items() if v is not None}
+    payload: dict = {**ids, "part": part}
+    posts, video, key = _scope(db, payload)
+    lock_media(db, key)
+    info = inspect_media(db, **ids, part=part)
+    action = info["action"]
+    if action == "skip" and info.get("missing_covers"):
+        action = "cover"
+    receipt = {"action": action, "part": part, "task_id": None, "reason": "", "reason_code": ""}
+    if action == "skip":
+        return {**receipt, "status": "skip", "reason_code": "existing", "reason": "所需内容已齐全"}
+    if action == "transcribe" and video:
         from .ingest import import_plan
-
-        video = db.get(Video, info["video_id"])
-        if video is not None:
-            asr_plan = import_plan(db, video)
-    # R-135：同一素材已在排队/执行中则复用，避免重复下载与重复计费
-    pending = (
-        db.query(BackgroundTask)
-        .filter(BackgroundTask.kind == "platform_media", BackgroundTask.status.in_(["pending", "running"]))
-        .all()
-    )
+        payload["asr_plan"] = import_plan(db, video)
+    if posts:
+        payload["creator_id"] = _video_owner_id(db, posts)
+        payload["source_ids"] = [p.id for p in posts]
+        if post_id:
+            payload["account_id"] = next(p.account_id for p in posts if p.id == post_id)
+    elif video:
+        payload["creator_id"] = video.creator_id
+    pending = db.query(BackgroundTask).filter(
+        BackgroundTask.kind.in_(("platform_media", "card_sync")),
+        BackgroundTask.status.in_(("pending", "running")),
+    ).order_by(BackgroundTask.id)
     for row in pending:
-        try:
-            pl = json.loads(row.payload or "{}")
-        except (TypeError, ValueError):
+        pl = row.payload_dict()
+        same = (any(pl.get(k) == v for k, v in ids.items())
+                or pl.get("post_id") in payload.get("source_ids", [])
+                or (video and pl.get("video_id") == video.id)
+                or (pl.get("work_id") and pl["work_id"] == _work_id_of(posts)))
+        if not same or (part != "cover" and pl.get("part") == "cover"):
             continue
-        if pl.get("asr_plan") != asr_plan:
+        if pl.get("creator_id") and pl["creator_id"] != payload.get("creator_id"):
             continue
-        if (
-            (post_id is not None and int(pl.get("post_id") or 0) == post_id)
-            or (video_id is not None and int(pl.get("video_id") or 0) == video_id)
-            or (work_id is not None and int(pl.get("work_id") or 0) == work_id)
-        ):
-            return {"status": "duplicate", "action": info["action"], "task_id": row.id, "reason": "该素材已在补齐队列中"}
-    payload: dict = {}
-    if video_id is not None:
-        payload["video_id"] = video_id
-    elif work_id is not None:
-        payload["work_id"] = work_id
-    elif post_id is not None:
-        payload["post_id"] = post_id
-    if asr_plan:
-        payload["asr_plan"] = asr_plan
-    task_id = start_task("platform_media", payload, platform_media_task)
-    return {"status": "started", "action": info["action"], "task_id": task_id, "video_id": info["video_id"]}
+        if info["action"] == "transcribe" and pl.get("part") == "video":
+            continue
+        if info.get("missing_covers"):
+            if pl.get("part") == "video":
+                continue
+            if pl.get("post_id") and (pl.get("part") == "cover" or row.kind == "card_sync"):
+                if info["missing_covers"] != [pl["post_id"]]:
+                    continue
+        previous = json_object(row.result)
+        if part != "cover" and previous.get("media_task_id", row.id) != row.id:
+            continue
+        return {**receipt, "status": "duplicate", "task_id": row.id,
+                "reason_code": "in_progress", "reason": "该素材已在补齐队列中"}
+    tid = start_task("platform_media", payload, platform_media_task, session=db)
+    return {**receipt, "status": "started", "task_id": tid, "video_id": info["video_id"]}
 
 
 def _bvid_of(post: PlatformPost) -> str:
@@ -302,184 +360,392 @@ def _pick_source_posts(posts: list[PlatformPost]) -> list[PlatformPost]:
 
     return sorted(
         [p for p in posts if p.platform in _PLATFORM_PRIORITY],
-        key=lambda p: _PLATFORM_PRIORITY.index(p.platform),
+        key=lambda p: (_PLATFORM_PRIORITY.index(p.platform), p.id),
     )
 
 
+def _image_only(post: PlatformPost) -> bool:
+    raw = json_object(post.raw)
+    if post.platform == "xiaohongshu":
+        return raw.get("type") in ("normal", "image") and not raw.get("video_info_v2")
+    return post.platform == "douyin" and bool(raw.get("images")) and not raw.get("video")
+
+
+def _probe_directory() -> None:
+    directory = _videos_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=directory) as probe:
+        probe.write(b"1")
+        probe.flush()
+
+
 def _download_pick(
-    db: Session, posts: list[PlatformPost], on_try=None
+    db: Session, posts: list[PlatformPost], on_try: Callable[[str], None] | None = None,
 ) -> tuple[str, PlatformPost]:
-    """按平台优先级尝试下载；成功返回（文件名, 命中的平台帖），全失败抛 MediaDownloadError。"""
-    settings = get_settings()
-    settings.videos_dir.mkdir(parents=True, exist_ok=True)
-    last_error = ""
+    """先尝试每个平台的备用流；仅明确过期才刷新详情。解析异常不写入进度原文。"""
     from .douyin_account_policy import resolve_data_policy
+    from .platform.base import make_source
+    from .public_post import check_author
 
+    last: Exception = MediaDownloadError("无可用视频源")
+    if posts and all(_image_only(p) for p in posts):
+        raise NoVideo()
+    ready = False
     for post in _pick_source_posts(posts):
-        account = get_visible_account(db, post.account_id)
-        if account is None:
+        if _image_only(post) or post.platform_post_id in ("", "aid:"):
             continue
-        policy = resolve_data_policy(db, account)
-        if policy.is_blocked:
-            raise MediaDownloadError(policy.reason)
+        account = get_visible_account(db, post.account_id)
+        if account is None or not account.enabled:
+            continue
+        if resolve_data_policy(db, account).is_blocked:
+            last = InvalidCredential()
+            continue
+        if not ready:
+            _probe_directory()
+            ready = True
+        platform, pid = post.platform, post.platform_post_id
         try:
-            if on_try is not None:
-                on_try(post.platform)
-            from .platform.base import make_source  # 延迟导入避免循环
-
-            client = make_source(post.platform)
+            if on_try:
+                on_try(platform)
+            client = make_source(platform)
             fetch = getattr(client, "fetch_video_source", None)
             if not callable(fetch):
                 continue
-            source = fetch(
-                post.platform, post.platform_post_id, account=account, prefer_url=post.video_url or ""
-            )
-            if getattr(client, "mode", "") == "real":
-                charge_legacy(db, client)  # real 解析请求计入每日预算
-            title = post.title or post.platform_post_id
-            stem = media_stem(post.platform, title, "视频")
-            if source:
+            stem = media_stem(platform, post.title or pid, "视频")
+            with tempfile.TemporaryDirectory(dir=_videos_dir()) as temp:
+                dest = Path(temp) / "source.mp4"
                 for attempt in range(2):
-                    dest = unique_path(settings.videos_dir, stem, ".mp4")
-                    try:
-                        download_platform_video(source, post.platform, dest)
-                        return dest.name, post
-                    except MediaDownloadError as exc:
-                        last_error = f"{post.platform}: {str(exc)[:160]}"
-                        if attempt == 1:
+                    with refresh_details() if attempt else detail_scope():
+                        try:
+                            source = fetch(platform, pid, account=account, prefer_url="")
+                            if getattr(client, "mode", "") == "real":
+                                charge_legacy(db, client)
+                        except TikHubUnknownResult:
                             raise
-                        # URL 可能过期/卡住：重新解析一次最新地址再试
-                        source = fetch(
-                            post.platform, post.platform_post_id, account=account, prefer_url=""
-                        )
-            # B站：TikHub 当前拿不到流（404）→ yt-dlp 直连兜底（R-078，低清视频+音频）
-            if post.platform == "bilibili":
-                bvid = _bvid_of(post)
-                if not bvid:
-                    last_error = f"{post.platform}: 缺少 BV 号（raw 未存 bvid）"
-                    continue
-                dest = unique_path(settings.videos_dir, stem, ".mp4")
-                cookie = (account.extra() if account else {}).get("cookie") or ""
-                download_bilibili_via_ytdlp(bvid, dest, cookie=cookie)
-                return dest.name, post
-            continue
-        except BudgetExceeded:
+                        except TikHubError as exc:
+                            if platform != "bilibili" or "HTTP 404" not in str(exc):
+                                raise
+                            source = None
+                        detail = getattr(client, "post_detail", None)
+                        if callable(detail) and source:
+                            try:
+                                check_author(account, detail(platform, pid, cached_only=True))
+                            except ValueError as exc:
+                                raise TargetChanged() from exc
+                    bvid, cookie = _bvid_of(post), account.extra().get("cookie") or ""
+                    db.commit()
+                    try:
+                        if source:
+                            download_platform_video(source, platform, dest)
+                        elif platform == "bilibili" and bvid:
+                            download_bilibili_via_ytdlp(bvid, dest, cookie=cookie)
+                        else:
+                            break
+                    except ExpiredVideoURL:
+                        if attempt or not source:
+                            raise
+                        dest.unlink(missing_ok=True)
+                        continue
+                    return publish_file(dest, _videos_dir(), stem, ".mp4").name, post
+        except (BudgetExceeded, OperationPending, TikHubUnknownResult, OSError):
             raise
-        except Exception as exc:  # noqa: BLE001 单平台失败尝试下一个
+        except Exception as exc:
             db.rollback()
-            last_error = f"{post.platform}: {str(exc)[:160]}"
-    raise MediaDownloadError(f"无可用视频源（{last_error or '该作品可能无视频或需登录'}）")
+            last = exc
+    if isinstance(last, (ExpiredVideoURL, InvalidCredential, TargetChanged)):
+        raise last
+    raise MediaDownloadError("无可用视频源") from last
 
 
-def platform_media_task(db: Session, payload: dict, update=None) -> dict:
-    """后台任务：补视频 →（成功且缺转写）自动转写。
+def _ensure_cover(db: Session, result: dict, entry: dict, post: PlatformPost) -> None:
+    from .platform_assets import ensure_post_cover
 
-    update(pct, note) 可选：由 tasks 运行器注入，实时回写进度百分比与阶段说明（R-081）。
-    """
-    def _up(pct: int, note: str = "") -> None:
-        if update is not None:
-            update(pct, note)
-
-    video_id = payload.get("video_id")
-    work_id = payload.get("work_id")
-    post_id = payload.get("post_id")
-    _up(15, "检查视频文件与转写状态…")
-    posts = _posts_of(db, video_id=video_id, work_id=work_id, post_id=post_id)
-    video = _find_video(db, posts, video_id=video_id)
-
-    # 已经有文件+转写，直接跳过（同 work 的另一平台已完成）
-    if has_real_file(video) and has_transcript(video):
-        return {"status": "skip", "reason": "已有本地视频与转写", "video_id": video.id if video else None}
-
-    # R-094：work 级互斥，同合并作品的视频下载/转写只由一个平台执行
-    work_id_for_lock = _work_id_of(posts)
-    claimed = False
-    if work_id_for_lock is not None:
-        with _active_work_media_lock:
-            if work_id_for_lock in _active_work_media:
-                return {
-                    "status": "skip",
-                    "reason": "同合并作品：其它平台正在处理该视频",
-                    "video_id": video.id if video else None,
-                }
-            _active_work_media.add(work_id_for_lock)
-            claimed = True
-
+    entry["cover"] = stage("running")
     try:
-        # 加锁后再检查一次，防止另一线程刚完成
-        video = _find_video(db, posts, video_id=video_id)
-        if has_real_file(video) and has_transcript(video):
-            return {"status": "skip", "reason": "已有本地视频与转写", "video_id": video.id if video else None}
-
-        downloaded = False
-        file_name = ""
-        hit_post: PlatformPost | None = None
-        if not has_real_file(video):
-            _up(35, "准备下载视频…")
-
-            def _on_try(platform: str) -> None:
-                label = {"douyin": "抖音", "xiaohongshu": "小红书", "bilibili": "B站"}.get(platform, platform)
-                _up(40, f"正在下载视频（{label}）…")
-
-            file_name, hit_post = _download_pick(db, posts, on_try=_on_try)
-            if video is None:
-                video = _create_video(db, posts, filename=file_name)
-                if video is None:  # 无主博主：不留死文件，明确失败
-                    (_videos_dir() / file_name).unlink(missing_ok=True)
-                    return {"status": "no_creator", "reason": "未找到主博主，未创建本地素材", "video_id": None}
+        previous = claim(db, result, [f"cover:{post.id}"])
+        if previous:
+            old = next((p["cover"] for p in previous.get("posts", []) if p["post_id"] == post.id), None)
+            if has_post_cover(post):
+                entry["cover"] = stage("existing")
+            elif old and old["state"] in ("failed", "pending_check", "skipped"):
+                entry["cover"] = old
             else:
-                video.filename = file_name
-                video.cover_path = video.cover_path or hit_post.cover_path or ""
-                if not video.platform_post_id:
-                    video.platform_post_id = f"{hit_post.platform}:{hit_post.platform_post_id}"
-                db.commit()
-            downloaded = True
+                entry["cover"] = failure(OperationPending(), "cover")
+        else:
+            entry["cover"] = ensure_post_cover(db, post)
+    except Exception as exc:
+        db.rollback()
+        entry["cover"] = failure(exc, "cover")
+    result.pop("_media_keys", None)
+    result.pop("_waiting", None)
+    save(db, result)
 
-        # 有真实文件但缺转写 => 自动触发转写（复用完整流水线：ASR→校对→预打标签）
-        # R-240 S7：自动转写失败退避中 / 已达次数上限 → 直接跳过，不再占媒体 worker；
-        # 达到上限时一次性通知「可手动重试」（手动转写入口不受退避限制）。
-        transcribed = False
-        transcribe_note = ""
-        if video is not None and has_real_file(video) and not has_transcript(video):
-            from .ingest import asr_backoff_reason, import_video_task, notify_asr_give_up_once
 
-            backoff = asr_backoff_reason(db, video.id)
-            if backoff:
-                transcribe_note = f"转写跳过：{backoff}"
-                _up(96, backoff)
-                notify_asr_give_up_once(db, video)
-            else:
-                _up(88, "语音转写中（可能需要几分钟）…")
-                plan = payload.get("asr_plan") or {"video_id": video.id}
-                if plan["video_id"] != video.id:
-                    raise ValueError("素材关联已变更，请重新发起同步")
-                import_video_task(db, {**plan, "auto": True})
-                transcribed = True
-                _up(96, "转写完成，整理中…")
+def _post_result(post: PlatformPost) -> dict:
+    return {"post_id": post.id, "platform": post.platform, "data": stage("not_requested"),
+            "comments": stage("not_requested"), "cover": stage("not_requested")}
 
-        msg = []
-        if downloaded and hit_post is not None:
-            msg.append(f"已下载视频（{hit_post.platform}）")
-        if transcribed:
-            msg.append("已自动转写")
-        elif transcribe_note:
-            msg.append(transcribe_note)
-        # R-240 S7：纯转写退避跳过 → status=skipped（队列计入 skipped，不再 errors 激增）；
-        # 若本次已下载视频，仍按 done 返回，保证 downloaded 计数如实汇总。
-        status = "skipped" if (transcribe_note and not downloaded) else "done"
-        return {
-            "status": status,
-            "message": "；".join(msg) or "完成",
-            "video_id": video.id if video else None,
-            "downloaded": downloaded,
-            "transcribed": transcribed,
-            "file": video.filename if video else "",
-        }
-    finally:
-        if claimed:
+
+def _binding(posts: list[PlatformPost], video: Video | None) -> tuple:
+    return (
+        [(p.id, p.account_id, p.platform, p.platform_post_id, p.work_id, p.local_video_id) for p in posts],
+        (video.id, video.filename, video.creator_id) if video else None,
+    )
+
+
+def _store_raw(db: Session, video: Video, raw: str, digest: str) -> None:
+    if not raw or has_transcript(video):
+        return
+    db.refresh(video, with_for_update=True)
+    if video.library_hidden_at or video.public_file_sha256 != digest:
+        raise TargetChanged()
+    tr = db.query(Transcript).filter_by(video_id=video.id).with_for_update().one_or_none()
+    if tr is None:
+        tr = Transcript(video_id=video.id)
+        db.add(tr)
+    if tr.asr_status != "done" or not (tr.transcript_text or "").strip():
+        tr.transcript_text = raw
+        tr.asr_status = "done"
+        tr.raw_file_sha256 = digest
+
+
+def _obtain_video(
+    db: Session, payload: dict, result: dict, posts: list[PlatformPost], video: Video | None,
+    keys: dict[int, str], previous: dict | None, update: Callable[[int, str], None],
+) -> Video:
+    """文件发布后在一次事务中复核归属、绑定文件并写阶段。回滚时只清理本次新文件。"""
+    snapshot = _binding(posts, video)
+    directory = _videos_dir()
+    if video and video.filename and Path(video.filename).name == video.filename:
+        old = directory / video.filename
+        try:
+            if not old.is_symlink() and old.stat().st_size and old.is_file():
+                with old.open("rb") as stream:
+                    stream.read(1)
+        except FileNotFoundError:
+            pass
+    copy = None
+    for hit in posts:
+        if not keys[hit.id]:
+            continue
+        copy = find_copy(db, directory, hit, keys[hit.id])
+        if copy:
+            break
+    if copy:
+        _probe_directory()
+        dest = publish_file(copy.path, directory, media_stem(hit.platform, hit.title or hit.platform_post_id, "视频"), ".mp4")
+    else:
+        if previous and previous.get("download", {}).get("state") not in ("existing", "downloaded", "reused"):
+            if previous.get("download", {}).get("state") == "pending_check":
+                raise OperationPending()
+            raise MediaDownloadError("原任务没有可复用文件")
+        if payload.get("budget_exhausted"):
+            raise BudgetExceeded()
+        name, hit = _download_pick(db, posts, on_try=lambda platform: update(42, "正在下载视频…"))
+        dest = directory / name
+    try:
+        digest = file_digest(dest)
+        if copy and digest != copy.digest:
+            raise TargetChanged()
+        hit_id = hit.id
+        db.expire_all()
+        db.query(PlatformPost).filter(PlatformPost.id.in_(keys)).order_by(PlatformPost.id).with_for_update().all()
+        if video:
+            db.refresh(video, with_for_update=True)
+        current, target, _ = _target(db, payload)
+        if _binding(current, target) != snapshot or public_key(db, hit) != keys[hit_id]:
+            raise TargetChanged()
+        if target is None:
+            target = _create_video(db, current, filename=dest.name)
+            if not target:
+                raise TargetChanged()
+        else:
+            target.filename = dest.name
+            if not target.platform_post_id:
+                target.platform_post_id = f"{hit.platform}:{hit.platform_post_id}"
+        target.public_source_key = keys[hit_id]
+        target.public_file_sha256 = digest if keys[hit_id] else None
+        if copy and copy.text and not has_transcript(target):
+            db.flush()
+            _store_raw(db, target, copy.text, digest)
+            result["transcript"] = stage("reused")
+        result.update(video_id=target.id, download=stage("reused" if copy else "downloaded"))
+        save(db, result)
+        return target
+    except Exception:
+        db.rollback()
+        dest.unlink(missing_ok=True)
+        result.update(video_id=None, download=stage("failed"), transcript=stage("pending"))
+        raise
+
+
+def _ensure_transcript(
+    db: Session, payload: dict, video: Video, posts: list[PlatformPost], previous: dict | None,
+) -> dict:
+    from .ingest import asr_backoff_reason, import_plan, import_video_task, notify_asr_give_up_once
+
+    if has_transcript(video):
+        return stage("existing")
+    if video.public_source_key and video.public_file_sha256:
+        for post in posts:
+            if public_key(db, post) != video.public_source_key:
+                continue
+            digest = video.public_file_sha256
+            copy = find_copy(db, _videos_dir(), post, video.public_source_key, digest=digest)
+            if copy and copy.text and digest == file_digest(_videos_dir() / video.filename):
+                _store_raw(db, video, copy.text, digest)
+                return stage("reused")
+    if previous:
+        old = previous.get("transcript") or {}
+        if old.get("state") in ("failed", "deferred", "pending_check"):
+            return old
+        raise OperationPending()
+    if reason := asr_backoff_reason(db, video.id):
+        notify_asr_give_up_once(db, video)
+        return stage("deferred", "asr_backoff", reason)
+    plan = payload.get("asr_plan") or import_plan(db, video)
+    if plan["video_id"] != video.id:
+        raise TargetChanged()
+    args = {**plan, "auto": True, "creator_id": video.creator_id}
+    if posts:
+        p = next((p for p in posts if p.id == payload.get("post_id")), posts[0])
+        args.update(source_post_id=p.id, account_id=p.account_id, work_id=p.work_id, binding=p.local_video_id)
+    import_video_task(db, args)
+    db.refresh(video)
+    if not has_transcript(video):
+        raise RuntimeError("转写结果未保存")
+    return stage("done")
+
+
+def _media_steps(
+    db: Session, payload: dict, result: dict, update: Callable[[int, str], None],
+) -> None:
+    posts, video, key = _target(db, payload)
+    part = payload.get("part", "all")
+    if not payload.get("queue"):
+        if payload.get("task_id") or part == "cover":
+            targets = _cover_targets(posts, payload)
+            result["posts"] = [_post_result(p) for p in (targets if part == "cover" else posts)]
+            for entry, post in zip(result["posts"], targets):
+                if payload.get("budget_exhausted") and not has_post_cover(post):
+                    entry["cover"] = failure(BudgetExceeded(), "cover")
+                    continue
+                update(22, "正在保存平台封面…")
+                _ensure_cover(db, result, entry, post)
+                if entry["cover"]["reason_code"] == "budget_exhausted":
+                    payload = {**payload, "budget_exhausted": True}
+        if part == "cover":
+            return
+    if video and has_real_file(video) and (part == "video" or has_transcript(video)):
+        result.update(video_id=video.id, download=stage("existing"),
+                      transcript=stage("existing" if part == "all" else "not_requested"))
+        return
+    if not posts and not has_real_file(video):
+        result.update(download=stage("skipped", "no_binding", "没有绑定平台，无法补视频"),
+                      transcript=stage("skipped", "missing_video", "无视频，未转写"))
+        return
+    result["download"] = stage("running")
+    keys = {p.id: public_key(db, p) for p in posts}
+    scopes = [v for v in keys.values() if v] if not has_real_file(video) else (
+        [video.public_source_key] if video and video.public_source_key else []
+    )
+    # 单帖首次绑定视频后，其本地标识会改变，保留帖号让新入口也能找到在途转写。
+    previous = claim(db, result, [key, *(f"post:{p.id}" for p in posts), *scopes])
+    posts, video, _ = _target(db, payload)
+    if keys != {p.id: public_key(db, p) for p in posts}:
+        raise TargetChanged()
+    if not has_real_file(video):
+        update(35, "正在检查已有视频…")
+        video = _obtain_video(db, payload, result, posts, video, keys, previous, update)
+        if result["download"]["state"] == "downloaded":
+            previous = None
+    elif video:
+        result.update(video_id=video.id, download=stage("existing"))
+        if part == "video":
+            result["transcript"] = stage("not_requested")
+            return
+    if not video or result["transcript"]["state"] == "reused":
+        return
+    result["transcript"] = stage("running")
+    save(db, result)
+    update(85, "正在检查和补齐转写…")
+    posts, current, _ = _target(db, payload)
+    if not current or current.id != video.id or not has_real_file(current):
+        raise TargetChanged()
+    result["transcript"] = _ensure_transcript(db, payload, current, posts, previous)
+
+
+def _finish(result: dict) -> None:
+    result.pop("_media_keys", None)
+    result.pop("_waiting", None)
+    result["outcome"] = outcome(result)
+    download, transcript = result["download"], result["transcript"]
+    result["downloaded"] = download["state"] == "downloaded"
+    result["transcribed"] = transcript["state"] == "done"
+    status = "done"
+    if result["outcome"] == "failed":
+        status = "failed"
+    elif transcript["state"] == "deferred" and download["state"] == "existing":
+        status = "skipped"
+    elif (download["state"] in ("existing", "skipped") and transcript["state"] != "done"
+          and not any(p["cover"]["state"] == "downloaded" for p in result["posts"])):
+        status = "skip"
+    notes = []
+    if download["state"] == "downloaded":
+        notes.append("已下载视频")
+    if download["state"] == "reused":
+        notes.append("已复用视频")
+    if transcript["state"] in ("done", "reused"):
+        notes.append("已自动转写" if transcript["state"] == "done" else "已复用原始转写")
+    for p in result["posts"]:
+        if p["cover"]["state"] == "downloaded":
+            notes.append("已保存封面")
+        notes.extend(p[k]["reason"] for k in ("comments", "cover") if p[k]["reason"])
+    notes.extend(p["reason"] for p in (download, transcript) if p["reason"])
+    message = "；".join(dict.fromkeys(notes)) or ("所需内容已齐全" if status == "skip" else "完成")
+    result.update(status=status, message=message[:240])
+
+
+@detail_scope()
+def platform_media_task(db: Session, payload: dict, update: Callable[[int, str], None] | None = None) -> dict:
+    """平台队列已保存的单帖结果与单卡共用同一套视频和转写流程。"""
+    up = update or (lambda pct, note: None)
+    result = payload.get("result") or {
+        "task_id": payload.get("task_id"), "outcome": "running", "video_id": None,
+        "download": stage("not_requested" if payload.get("part") == "cover" else "pending"),
+        "transcript": stage("not_requested"), "posts": [],
+    }
+    guarded = None
+    if not payload.get("task_id"):
+        posts, _, _ = _scope(db, payload)
+        guarded = _work_id_of(posts)
+        if guarded:
             with _active_work_media_lock:
-                _active_work_media.discard(work_id_for_lock)
-
+                if guarded in _active_work_media:
+                    return {"status": "skip", "reason": "同合并作品：其它平台正在处理该视频"}
+                _active_work_media.add(guarded)
+    try:
+        _media_steps(db, payload, result, up)
+    except Exception as exc:
+        db.rollback()
+        if not payload.get("task_id") and isinstance(exc, MediaDownloadError):
+            raise
+        if result["download"]["state"] in ("downloaded", "existing", "reused"):
+            result["transcript"] = failure(exc, "transcript")
+        elif payload.get("part") == "cover":
+            result["posts"] = [{"post_id": payload.get("post_id"), "platform": "",
+                                "data": stage("not_requested"), "comments": stage("not_requested"),
+                                "cover": failure(exc, "cover")}]
+        else:
+            result["download"] = failure(exc, "download")
+            result["transcript"] = stage("skipped", "missing_video", "无视频，未转写")
+    finally:
+        if guarded:
+            with _active_work_media_lock:
+                _active_work_media.discard(guarded)
+    _finish(result)
+    save(db, result)
+    return result
 
 
 def _fail_remaining(db, remaining: list[tuple[int, int]], reason: str) -> int:
@@ -512,7 +778,7 @@ def _queue_light_card(db: Session, post_id: int) -> bool:
         info = inspect_media(db, post_id=post_id)
     except Exception:  # noqa: BLE001
         return False
-    if info.get("action") == "skip":
+    if info.get("action") in ("skip", "cover"):
         return True
     if info.get("action") == "transcribe" and info.get("video_id"):
         try:
@@ -524,169 +790,145 @@ def _queue_light_card(db: Session, post_id: int) -> bool:
     return False
 
 
-def run_card_sync_queue(db: Session, items: list[tuple[int, int]], with_media: bool = True) -> dict:
-    """R-093/R-094/R-163/R-240：逐素材异步队列（**进程级共享媒体池**，独立 Session）。
+def _queue_post(
+    db: Session, payload: dict, task: BackgroundTask, result: dict, cancel: threading.Event, with_media: bool,
+) -> None:
+    from .douyin_account_policy import resolve_data_policy
+    from .platform_sync import sync_post_comments
 
-    - 先按平台优先级（抖音→小红书→B站）排序，同一合并作品的多个平台帖只下载/转写一次；
-    - R-240 M8：轻卡（已有文件+转写 / 转写退避中）优先执行，重卡后置；消费者改用进程级共享
-      媒体执行器（`gather_media`，总并发=ECHO_SYNC_MEDIA_CONCURRENCY），多个博主队列共享同一个池；
-    - 每条：采集评论/素材数据（各平台独立） →（daily 带媒体）缺视频下载/自动转写 → 完成/失败；
-    - 任一条 `BudgetExceeded` 触发取消标记，未开始的条目标记失败；
-    - 任何非正常结束（失败/超时/无有效语音）都会 push 通知。
-    """
+    def update(pct: int, note: str) -> None:
+        task.progress, task.note, task.status = pct, note[:255], "running"
+        save(db, result)
+        publish("task.update", {"id": task.id, "status": "running", "progress": pct, "note": note})
+
+    update(12, "正在同步素材评论…")
+    posts, _, _ = _target(db, payload)
+    post = next(p for p in posts if p.id == payload["post_id"])
+    item = result["posts"][0]
+    account = get_visible_account(db, post.account_id)
+    try:
+        if resolve_data_policy(db, account).is_blocked:
+            raise InvalidCredential()
+        if cancel.is_set():
+            raise BudgetExceeded()
+        ensure_budget(db)
+        with operation_stage("account", post.account_id):
+            comments = sync_post_comments(db, post, limit=50, charge=True, account=account)
+        result["comments"] = int(comments.get("added") or 0) + int(comments.get("updated") or 0)
+        result["pool"] = int(comments.get("pool_added") or 0)
+        item["comments"] = stage("updated")
+    except Exception as exc:
+        db.rollback()
+        if isinstance(exc, BudgetExceeded):
+            cancel.set()
+        item["comments"] = failure(exc, "comments")
+    save(db, result)
+    if not with_media:
+        return
+    if cancel.is_set() and not has_post_cover(post):
+        item["cover"] = failure(BudgetExceeded(), "cover")
+    else:
+        update(22, "正在保存平台封面…")
+        _ensure_cover(db, result, item, post)
+        if item["cover"]["reason_code"] == "budget_exhausted":
+            cancel.set()
+    if result["media_task_id"] != task.id:
+        result["download"] = result["transcript"] = stage("skipped", "merged", "同合并作品由另一平台处理")
+        return
+    media = platform_media_task(db, {**payload, "queue": True, "task_id": task.id,
+                                    "result": result, "budget_exhausted": cancel.is_set()}, update)
+    result.update(media)
+    if result["download"]["reason_code"] == "budget_exhausted":
+        cancel.set()
+
+
+@detail_scope()
+def run_card_sync_queue(db: Session, items: list[tuple[int, int]], with_media: bool = True) -> dict:
+    """按平台优先级选媒体负责人，轻卡先执行。回执按输入顺序逐帖返回。"""
     from .sync_pool import gather_media, new_cancel, session_factory
 
-    stats = {"downloaded": 0, "transcribed": 0, "skipped": 0, "errors": 0, "comments": 0, "pool": 0}
-    prio = {"douyin": 0, "xiaohongshu": 1, "bilibili": 2}
-    ordered = []
-    for post_id, tid in items:
-        post = visible_platform_posts(db).filter(PlatformPost.id == post_id).first()
-        ordered.append((prio.get(post.platform, 9) if post else 9, post_id, tid))
-    ordered.sort(key=lambda x: x[0])
-    items = [(a, b) for _, a, b in ordered]
-
-    # R-094：同一合并作品只处理一次 —— 主线程按排序确定性地标记「后续重复」跳过（避免并发竞态重复下载）
-    seen_work: set[int] = set()
+    order: list[tuple[int, int, int, str]] = []
+    for post_id, task_id in items:
+        posts, _, key = _scope(db, {"post_id": post_id})
+        post = next((p for p in posts if p.id == post_id), None)
+        priority = _PLATFORM_PRIORITY.index(post.platform) if post else 9
+        order.append((priority, post_id, task_id, key))
+    leaders: dict[str, int] = {}
     prepared: list[dict] = []
-    for idx, (post_id, task_id) in enumerate(items, start=1):
-        post = visible_platform_posts(db).filter(PlatformPost.id == post_id).first()
-        work_id = post.work_id if post else None
-        skip = False
-        if work_id:
-            if work_id in seen_work:
-                skip = True
-            else:
-                seen_work.add(work_id)
-        prepared.append(
-            {
-                "post_id": post_id,
-                "task_id": task_id,
-                "idx": idx,
-                "skip": skip,
-                # R-240 M8：轻卡（已有文件+转写 / 转写退避中）优先，重卡后置
-                "light": _queue_light_card(db, post_id),
-            }
-        )
-    # R-240 M8：轻卡优先执行（只调顺序、不改结果）；展示序号按新顺序重排
-    prepared.sort(key=lambda pitem: (0 if pitem["light"] else 1, pitem["idx"]))
-    for new_idx, pitem in enumerate(prepared, start=1):
-        pitem["idx"] = new_idx
-
-    total = len(prepared)
+    for _, post_id, task_id, key in sorted(order):
+        leader = leaders.setdefault(key, task_id)
+        prepared.append({"post_id": post_id, "task_id": task_id, "media_task_id": leader,
+                         "light": _queue_light_card(db, post_id)})
+    prepared.sort(key=lambda item: not item["light"])
     cancel = new_cancel()
-    stats_lock = threading.Lock()
     new_session = session_factory(db)
 
-    def _one(pitem: dict) -> dict:
-        post_id = pitem["post_id"]
-        task_id = pitem["task_id"]
-        idx = pitem["idx"]
-        s = new_session()
-        try:
-            row = s.get(BackgroundTask, task_id)
+    def one(entry: dict) -> dict:
+        post_id, task_id = entry["post_id"], entry["task_id"]
+        with new_session() as s:
+            task = s.get(BackgroundTask, task_id)
             post = s.get(PlatformPost, post_id)
-            title = (post.title if post else "") or "素材"
-
-            def _up(pct: int | None = None, note: str = "") -> None:
-                t = s.get(BackgroundTask, task_id)
-                if t is None:
-                    return
-                if pct is not None:
-                    t.progress = max(0, min(100, int(pct)))
-                if note:
-                    t.note = note[:255]
-                t.status = "running"
-                s.commit()
-                publish(
-                    "task.update",
-                    {"id": task_id, "status": "running", "progress": t.progress, "note": t.note or "", "payload": {"post_id": post_id}},
-                )
-
-            def _fail(err: str) -> None:
-                t = s.get(BackgroundTask, task_id)
-                if t is not None:
-                    t.status = "failed"
-                    t.error = err[:500]
-                    s.commit()
-                    publish(
-                        "task.update",
-                        {"id": task_id, "status": "failed", "progress": t.progress or 0, "note": t.note or "", "error": err[:500], "payload": {"post_id": post_id}},
-                    )
-                # R-094：非正常结果必通知
-                try:
-                    push_notification(
-                        s, kind="card_sync", status="failed",
-                        title="素材同步失败",
-                        message=f"「{title[:60]}」：{err[:200]}",
-                        target="/videos",
-                    )
-                except Exception:  # noqa: BLE001 通知失败不影响
-                    s.rollback()
-
-            def _done(note: str = "完成") -> None:
-                t = s.get(BackgroundTask, task_id)
-                if t is not None:
-                    t.status = "done"
-                    t.progress = 100
-                    t.note = note
-                    s.commit()
-                    publish(
-                        "task.update",
-                        {"id": task_id, "status": "done", "progress": 100, "note": note, "payload": {"post_id": post_id}},
-                    )
-
-            # 本地增量：即使后续媒体步骤失败，已完成的评论/灵感池计数也要如实汇总（R-140 回归保护）
-            local = {"downloaded": 0, "transcribed": 0, "skipped": 0, "errors": 0, "comments": 0, "pool": 0}
-            if cancel.is_set():  # 预算已耗尽：未开始的条目直接失败
-                _fail("已取消：同步预算不足")
-                local["errors"] += 1
-                return local
+            if not task or not post:
+                _fail_remaining(s, [(post_id, task_id)], "素材已不可用")
+                return {}
+            payload = {**task.payload_dict(), "post_id": post_id}
+            item = _post_result(post)
+            item.update(data=stage("updated"), comments=stage("pending"),
+                        cover=stage("pending" if with_media else "not_requested"))
+            result = {
+                "post_id": post_id, "task_id": task_id, "media_task_id": entry["media_task_id"],
+                "video_id": None, "posts": [item], "outcome": "running",
+                "download": stage("pending" if with_media else "not_requested"),
+                "transcript": stage("not_requested"),
+            }
             try:
-                if post is None:
-                    raise MediaDownloadError("作品不存在")
-                _up(max(row.progress if row else 0, 12), f"正在同步素材数据/评论（{idx}/{total}）…")
-                ensure_budget(s)  # R-135：预算预检，不足直接抛 → 取消剩余队列
-                from .platform_sync import sync_post_comments  # 延迟导入避免循环
-
-                cres = sync_post_comments(s, post, limit=50, charge=True)
-                local["comments"] += int(cres.get("added") or 0) + int(cres.get("updated") or 0)
-                local["pool"] += int(cres.get("pool_added") or 0)  # R-140：评论按限量进灵感池
-                if with_media:
-                    if pitem["skip"]:
-                        # R-094：同合并作品的视频由平台优先级最高的帖子下载/转写，本条只同步本平台数据
-                        res = {"status": "skip", "reason": "同合并作品：视频由其它平台处理，本平台数据已同步", "video_id": None}
-                        _up(max(row.progress if row else 0, 40), "同合并作品：视频由其它平台处理，本平台数据已同步…")
-                    else:
-                        res = platform_media_task(s, {"post_id": post_id}, _up)
-                    if res.get("status") == "done":
-                        if res.get("downloaded"):
-                            local["downloaded"] += 1
-                        if res.get("transcribed"):
-                            local["transcribed"] += 1
-                    else:
-                        local["skipped"] += 1
-                _done(res.get("message") or res.get("reason") or "完成")
-                return local
-            except BudgetExceeded:
+                _queue_post(s, payload, task, result, cancel, with_media)
+            except Exception as exc:
                 s.rollback()
-                _fail("预算不足，停止素材队列")
-                cancel.set()
-                local["errors"] += 1
-                return local
-            except Exception as exc:  # noqa: BLE001 单条失败不影响其它（已通知）
-                s.rollback()
-                _fail(str(exc))
-                local["errors"] += 1
-                return local
-        finally:
-            s.close()
+                for field in ("comments", "cover"):
+                    if item[field]["state"] in ("pending", "running"):
+                        item[field] = failure(exc, field)
+                if result["download"]["state"] in ("pending", "running"):
+                    result["download"] = failure(exc, "download")
+            _finish(result)
+            task.status = "failed" if result["outcome"] == "failed" else "done"
+            task.progress = 100
+            task.note = result["message"]
+            task.error = result["message"] if task.status == "failed" else ""
+            save(s, result)
+            publish("task.update", {"id": task_id, "status": task.status, "progress": 100, "note": task.note})
+            if result["outcome"] in ("failed", "partial", "pending_check"):
+                try:
+                    push_notification(s, kind="card_sync", status="failed", title="素材同步未全部完成",
+                                      message=result["message"], target="/videos")
+                except Exception:
+                    s.rollback()
+            return result
 
-    def _merge(_item: object, res: object) -> None:
-        if not isinstance(res, dict):
-            return
-        with stats_lock:
-            for key in ("downloaded", "transcribed", "skipped", "errors", "comments", "pool"):
-                stats[key] += int(res.get(key) or 0)
-
-    gather_media(_one, prepared, on_result=_merge)
+    by_task: dict[int, dict] = {}
+    for entry, value in gather_media(one, prepared):
+        tid = entry["task_id"]
+        if isinstance(value, dict) and value:
+            by_task[tid] = value
+        else:
+            _fail_remaining(db, [(entry["post_id"], tid)], "素材任务中断，请核对结果")
+    results = [by_task[tid] for _, tid in items if tid in by_task]
+    stats: dict = {"items": results, "errors": len(items) - len(results),
+                   "downloaded": 0, "reused": 0, "existing": 0, "transcribed": 0,
+                   "skipped": 0, "comments": 0, "pool": 0, "cover_saved": 0,
+                   "cover_existing": 0, "cover_failed": 0}
+    for row in results:
+        item = row["posts"][0]
+        for name in ("comments", "pool", "transcribed"):
+            stats[name] += int(row.get(name) or 0)
+        state = row["download"]["state"]
+        if state in ("downloaded", "reused", "existing"):
+            stats[state] += 1
+        if row["status"] in ("skip", "skipped"):
+            stats["skipped"] += 1
+        if any(p["state"] in ("failed", "pending_check") for p in (row["download"], row["transcript"], item["comments"])):
+            stats["errors"] += 1
+        cover_key = {"downloaded": "cover_saved", "existing": "cover_existing", "failed": "cover_failed"}
+        if counter := cover_key.get(item["cover"]["state"]):
+            stats[counter] += 1
     return stats

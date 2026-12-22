@@ -624,8 +624,13 @@ def platform_breakdown_map(db: Session, videos: list) -> dict[int, list[dict]]:
     一次绑定作品 IN + 一次 platform_post_id 精确匹配 + 一次统计 IN（升序覆盖）。
     供 `opportunity`（归因/周包）与 `prompt_service.learning_material` 共用。
     """
-    from ..models.platform import PlatformPost, PlatformPostStat
+    from ..models.platform import CreatorAccount, PlatformPost, PlatformPostStat
+    from .video_query import library_posts
 
+    posts = library_posts(db).join(CreatorAccount).order_by(PlatformPost.id).add_columns(
+        CreatorAccount.creator_id
+    )
+    owners = {v.id: v.creator_id for v in videos}
     video_ids = [v.id for v in videos]
     if not video_ids:
         return {}
@@ -639,21 +644,22 @@ def platform_breakdown_map(db: Session, videos: list) -> dict[int, list[dict]]:
         bound[vid].append(post)
 
     # 1) 直接绑定本地素材的作品
-    for post in db.query(PlatformPost).filter(PlatformPost.local_video_id.in_(video_ids)).all():
-        if post.local_video_id in bound:
+    for post, owner in posts.filter(PlatformPost.local_video_id.in_(video_ids)).all():
+        if post.local_video_id in bound and owners[post.local_video_id] in (None, owner):
             _add(post.local_video_id, post)
     # 2) 同 work 的跨平台作品
     work_ids = sorted({v.work_id for v in videos if v.work_id})
     if work_ids:
         work_posts: dict[int, list[Any]] = {}
-        for post in db.query(PlatformPost).filter(PlatformPost.work_id.in_(work_ids)).all():
+        for post, owner in posts.filter(PlatformPost.work_id.in_(work_ids)).all():
             work_id = post.work_id
             if work_id is not None:
-                work_posts.setdefault(work_id, []).append(post)
+                work_posts.setdefault(work_id, []).append((post, owner))
         for v in videos:
             if v.work_id:
-                for post in work_posts.get(v.work_id, []):
-                    _add(v.id, post)
+                for post, owner in work_posts.get(v.work_id, []):
+                    if v.creator_id in (None, owner):
+                        _add(v.id, post)
     # 3) video.platform_post_id（"platform:external_id"）兜底
     keys: dict[int, tuple[str, str]] = {}
     for v in videos:
@@ -663,13 +669,15 @@ def platform_breakdown_map(db: Session, videos: list) -> dict[int, list[dict]]:
             keys[v.id] = (platform, ext)
     if keys:
         ext_ids = sorted({ext for _platform, ext in keys.values()})
-        found: dict[tuple[str, str], list[Any]] = {}
-        for post in db.query(PlatformPost).filter(PlatformPost.platform_post_id.in_(ext_ids)).all():
-            found.setdefault((post.platform, post.platform_post_id), []).append(post)
+        found: dict[tuple[int, str, str], list[Any]] = {}
+        for post, owner in posts.filter(PlatformPost.platform_post_id.in_(ext_ids)).all():
+            found.setdefault((owner, post.platform, post.platform_post_id), []).append(post)
         for v in videos:
-            matches = found.get(keys.get(v.id, ("", ""))) if v.id in keys else None
-            if matches:
-                _add(v.id, matches[0])
+            if v.id in keys and v.creator_id:
+                platform, ext = keys[v.id]
+                matches = found.get((v.creator_id, platform, ext), [])
+                if len(matches) == 1 and not matches[0].local_video_id:
+                    _add(v.id, matches[0])
 
     # 每个素材每个平台取第一个绑定作品 → 每个作品最新一条统计（升序覆盖）
     chosen: dict[int, dict[str, Any]] = {}
