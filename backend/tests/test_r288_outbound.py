@@ -210,7 +210,7 @@ def test_daily_rerun_uses_new_start_and_never_claims_completed(db: Session, monk
     sends: list[int] = []
     engine = db.get_bind()
 
-    def fetch(*args: object) -> list:
+    def fetch(*args: object, **kwargs: object) -> list:
         sends.append(1)
         if len(sends) == 1:
             with Session(engine) as other:
@@ -221,8 +221,6 @@ def test_daily_rerun_uses_new_start_and_never_claims_completed(db: Session, monk
         return []
 
     monkeypatch.setattr(pipeline, "fetch_and_store", fetch)
-    monkeypatch.setattr(pipeline, "send_daily_digest", lambda *_: True)
-    monkeypatch.setattr(pipeline, "send_failure_alert", lambda *_: False)
     monkeypatch.setattr(pipeline, "push_daily_best", lambda *_: None)
     monkeypatch.setattr(pipeline, "_compose_daily_candidates", lambda *a, **kw: [])
     monkeypatch.setattr(pipeline_api, "start_task", lambda *a: pytest.fail("运行中不能再次入队"))

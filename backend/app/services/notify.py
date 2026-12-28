@@ -1,123 +1,162 @@
-"""邮件推送：QQ SMTP（每日选题 + 失败告警）。未配置/配置非法时安全跳过（开发模式）。
-
-R-140：邮件是**次要通道**，它的失败不能反过来把「已经生成好的稿子」判为失败——
-之前 `server.login` 抛 `UnicodeEncodeError` 会把整轮流水线置 failed（3 篇稿子白生成、还报 failed）。
-现在：
-1. `mail_config_problem()` 提前校验（缺失 / 非 ASCII 占位符 / 不是邮箱）并给出可读原因；
-2. `_send` 把 SMTP 异常收敛成「记录日志 + 返回 False」，不再向上抛；
-3. 调用方（流水线）把原因写进 `run.error` 与完成通知，做到「不静默、不炸穿」。
-"""
+"""邮件推送。晨报按日和类别记录 SMTP 受理结果，通用告警仍返回布尔值。"""
 
 from __future__ import annotations
 
+import json
+import re
 import smtplib
+from collections.abc import Callable
+from dataclasses import dataclass
 from email.header import Header
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from typing import Any
 
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
 from ..core.digest import build_digest_html, build_failure_html
 from ..core.log import get_logger
-from ..models.hot_topic import TopicCandidate
+from ..core.timeutil import now
+from ..models.kv import Kv
 
 log = get_logger("notify")
 
 
-def mail_config_problem(settings=None) -> str:
-    """邮件配置是否可用；返回可读原因（空串 = 可用）。"""
+def mail_config_problem(settings: Any = None) -> str:
+    """只返回固定诊断，不回显配置值。"""
     s = settings or get_settings()
-    user = str(getattr(s, "smtp_user", "") or "").strip()
-    code = str(getattr(s, "smtp_auth_code", "") or "").strip()
-    to = str(getattr(s, "mail_to", "") or "").strip()
-    if not (user and code and to):
-        return "未配置 SMTP（.env 需填 ECHO_SMTP_USER / ECHO_SMTP_AUTH_CODE / ECHO_MAIL_TO）"
-    bad = [
-        name
-        for name, value in (
-            ("ECHO_SMTP_USER", user),
-            ("ECHO_SMTP_AUTH_CODE", code),
-            ("ECHO_MAIL_TO", to),
-        )
-        if not value.isascii()
-    ]
-    if bad:
-        return (
-            "、".join(bad)
-            + " 含非 ASCII 字符（多半是 .env 里直接抄了说明文字/占位符未替换），请填真实值"
-        )
-    if "@" not in to:
-        return f"ECHO_MAIL_TO 不是合法邮箱：{to[:40]}"
+    user = str(getattr(s, "smtp_user", "") or "")
+    code = str(getattr(s, "smtp_auth_code", "") or "")
+    to = str(getattr(s, "mail_to", "") or "")
+    if not (user.strip() and code.strip() and to.strip()):
+        return "未配置 SMTP，请检查发件账号、授权码和收件人"
+    for name, value in (("ECHO_SMTP_USER", user), ("ECHO_SMTP_AUTH_CODE", code), ("ECHO_MAIL_TO", to)):
+        if not value.isascii():
+            return f"{name} 含非 ASCII 字符"
+        if not value.isprintable():
+            return f"{name} 含非法控制字符"
+    if not re.fullmatch(r"[^\s@,;<>]+@[^\s@,;<>]+", to):
+        return "ECHO_MAIL_TO 不是合法邮箱"
     return ""
 
 
-def _send(subject: str, html: str, settings=None) -> bool:
-    """发信；返回是否真正发出。配置非法或发送失败都返回 False（原因见日志/调用方）。"""
-    settings = settings or get_settings()
+@dataclass(frozen=True)
+class MailResult:
+    status: str
+    reason: str
+
+    def note(self, label: str) -> str:
+        if self.status == "accepted":
+            return ""
+        return f"{label}邮件未确认：{self.reason}" if self.status == "unknown" else f"{label}邮件未发送：{self.reason}"
+
+
+def _deliver(subject: str, html: str, settings: Any) -> MailResult:
     problem = mail_config_problem(settings)
     if problem:
-        log.warning("邮件未发送：%s", problem)
-        return False
-    msg = MIMEMultipart("alternative")
-    # 中文主题必须 RFC2047 编码（不编码的话 smtplib 会在 ASCII 编码阶段炸掉）；纯 ASCII 保持原样
-    msg["Subject"] = subject if subject.isascii() else Header(subject, "utf-8").encode()
-    msg["From"] = settings.smtp_user
-    msg["To"] = settings.mail_to
-    msg.attach(MIMEText(html, "html", "utf-8"))
+        return MailResult("skipped", problem)
+    phase = "构造邮件"
+    result = None
     try:
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = subject if subject.isascii() else Header(subject, "utf-8").encode()
+        msg["From"] = settings.smtp_user
+        msg["To"] = settings.mail_to
+        msg.attach(MIMEText(html, "html", "utf-8"))
+        body = msg.as_bytes()
+        phase = "SMTP 连接"
         with smtplib.SMTP_SSL(settings.smtp_host, settings.smtp_port, timeout=30) as server:
+            phase = "SMTP 认证"
             server.login(settings.smtp_user, settings.smtp_auth_code)
-            server.sendmail(settings.smtp_user, [settings.mail_to], msg.as_bytes())
-    except Exception as exc:  # noqa: BLE001 邮件失败不该炸穿调用方（流水线/定时任务）
-        log.exception("邮件发送失败：%s", exc)
-        return False
-    return True
+            phase = "SMTP 提交"
+            refused = server.sendmail(settings.smtp_user, [settings.mail_to], body)
+            if isinstance(refused, dict):
+                result = (MailResult("failed", "SMTP 拒收") if refused
+                          else MailResult("accepted", "SMTP 已接受，投递未确认"))
+    except Exception as exc:
+        if result is not None:  # QUIT 失败不改变 DATA 已取得的回执。
+            return result
+        if phase != "SMTP 提交":
+            return MailResult("failed", f"{phase}失败")
+        if isinstance(exc, (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused, smtplib.SMTPDataError)):
+            return MailResult("failed", "SMTP 明确拒收")
+        return MailResult("unknown", "SMTP 提交中断，请核对服务端记录，勿重复发送")
+    return result or MailResult("unknown", "未取得 SMTP 回执，请核对")
 
 
-def send_daily_digest(db: Session, run_date: str, settings=None) -> bool:
-    """发送某天选题邮件；返回是否真正发出（False=未配置 SMTP）。"""
-    settings = settings or get_settings()
-    candidates = (
-        db.query(TopicCandidate)
-        .filter(TopicCandidate.run_date == run_date)
-        .order_by(TopicCandidate.score.desc())
-        .all()
-    )
-    from ..models.draft import Draft
+def _send(subject: str, html: str, settings: Any = None) -> bool:
+    result = _deliver(subject, html, settings or get_settings())
+    if result.status != "accepted":
+        log.warning("邮件未确认：%s", result.reason)
+    return result.status == "accepted"
 
-    items = []
-    for c in candidates:
-        draft = db.get(Draft, c.draft_id) if c.draft_id else None
-        items.append(
-            {
-                "title": c.title,
-                "platform": c.platform,
-                "score": c.score,
-                "reason": c.reason,
-                "draft_id": c.draft_id,
-                "cover_text": draft.cover_text if draft else "",
-                "script": draft.script if draft else "",
-            }
-        )
+
+def daily_mail(db: Session, run_date: str, kind: str, send: Callable[[], MailResult]) -> MailResult:
+    """先持久认领，再发信。仅明确失败或配置跳过允许下一轮重试。"""
+    key = f"daily_mail:{run_date}:{kind}"
+    flag = f"daily_best_pushed:{run_date}"
+
+    def record(session: Session, result: MailResult, *, claim: bool = False) -> MailResult:
+        if claim:
+            session.execute(insert(Kv).values(key=key, value='{"state":"new","history":[]}')
+                            .on_conflict_do_nothing())
+        row = session.query(Kv).filter_by(key=key).with_for_update().populate_existing().one()
+        ledger = json.loads(row.value)
+        state = ledger["state"]
+        if claim and state == "new" and kind == "best" and session.get(Kv, flag) is not None:
+            state = ledger["state"] = "unknown"
+        if claim and state not in ("new", "failed", "skipped"):
+            result = MailResult("skipped", "本日该类邮件已获 SMTP 接受" if state == "accepted"
+                                else "此前发送中或结果待核对，已阻止重发")
+        else:
+            ledger["state"] = result.status
+        ledger["history"].append({"time": now().isoformat(), "status": result.status, "reason": result.reason})
+        row.value = json.dumps(ledger, ensure_ascii=False)
+        if kind == "best" and result.status == "accepted":
+            session.execute(insert(Kv).values(key=flag, value="1").on_conflict_do_nothing())
+        session.commit()
+        if claim and result.status == "skipped":
+            # 历史记本次跳过，调用方按实际状态决定是否还可重试。
+            return MailResult("accepted" if state == "accepted" else "unknown", result.reason)
+        return result
+
+    try:
+        with Session(db.get_bind()) as session:
+            claim = record(session, MailResult("sending", "已认领，等待 SMTP 回执"), claim=True)
+            if claim.status != "sending":
+                return claim
+            try:
+                result = send()
+            except Exception:
+                result = MailResult("unknown", "发送过程异常，请核对服务端记录")
+            return record(session, result)
+    except Exception:
+        log.error("晨报回执不可用（%s），暂停发送或重试", key)
+        return MailResult("unknown", "回执不可用，请核对服务端记录")
+
+
+def send_daily_digest(items: list[dict], run_date: str, settings: Any) -> MailResult:
     html = build_digest_html(items, settings.web_base_url)
-    subject = f"【echo】今日选题与脚本（{run_date}）"
-    return _send(subject, html, settings)
+    return _deliver(f"【echo】今日选题与脚本（{run_date}）", html, settings)
 
 
-def send_daily_best(item: dict, run_date: str, settings=None) -> bool:
-    """R-208：推送「今日最佳」单篇（选题理由 + 口播稿全文），复用每日 digest 模板。"""
+def send_daily_best(item: dict, run_date: str, settings: Any = None) -> MailResult:
     settings = settings or get_settings()
     html = build_digest_html([item], settings.web_base_url)
     subject = f"【echo】今日最佳（{run_date}）：{str(item.get('title', ''))[:30]}"
-    return _send(subject, html, settings)
+    return _deliver(subject, html, settings)
 
 
-def send_failure_alert(db: Session, run: object, settings=None) -> bool:
-    settings = settings or get_settings()
-    html = build_failure_html(str(getattr(run, "error", "未知错误")))
-    subject = f"【echo】今日流水线运行失败（{getattr(run, 'run_date', '')}）"
-    return _send(subject, html, settings)
+def send_daily_status(summary: str, run_date: str, settings: Any) -> MailResult:
+    html = (
+        "<html><body><h2>echo · 本次没有合格稿</h2>"
+        f"<p>{summary}</p>"
+        "<p>请在 ECHO「脚本工作台」打开当天草稿，核对原句和来源，补充真实材料后再复核。"
+        "如未生成草稿或有技术异常，请先检查上游与模型运行记录再重跑。</p></body></html>"
+    )
+    return _deliver(f"【echo】晨间状态（{run_date}）", html, settings)
 
 
 def send_alert(subject: str, detail: str, settings=None) -> bool:

@@ -160,7 +160,6 @@ def _pipeline_candidates() -> list[dict]:
 
 def _pipeline_no_side_channels(monkeypatch, pl):
     monkeypatch.setattr(pl, "fetch_and_store", lambda *_a, **_k: [])
-    monkeypatch.setattr(pl, "send_daily_digest", lambda *_a, **_k: True)
     monkeypatch.setattr(pl, "push_daily_best", lambda *_a, **_k: None)
 
 
@@ -228,7 +227,7 @@ def test_pipeline_single_failure_keeps_other_drafts(db, monkeypatch):
     run = pl.run_daily_pipeline(db, force=True)
 
     assert run.status == "done" and run.generated_count == 2
-    assert "生成失败" in run.error and "坏选题" in run.error
+    assert "生成失败" in run.error and "第2篇技术异常" in run.error and "坏选题" not in run.error
     rows = db.query(TopicCandidate).order_by(TopicCandidate.id).all()
     assert [r.title for r in rows] == ["选题A", "选题C"]
 
@@ -241,7 +240,6 @@ def test_pipeline_all_fail_marks_failed(db, monkeypatch):
     _pipeline_no_side_channels(monkeypatch, pl)
     monkeypatch.setattr(pl, "_compose_daily_candidates", lambda *_a, **_k: _pipeline_candidates())
     monkeypatch.setattr(pl, "get_settings", lambda: types.SimpleNamespace(pipeline_generate_concurrency=2))
-    monkeypatch.setattr(pl, "send_failure_alert", lambda *_a, **_k: False)
 
     def _boom(session, topic, settings=None):
         raise RuntimeError("模型全挂")

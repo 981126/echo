@@ -47,17 +47,17 @@ def test_mark_stale_pipeline_runs_on_startup(db):
 
 
 def test_pipeline_failure_raises_and_marks_failed(db, monkeypatch):
-    def _boom(_db, _settings):
+    def _boom(_db, _settings, **_kwargs):
         raise RuntimeError("热点源挂了")
 
     monkeypatch.setattr(pipeline_mod, "fetch_and_store", _boom)
-    monkeypatch.setattr(pipeline_mod, "send_failure_alert", lambda *_a, **_k: False)
 
     with pytest.raises(PipelineError) as exc:
         run_daily_pipeline(db)
-    assert "热点源挂了" in str(exc.value)
+    assert "上游采集异常" in str(exc.value) and "热点源挂了" not in str(exc.value)
     run = db.query(PipelineRun).order_by(PipelineRun.id.desc()).first()
-    assert run is not None and run.status == "failed" and "热点源挂了" in run.error
+    assert run is not None and run.status == "failed" and "上游采集异常" in run.error
+    assert "热点源挂了" not in run.error
 
 
 def test_pipeline_fresh_running_is_skipped(db, monkeypatch):
@@ -80,9 +80,8 @@ def test_pipeline_stale_running_is_rerun(db, monkeypatch):
         )
     )
     db.commit()
-    monkeypatch.setattr(pipeline_mod, "fetch_and_store", lambda *_a: [])
+    monkeypatch.setattr(pipeline_mod, "fetch_and_store", lambda *_a, **_k: [])
     monkeypatch.setattr(pipeline_mod, "_compose_daily_candidates", lambda *_a, **_k: [])
-    monkeypatch.setattr(pipeline_mod, "send_daily_digest", lambda *_a, **_k: True)
 
     run = run_daily_pipeline(db)
     assert run.status == "done"  # 超时卡死被自愈并可重跑

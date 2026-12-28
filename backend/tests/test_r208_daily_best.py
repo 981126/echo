@@ -16,6 +16,7 @@ from app.models.draft import Draft
 from app.models.hot_topic import TopicCandidate
 from app.models.notification import Notification
 from app.services import pipeline as pl
+from app.services.notify import MailResult
 
 
 @pytest.fixture()
@@ -44,7 +45,7 @@ def test_push_daily_best_picks_and_notifies(db, monkeypatch):
     monkeypatch.setattr(pl, "_pick_daily_best_index", lambda db, items: 1)
     # R-221：显式用 spy 顶掉发信，断言「推了什么」；绝不再让夹具稿落到真实 SMTP 上
     sent: list[dict] = []
-    monkeypatch.setattr(pl, "send_daily_best", lambda item, run_date, settings=None: sent.append(item) or True)
+    monkeypatch.setattr(pl, "send_daily_best", lambda item, run_date, settings=None: sent.append(item) or MailResult("accepted", "模拟受理"))
     res = pl.push_daily_best(db, today_key())
     assert res is not None and res["title"] == "选题B"
     assert len(sent) == 1 and sent[0]["title"] == "选题B"

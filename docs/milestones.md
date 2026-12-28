@@ -1,7 +1,9 @@
 # 里程碑与进度
 
 > 状态图例：✅ 已完成 / 🔨 进行中 / 🔲 待排期
-> 最后更新于 2026-12-28。M293（R-292）让素材库按列表净宽分列，提供标准和紧凑两种密度。
+> 最后更新于 2026-12-28。M294（R-293）修复晨报审稿错引、零成稿通知和发信追踪。
+>
+> M293（R-292）让素材库按列表净宽分列，提供标准和紧凑两种密度。
 >
 > M292（R-291）已修复同步漏下视频和封面的问题。同一账号可复用核验过的公开视频与原始转写。素材库支持删除状态筛选和单条、批量恢复。
 >
@@ -25,6 +27,7 @@
 ## 总览
 | 阶段 | 主题 | 状态 |
 |---|---|---|
+| M294 | [R-293](../requirements/R-293-morning-mail.md) 晨报审稿错引、零成稿通知与发信追踪 | 🔨 本地修复，待独立复验 · [开发设计](../development-design/R-293-morning-mail.md) · [隔离自测](R-293-verification.md) |
 | M293 | [R-292](../requirements/R-292-library-card-layout.md) 素材库卡片排布和密度切换 | 🔨 已完成第三轮修正和本地隔离复测，待独立复验 · [开发设计](../development-design/R-292-library-card-layout.md) |
 | M292 | [R-291](../requirements/R-291-sync-video-download.md) 同步补齐视频和平台封面，卡片与抽屉使用本地原图，跨身份复用公开视频和原始转写。素材库按删除状态筛选、单条和批量恢复，去掉点赞输入框箭头 | ✅ 已完成 · [开发设计](../development-design/R-291-sync-video-download.md) |
 | M291 | [R-290](../requirements/R-290-draft-thinking-quality.md) 「AI思考」末尾展示质量检查，历史报告只读，当前稿保留定位和采用建议 | ✅ 已完成 · [开发设计](../development-design/R-290-draft-thinking-quality.md) |

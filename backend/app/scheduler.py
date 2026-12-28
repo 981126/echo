@@ -12,7 +12,7 @@ from .config import get_settings
 from .core.log import get_logger, setup_logging
 from .db import SessionLocal
 from .services.metrics import apply_retention
-from .services.pipeline import run_daily_pipeline
+from .services.pipeline import PipelineError, run_daily_pipeline
 
 _scheduler: BackgroundScheduler | None = None
 log = get_logger("scheduler")
@@ -28,9 +28,14 @@ def _alert(kind: str, title: str, detail: str) -> None:
         push_notification(db, kind=kind, status="failed", title=title, message=detail[:200], target="/topics")
     except Exception:  # noqa: BLE001 通知失败不能影响主流程
         db.rollback()
-        log.exception("定时任务失败通知写入失败")
+        if kind == "daily_pipeline":
+            log.error("每日流水线失败通知写入失败")
+        else:
+            log.exception("定时任务失败通知写入失败")
     finally:
         db.close()
+    if kind == "daily_pipeline":  # R-293：晨间状态由流水线按日认领，调度层只保留站内失败通知。
+        return
     try:
         from .services.notify import send_alert
 
@@ -42,9 +47,12 @@ def _alert(kind: str, title: str, detail: str) -> None:
 def _daily_pipeline_job() -> None:
     db = SessionLocal()
     try:
-        run_daily_pipeline(db)
-    except Exception as exc:  # noqa: BLE001 定时触发没有 BackgroundTask，必须自己告警（R-133）
+        run_daily_pipeline(db, scheduled=True)
+    except PipelineError as exc:
         _alert("daily_pipeline", "每日流水线失败", str(exc))
+    except Exception:
+        db.rollback()
+        _alert("daily_pipeline", "每日流水线失败", "流水线运行状态异常，请核对本次执行记录")
     finally:
         db.close()
 
