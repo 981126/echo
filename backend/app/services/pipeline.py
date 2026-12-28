@@ -28,7 +28,7 @@ from ..models.pipeline import PipelineRun
 from .creator_service import current_creator_id
 from . import model_settings
 from .generation_pipeline import DraftNotReady, GENERATION_PLACEHOLDER, generate_author_draft
-from .generation_validators import GenerationValidationError, draft_hash, json_dict
+from .generation_validators import GenerationValidationError, draft_hash, json_dict, script_hash
 from .ideas_service import annotate_items, persona_profile
 from .llm import LLMError, LLMUnknownResult
 from .notify import MailResult, daily_mail, send_daily_best, send_daily_digest, send_daily_status
@@ -396,7 +396,7 @@ def _daily_items(db: Session, run_date: str, candidate_ids: list[int] | None = N
     if candidate_ids is not None:
         query = query.filter(TopicCandidate.id.in_(candidate_ids))
     items: list[dict] = []
-    for c, draft in query.order_by(TopicCandidate.score.desc(), TopicCandidate.id):
+    for c, draft in query.populate_existing().order_by(TopicCandidate.score.desc(), TopicCandidate.id):
         quality = json_dict(draft.quality)
         if (not draft.script.strip() or draft.script == GENERATION_PLACEHOLDER
                 or quality.get("passed") is False or quality.get("quality_passed") is False
@@ -405,6 +405,7 @@ def _daily_items(db: Session, run_date: str, candidate_ids: list[int] | None = N
         items.append({
             "draft_id": draft.id, "script": draft.script, "cover_text": draft.cover_text or "",
             "candidate_id": c.id, "hash": draft_hash(draft),
+            "approval": [quality.get(k) for k in ("run_id", "passed", "quality_passed", "content_hash")],
             "title": c.title, "platform": c.platform, "slot": c.slot, "score": int(c.score or 0),
             "reason": c.reason or "",
         })
@@ -412,17 +413,20 @@ def _daily_items(db: Session, run_date: str, candidate_ids: list[int] | None = N
 
 
 def push_daily_best(db: Session, run_date: str, settings: Any = None,
-                    items: list[dict] | None = None) -> dict | None:
+                    items: list[dict] | None = None, *, batch: str = "") -> dict | None:
     """站内通知和 SMTP 分开认领，邮件失败不会阻止下次安全尝试。"""
     from ..tasks import push_notification
 
     settings = settings or get_settings()
+    if not batch and db.get(Kv, f"daily_mail_batch:{run_date}") is not None:
+        # 已选优的批次只允许从流水线核对全部原稿后恢复。
+        return None
     if items is None:
         items = _daily_items(db, run_date)
     if not items:
         return None
     legacy = db.get(Kv, f"daily_best_pushed:{run_date}") is not None
-    chosen = items[_pick_daily_best_index(db, items)] if not legacy else items[0]
+    chosen = items[0] if legacy or batch else items[_pick_daily_best_index(db, items)]
     slot = SLOT_LABEL.get(chosen["slot"], chosen["slot"] or "自定义")
     reason = chosen["reason"] or f"来自{slot}"
     title, draft_id = chosen["title"], chosen["draft_id"]
@@ -440,7 +444,7 @@ def push_daily_best(db: Session, run_date: str, settings: Any = None,
         db.rollback()
         log.warning("今日最佳站内通知写入失败（run_date=%s）", run_date)
     item = {**chosen, "reason": f"【今日最佳 · {slot}】{reason}"}
-    mail = daily_mail(db, run_date, "best", lambda: send_daily_best(item, run_date, settings))
+    mail = daily_mail(db, run_date, "best", lambda: send_daily_best(item, run_date, settings), batch=batch)
     if legacy:
         return None
     return {"draft_id": draft_id, "title": title, "reason": reason, "mail": mail}
@@ -530,6 +534,40 @@ def daily_active(db: Session, run: PipelineRun) -> bool:
     return run.status == "running" and not is_stale(started, now=app_now())
 
 
+def _batch_plan(items: list[dict], stamp: str, best: int, summary: str) -> dict:
+    """仅留原稿引用和指纹。指纹同时绑定顺序、选题展示字段和选优结果。"""
+    signature = script_hash(json.dumps([stamp, best, summary, items], sort_keys=True))
+    return {"stamp": stamp, "refs": [[it["candidate_id"], it["draft_id"]] for it in items],
+            "kinds": ["digest", "best"], "best": best, "summary": summary, "signature": signature}
+
+
+def _resume_batch(db: Session, key: str, run: PipelineRun, batch: Kv) -> dict:
+    """终态事务和待补索引都可能丢失，按发送前已提交的原批与独立回执复原。"""
+    plan = json_dict(batch.value)
+    if (not plan.get("stamp") or plan.get("kinds") != ["digest", "best"]
+            or not plan.get("refs") or len(plan["refs"]) != run.generated_count):
+        raise PipelineError("晨报批次缺失，请核对")
+    retry: dict = {"plan": plan, "summary": plan["summary"], "unresolved": []}
+    for kind, label in (("digest", "摘要"), ("best", "今日最佳")):
+        row = db.get(Kv, f"daily_mail:{key}:{kind}", populate_existing=True)
+        receipt = json_dict(row.value) if row else {}
+        if receipt.get("batch") != plan["stamp"]:
+            raise PipelineError("晨报回执缺失，请核对")
+        state = receipt.get("state")
+        history = receipt.get("history") or []
+        if state == "accepted" and not any(event["status"] == state for event in history):
+            raise PipelineError("晨报缺少受理记录，已暂停补发，请核对")
+        if state in ("failed", "skipped"):
+            if (len(history) < 2 or history[-1]["status"] != state or history[-2]["status"] != "sending"
+                    or (kind == "best" and db.get(Kv, f"daily_best_pushed:{key}", populate_existing=True))
+                    or any(event["status"] in ("accepted", "unknown") for event in history)):
+                raise PipelineError("晨报回执不一致，已暂停补发，请核对")
+            retry[kind] = plan["best"] if kind == "best" else 1
+        elif state != "accepted":
+            retry["unresolved"].append(f"{label}邮件未确认，请核对服务端记录")
+    return retry
+
+
 def _claim_daily(db: Session, key: str, force: bool, scheduled: bool) -> tuple[PipelineRun, str, dict]:
     """首轮与强制重跑都按日串行认领。只锁占位和状态写入，不跨外部调用。"""
     marker_key = f"pipeline_start:{key}"
@@ -537,13 +575,25 @@ def _claim_daily(db: Session, key: str, force: bool, scheduled: bool) -> tuple[P
     marker = db.query(Kv).filter_by(key=marker_key).populate_existing().with_for_update().one()
     run = db.query(PipelineRun).filter_by(run_date=key).populate_existing().first()
     retry: dict = {}
-    if run and run.status == "done" and not force:
-        pending = db.get(Kv, f"daily_mail_retry:{key}", populate_existing=True)
-        retry = json_dict(pending.value) if pending else {}
-    if run and ((run.status == "done" and not force and not retry)
-                or (scheduled and run.status == "failed") or daily_active(db, run)):
+    if run and (daily_active(db, run) or (scheduled and run.status == "failed")):
         db.commit()
         return run, "", {}
+    batch = db.get(Kv, f"daily_mail_batch:{key}", populate_existing=True)
+    if batch and run:
+        retry = _resume_batch(db, key, run, batch)
+        if run.status == "done" and "digest" not in retry and "best" not in retry:
+            db.commit()
+            return run, "", {}
+    elif (batch or (run and run.generated_count) or db.get(Kv, f"daily_best_pushed:{key}")
+          or db.get(Kv, f"daily_best_notified:{key}")
+          or db.get(Kv, f"daily_mail:{key}:digest") or db.get(Kv, f"daily_mail:{key}:best")):
+        raise PipelineError("缺少晨报原批次，已暂停补发，请核对")
+    elif run and run.status == "done" and not force:
+        pending = db.get(Kv, f"daily_mail_retry:{key}", populate_existing=True)
+        retry = json_dict(pending.value) if pending else {}
+        if "status" not in retry:
+            db.commit()
+            return run, "", {}
     stamp = app_now().isoformat(timespec="microseconds")
     marker.value = stamp
     if run is None:
@@ -612,9 +662,9 @@ def _prepare_daily(db: Session, run: PipelineRun, key: str, stamp: str, settings
         return [], _summary(run.candidates_count, failed, problem), False
 
 
-def _dispatch_daily(db: Session, key: str, stamp: str, settings: Any, items: list[dict],
-                    summary: str, retry: dict) -> tuple[str, dict]:
-    """只保存待重试的类别和原稿引用。已受理和结果不明均不进入重试队列。"""
+def _dispatch_daily(db: Session, key: str, stamp: str, settings: Any, summary: str,
+                    retry: dict) -> tuple[str, dict]:
+    """逐类取回已验证的原稿快照。已受理和结果不明均不进入重试队列。"""
     notes: list[str] = []
     unresolved = list(retry.get("unresolved", []))
     pending: dict = {}
@@ -627,31 +677,42 @@ def _dispatch_daily(db: Session, key: str, stamp: str, settings: Any, items: lis
         if mail.status in ("failed", "skipped"):
             pending[kind] = target
 
-    hashes = {str(item["candidate_id"]): item["hash"] for item in items}
-    if retry and hashes != retry["hashes"]:
-        for kind in ("digest", "best"):
-            if kind in retry:
-                daily_mail(db, key, kind, lambda: MailResult("skipped", "原批次稿件变更或不可用"))
-        return "；".join(filter(None, [summary, *unresolved, "原批次稿件变更或不可用，已停止补发"])), {}
-    if not items:
+    plan = retry.get("plan")
+    if not plan:
         record("status", "状态", daily_mail(db, key, "status", lambda: send_daily_status(summary, key, settings)))
     else:
-        if not retry or "digest" in retry:
-            record("digest", "摘要", daily_mail(db, key, "digest", lambda: send_daily_digest(items, key, settings)))
-        if not retry or "best" in retry:
+        def verified() -> list[dict]:
+            originals = _daily_items(db, key, [ref[0] for ref in plan["refs"]])
+            notified = db.get(Kv, f"daily_best_notified:{key}", populate_existing=True)
+            if (notified and notified.value != str(plan["best"])) or (not notified and plan["stamp"] != stamp):
+                return []
+            return originals if _batch_plan(originals, plan["stamp"], plan["best"], summary) == plan else []
+
+        stopped = "原批次稿件变更或不可用，已停止补发，请核对"
+        if "digest" in retry:
+            items = verified()
+            if not items:
+                return "；".join(filter(None, [*unresolved, stopped])), {}
+            db.commit()
+            record("digest", "摘要", daily_mail(db, key, "digest", lambda: send_daily_digest(items, key, settings),
+                                                batch=plan["stamp"]))
+        if "best" in retry:
             try:
                 if not _owns_daily(db, key, stamp):
                     return "", {}
+                items = verified()
+                if not items:
+                    return "；".join(filter(None, [*unresolved, *notes, stopped])), {}
                 db.commit()
-                choices = [item for item in items if not retry or item["draft_id"] == retry["best"]]
-                best = push_daily_best(db, key, settings, choices)
+                choices = [item for item in items if item["draft_id"] == plan["best"]]
+                best = push_daily_best(db, key, settings, choices, batch=plan["stamp"])
                 if best:
                     record("best", "今日最佳", best["mail"], best["draft_id"])
             except Exception:
                 db.rollback()
                 unresolved.append("今日最佳推送异常，请核对回执")
     if pending:
-        pending.update(hashes=hashes, summary=summary, unresolved=unresolved)
+        pending.update(summary=summary, unresolved=unresolved)
     return "；".join(filter(None, [summary, *unresolved, *notes]))[:2000], pending
 
 
@@ -666,14 +727,24 @@ def run_daily_pipeline(db: Session, force: bool = False, settings: Any = None,
         if not stamp:
             return run
         if retry:
-            items = _daily_items(db, key, [int(candidate_id) for candidate_id in retry["hashes"]])
             summary, done = retry["summary"], True
         else:
             items, summary, done = _prepare_daily(db, run, key, stamp, settings)
+            if items:
+                best = items[_pick_daily_best_index(db, items)]["draft_id"]
+                plan = _batch_plan(items, stamp, best, summary)
+                retry = {"plan": plan, "digest": 1, "best": best}
+                if not _owns_daily(db, key, stamp):
+                    return run
+                db.add(Kv(key=f"daily_mail_batch:{key}", value=json.dumps(plan, ensure_ascii=False)))
+                for kind in plan["kinds"]:
+                    ledger = {"batch": stamp, "state": "new", "history": []}
+                    db.add(Kv(key=f"daily_mail:{key}:{kind}", value=json.dumps(ledger)))
+                db.commit()
         if not _owns_daily(db, key, stamp):
             return run
         db.commit()
-        note, pending = _dispatch_daily(db, key, stamp, settings, items, summary, retry)
+        note, pending = _dispatch_daily(db, key, stamp, settings, summary, retry)
         if not _owns_daily(db, key, stamp):
             return run
         retry_key = f"daily_mail_retry:{key}"
@@ -684,6 +755,9 @@ def run_daily_pipeline(db: Session, force: bool = False, settings: Any = None,
         run.status = "done" if done else "failed"
         run.error = note
         db.commit()
+    except PipelineError:
+        db.rollback()
+        raise
     except Exception:
         db.rollback()
         message = "流水线状态写入异常，请核对执行记录及邮件回执"

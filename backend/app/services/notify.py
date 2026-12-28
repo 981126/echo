@@ -93,18 +93,21 @@ def _send(subject: str, html: str, settings: Any = None) -> bool:
     return result.status == "accepted"
 
 
-def daily_mail(db: Session, run_date: str, kind: str, send: Callable[[], MailResult]) -> MailResult:
+def daily_mail(db: Session, run_date: str, kind: str, send: Callable[[], MailResult],
+               *, batch: str = "") -> MailResult:
     """先持久认领，再发信。仅明确失败或配置跳过允许下一轮重试。"""
     key = f"daily_mail:{run_date}:{kind}"
     flag = f"daily_best_pushed:{run_date}"
 
     def record(session: Session, result: MailResult, *, claim: bool = False) -> MailResult:
-        if claim:
+        if claim and not batch:
             session.execute(insert(Kv).values(key=key, value='{"state":"new","history":[]}')
                             .on_conflict_do_nothing())
         row = session.query(Kv).filter_by(key=key).with_for_update().populate_existing().one()
         ledger = json.loads(row.value)
         state = ledger["state"]
+        if batch != ledger.get("batch", ""):
+            return MailResult("unknown", "邮件批次不一致，请核对原批回执")
         if claim and state == "new" and kind == "best" and session.get(Kv, flag) is not None:
             state = ledger["state"] = "unknown"
         if claim and state not in ("new", "failed", "skipped"):

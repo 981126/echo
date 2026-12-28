@@ -1,6 +1,58 @@
 # R-293 晨报本机隔离自测记录
 
-## 版本和隔离
+## 首版复验后的本地修订
+
+本节对应本文件所在的新提交，父提交为 `683da68eea761bdccdde7f6fdf3fdd1e3daef193`。首版和之前的基线均保留。用 `git show -s --format="%H %P" HEAD` 可直接核对。工作树为 `/Users/yeah/orca/workspaces/echo/echo-morning-mail-fix`，分支为 `981126/echo-morning-mail-fix`。写前用本机 Orca 和 Git 两次核对了 echo 仓库 ID `1afbef36-a34f-4103-819e-9e1ab9dca0f5`、工作树归属、起点、与主根共用的 `/Users/yeah/document/project/echo/.git` 和目标路径。主根 main 当时在 `4e5fdb2`。未切换分支、改写历史或操作其他工作树。
+
+本轮变更为后端 services 下的 pipeline、notify、draft_flow、generation_pipeline、generation_validators，测试 [test_r293_morning_mail.py](../backend/tests/test_r293_morning_mail.py) 和 [test_r293_recovery.py](../backend/tests/test_r293_recovery.py)，以及[产品需求](../requirements/R-293-morning-mail.md)、[开发设计](../development-design/R-293-morning-mail.md)、[里程碑](milestones.md)和本报告。没有新表、接口、依赖、页面或调度时间变更。
+
+### 独立复现与隔离
+
+两组复验报告、对照表、步骤表和压缩包只作只读证据，未执行附件脚本。自行编写等价的触发器、合成稿件和模型返回，使用项目真实任务、校验、落库及 MIME 组装路径。所有 SMTP、模型和上游边界均使用替身。沿用下方首版记录的空环境、对外 IP 禁止、独立 HOME 和临时数据目录。本树没有真实配置文件。数据库测试之前核验了仅本树 Unix 套接字可达的 PostgreSQL 数据目录和空监听列表。
+
+- PostgreSQL 16.2 使用临时 echo_test 和项目迁移。SQLite 每例在任务树临时目录新建文件，启用 WAL，复制 ORM 表结构时去除三处仅 PostgreSQL 支持的时区默认表达式。两套夹具都绑定了任务、调度和路由的会话工厂。项目 conftest 会运行 PostgreSQL 迁移，即使只筛选 SQLite 用例也必须先准备隔离测试集群。
+- 仅在隔离环境中运行 `cd backend && python -m pytest -v tests/test_r293_recovery.py tests/test_r293_morning_mail.py --tb=short`。最终 270 通过、0 失败、0 跳过。其中 PostgreSQL 和 SQLite 各 132 项，每库为原有 65 项加新增 67 项。另有 6 项纯校验无需数据库。
+- 改业务代码前，首版对首组新增用例每库 12 通过、33 失败，合计 24 通过、66 失败。两库都能复现下述五项和审稿问题。首次业务修复后这 90 项全部通过。追加边界时每库另发现 3 项失败，分别是回执历史冲突、旧父记录中断、复核排队仍可选。再追加的最佳标记冲突、质量凭据丢失也在每库各失败 2 项。逐项修复后均通过。下文计数属于专项子集，不重复相加。
+
+### 最终项目检查
+
+同一隔离环境执行 `scripts/verify.sh`，退出码 0。后端 compileall、ruff、mypy（203 个源文件）通过，test_core 16 项、后端 pytest 1,582 项、前端 Vitest 53 个文件共 351 项均为 0 失败、0 跳过。专项已包含在后端总数中。前端 ESLint 0 错误、10 条已有警告，TypeScript 与 Vite 构建通过。另有 2 条 Python 依赖弃用警告、未标注函数体的 mypy 说明和前端大分块提示。文档检查通过，42 张表、需求和设计成对。项目已删除 API.md，脚本按原逻辑跳过路由文档检查。全量测试沿用项目 PostgreSQL 环境，双库覆盖范围仅为上述专项。
+
+### 投递五项与恢复
+
+|场景|首版复现|PostgreSQL 修订后|SQLite 修订后|
+|---|---|---|---|
+|E11 摘要拒收、最佳受理、done 回滚|普通重跑摘要链接换稿|原摘要相同，仅补一次|同左，通过|
+|E12 最佳拒收、摘要受理、done 回滚|重跑最佳稿号变化|仅补原最佳，和站内目标相同|同左，通过|
+|E26 摘要拒收、待补索引插入失败|摘要换稿|索引丢失仍仅补原摘要|同左，通过|
+|E16 明确拒收后禁止回执写回|sending 无原批引用|保留原批引用和 sending，零次补寄|同左，通过|
+|E29 两份低分理由含合成敏感标记，一份缺料|命中持久记录或派生输出|待审 2、需补充 1，标记零命中|同左，通过|
+
+- `test_recover_original` 对两库都使用真实触发器，故障移除后换会话，通过后台任务普通运行并再次重入。每批只写三稿、选优一次，预置高分旧候选未混入。发送前禁止批次落库时，首次和后续均无 SMTP 尝试，没有站内最佳。
+- `test_missing_or_changed_evidence`、`test_lost_quality_proof`、`test_edit_between_channels` 与 `test_overlapping_recovery` 覆盖普通和强制重入、批次丢失或损坏、回执丢失或矛盾、最佳标记冲突、原稿和选题修改、摘要后改稿、补发时并发进入。每库均通过。未确认的类别不自动重发，原批存在时 force 也不能重选或重写。零合格失败仍可手动重做。
+- E01、E02、E15、E20、E25 对应 `test_submission_boundary`。E03 至 E05 对应 `test_accepted_receipt_fault`，三类接受后分别禁止回执更新，两库都只保留 sending 且没有重复 SMTP。E06 至 E09、E21、E22 由变更、删除、质量、封面和候选行测试覆盖。E10、E18、E19、E24 对应 `test_multiple_attempts`，包括未知摘要与明确拒收最佳分开处理。E13、E14、E17、E23、E27、E28 复用原专项的逐篇混合、上游异常、认证、模型超时、无关告警、无候选场景。下方首版 A 组映射仍适用。
+
+### 审稿组复现与例外
+
+|场景|首版自测复现|修订后两库各自实测|
+|---|---|---|
+|quote_only、auto_valid|即使定位依据明确，改对一次仍待审|每库 `test_pure_location` 14 项通过。纯定位一写两审、原稿未变、最终质量复算通过。三稿中仅一稿合格，仅其进入摘要和最佳|
+|misquote_rewrite、missing_source_rewrite、failed_rewrite、broken_fact_rewrite|写稿中断后同文漏报能合格|每例待审、失败、仍待审。另测首版明文依据与缺标记的空父记录，仍拦截|
+|logic_flag|明确逻辑不通过后复核漏报能合格|同文仍待审，即使首次只在普通意见中描述矛盾|
+|post_runtime、post_llm、post_marked|普通异常后旧候选仍可用，另两例存在敏感输出|排队时撤销资格，异常、低分后读取为空，直接选优和恢复均无 SMTP|
+|审稿组 17 类脱敏与 E29|每类在旧版至少一处命中或候选断言先失败|两库均通过下列渠道扫描|
+
+`test_review_boundaries` 的 19 个参数含 E29、logic_flag 和 17 个异常场景。后者逐一为 fix_timeout、retry_fail、throw_manual、unsafe_note、unsafe_claim、failed_rewrite、loss_during_review、review_runtime、review_llm、broken_fact_rewrite、post_note、misquote_rewrite、missing_source_rewrite、post_runtime、post_llm、post_marked、marked_review。扫描草稿、生成记录、质量、内部证据、任务结果与错误、KV、通知、事件、运行详情、解码邮件、日志及格式化堆栈。只检查合成标记，不承诺能识别任意自然语言中的隐私。
+
+**旧样例与正例的区别**。原附件 quote_only 的自由文字仍表示正文缺少动作，不能从高分和替换引文证明该意见已解决。对应 legacy 反例仍待审。恢复正例使用同一个三字段格式，首审通过保留问题码和已有分项原句给出明确定位依据，完整契约也可带 dimension。程序核验前后唯一变更和原句的唯一位置，按[设计中的正反例](../development-design/R-293-morning-mail.md)留存解决依据。没有按附件文本特判。未将旧包中缺少该依据的原样返回算成正例通过。
+
+**人工核实与环境边界**。首审从未指出的纯语义矛盾、遗漏普通外部事实、来源存在但含义相反仍需人工核实。未执行整份外部套件、真实外呼、实机浏览器、真实定时等待、跨机故障和断电测试。本次覆盖数据库事务回滚，不证明断电恢复。SQLite 未跑 PostgreSQL 迁移兼容性测试。SMTP 受理不代表送达。完全失库无法承诺留痕，历史无凭据批次和结果未知项须人工核对。
+
+---
+
+## 首版记录（683da68）
+
+### 版本和隔离
 
 - 对照基线为 `03a7eb5ff275c3fe3f41f5581d6e73373296c58f`。任务分支为 `981126/echo-morning-mail-fix`，工作树为 `/Users/yeah/orca/workspaces/echo/echo-morning-mail-fix`。以包含本记录的本地提交为交验版本。开发前和追加回归前均复核了本机 Orca 归属、Git 根、分支、共用目录和目标文件实际位置。
 - 证据来自两份只读基线报告及本分支自行编写的 [回归用例](../backend/tests/test_r293_morning_mail.py)。报告中的数字描述旧版合成样本。下表使用相同场景编号方便核对，未运行附件中的外部脚本，也未以报告代替本轮执行结果。

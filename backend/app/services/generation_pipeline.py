@@ -17,7 +17,7 @@ from ..models.persona import PersonaTag
 from . import budget_settings, draft_status, llm_router
 from .author_assets import _cosine, retrieve_author_assets
 from .evidence import gather_online_cached, mark_logs_used, public_items
-from .llm import LLMError
+from .llm import LLMError, LLMUnknownResult
 from .opening_checks import evaluate_opening, opening_pace, opening_preview
 from .author_samples import bigrams, near_duplicate, published_texts
 from .creator_script import REVIEW_CONTRACT
@@ -273,26 +273,84 @@ class _WrongQuote(GenerationValidationError):
     """只允许重审已有文字但无法在正文中唯一定位的硬问题。"""
 
 
+def morning_failure(exc: Exception) -> RuntimeError:
+    """保留可运维的失败类别，不把原始异常传给任务、通知或格式化堆栈。"""
+    if isinstance(exc, (LLMUnknownResult, TimeoutError)):
+        return LLMUnknownResult("模型超时或中断，请核对运行记录")
+    if isinstance(exc, LLMError):
+        return LLMError("模型超时，请核对运行记录" if "超时" in str(exc) else "模型调用失败，请核对运行记录")
+    return RuntimeError("生成过程异常，请核对运行记录")
+
+
 def _unique_quote(script: str, quote: str) -> bool:
     return 0 <= script.find(quote) == script.rfind(quote)
 
 
+def _previous_morning_review(db: Session, run: GenerationRun) -> dict:
+    """中断的重写可能根本没有进入审稿。只继承同作者、同草稿、同正文的审稿记录。"""
+    history = db.query(GenerationRun.evidence_json, GenerationRun.reviews_json).filter(
+        GenerationRun.creator_id == run.creator_id, GenerationRun.draft_id == run.draft_id,
+        GenerationRun.id < run.id, GenerationRun.final_script_hash == run.final_script_hash,
+    ).order_by(GenerationRun.id.desc())
+    for evidence, reviews in history:
+        memory = json_dict(evidence).get("morning_review")
+        if isinstance(memory, dict):
+            if any(item.get("logic_passed") is False for item in objects(json_list(reviews))):
+                memory["logic_failed"] = True
+            return memory
+    return {}
+
+
 def _remember_morning_review(run: GenerationRun, evidence: dict, raw: dict) -> None:
-    """同一正文即使未取得有效报告，也不能因下轮漏报而丢掉原有问题和凭证。"""
+    """比较原始对象的完整指纹，避免明文评语和主张扩散到派生记录。"""
     previous = evidence["morning_review"]
     current = {
         "hard_issues": objects(raw.get("hard_issues")),
         "claims": [item for item in objects(raw.get("claims"))
                    if item.get("type") not in ("opinion", "inference")],
     }
-    missing = False
+    missing = previous.get("logic_failed") and raw.get("logic_passed") is not False
+    if raw.get("logic_passed") is False:
+        previous["logic_failed"] = True
     for key, items in current.items():
-        known = previous.setdefault(key, [])
-        missing |= any(item not in items for item in known)
-        known.extend(item for item in items if item not in known)
+        # 首版记的是原始对象，读取时兼容，不改写历史记录。
+        known = {script_hash(json.dumps(x, sort_keys=True)) if isinstance(x, dict) else x
+                 for x in previous.get(key, [])}
+        seen = {script_hash(json.dumps(x, sort_keys=True)) for x in items}
+        missing = missing or not known <= seen
+        previous[key] = sorted(known | seen)
     run.evidence_json = _dump(evidence)
     if missing:
         raise GenerationValidationError("正文未改，复核漏报或变更了原硬问题或事实证据，请核实后修改原稿")
+
+
+def _resolve_location(raw: dict, review: dict, body: str) -> None:
+    """只消解首审明确指向另一独立、唯一原句的定位错误。自由文字意见永不猜测。"""
+    if (len(raw["hard_issues"]) != 1 or raw.get("issues") != [] or raw.get("edits") != []
+            or not review["logic_passed"]):
+        return
+    original = raw["hard_issues"][0]
+    if (original.get("problem") != "quote_location" or original.get("dimension", "引文定位") != "引文定位"
+            or set(original) - {"dimension", "quote", "problem", "fix"}):
+        return
+    corrected = review["hard_issues"][0]["quote"]
+    for key, item in review["watch"].items():
+        if (original["fix"] == f"watch.{key}.quote" and corrected == item["quote"]
+                and _unique_quote(body, corrected)):
+            review["quote_resolution"] = {"original": original, "quote": corrected, "offset": body.index(corrected)}
+            review["hard_issues"] = []
+            return
+
+
+def _review_archive(value: Any) -> Any:
+    """只清理新归档的敏感文本。比对和证据核验使用未经改写的对象。"""
+    if isinstance(value, dict):
+        return {key: _review_archive(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_review_archive(item) for item in value]
+    if isinstance(value, str) and (safe_text(value) != value or ("@" in value and re.search(r"\S+@\S+\.\S+", value))):
+        return "〔已隐藏〕"
+    return value
 
 
 def _review_shape(raw: dict[str, Any], digest: str, script: str) -> dict[str, Any]:
@@ -479,6 +537,7 @@ def run_generation_pipeline(
     context["references"] = references
     sample_texts = [row["quote"] for row in context["samples"] + references]
     old = json_dict(prior.evidence_json) if prior else {}
+    morning = bool(inputs.get("morning") or "morning_review" in old)
     reuse = bool(inputs.get("review_only") or (
         inputs.get("retry") and prior and prior.status == "failed" and prior.stage == "review"
     ))
@@ -552,6 +611,12 @@ def run_generation_pipeline(
                 or bool(newest and newest[0] != run.id))
 
     def finish(status: str, error: str = "") -> dict[str, Any]:
+        if morning:
+            if status == "needs_input" and evidence.get("questions"):
+                error = "材料不足，请查看原稿并补充真实依据"
+                evidence["questions"] = _review_archive(evidence["questions"])
+                run.evidence_json = _dump(evidence)
+            error = _review_archive(error)
         changed = changed_since_start()
         if reuse and prior and inputs.get("retry") and not inputs.get("review_only"):
             previous_base = json_dict(prior.input_context).get("base_hash")
@@ -700,9 +765,8 @@ def run_generation_pipeline(
             if revision["state"] != "accepted":
                 return finish("needs_input", message)
         preview = opening_preview(body, pace)
-        if inputs.get("morning") or "morning_review" in old:
-            same = prior and prior.final_script_hash == run.final_script_hash
-            evidence["morning_review"] = old.get("morning_review", {}) if same else {}
+        if morning:
+            evidence["morning_review"] = _previous_morning_review(db, run)
             run.evidence_json = _dump(evidence)
         set_stage("review", "正在核对前五秒、正文推进、关注理由和讨论点…", 85)
         attempts = _attempts(run)
@@ -724,9 +788,18 @@ def run_generation_pipeline(
             "缺少条件时引用需要该条件的实际主张，在 problem 解释缺什么，不得捏造原句或删掉问题。"
         )
         prompt_key = "creator_check" if legacy_review else "creator_audit"
+        if morning:
+            review_task += (
+                "\n只有正文无实质问题、唯一错误是审稿摘引位置，且 watch 对应分项已独立逐字摘对，"
+                "才可用定位专项格式：dimension 为引文定位，problem 为 quote_location，"
+                "fix 指向已有原句字段（如 watch.hold.quote），quote 保留待纠正的摘引。"
+                "没有错误请返回空数组。正文缺少动作、逻辑或证据问题必须写具体问题，严禁用定位码代替。"
+            )
         raw_review = _call_model(db, run, client=reviewer, stage="review", prompt_key=prompt_key, user=review_task)
         if "morning_review" in evidence and isinstance(raw_review, dict):
             _remember_morning_review(run, evidence, raw_review)
+            if "quote_resolution" in raw_review:
+                raise GenerationValidationError("评审不能自行解除定位问题，请核实原稿")
         try:
             review = _review_shape(raw_review, run.final_script_hash, body)
         except _WrongQuote:
@@ -751,6 +824,8 @@ def run_generation_pipeline(
                     old["quote"] = new["quote"]
             if json.dumps(expected, sort_keys=True) != json.dumps(corrected, sort_keys=True):
                 raise GenerationValidationError("纠错重审改变了原有问题或其他字段，请核对原稿") from None
+            if morning:
+                _resolve_location(raw_review, review, body)
         if not inputs.get("review_only"):
             for field, limit in (("title", 255), ("cover_text", 100)):
                 value = review.get(field)
@@ -769,7 +844,7 @@ def run_generation_pipeline(
                            and set(extract_numbers(x["replacement"])) <= set(extract_numbers(x["quote"]))
                            and x["quote"] != x["replacement"]
                            and not any(word and word in x["replacement"] for word in persona["redlines"])][:2]
-        run.reviews_json = _dump([review])
+        run.reviews_json = _dump([_review_archive(review) if morning else review])
         run.draft_json = _dump(data)
         if not isinstance(claims, list):
             raise GenerationValidationError("独立审稿未提供 claims 主张清单，请重新复核")
@@ -795,13 +870,14 @@ def run_generation_pipeline(
         _complete_stage(db, run, "opening_check", {**opening, "rewritten": False})
         if not opening["passed"]:
             raise GenerationValidationError("；".join(item["detail"] for item in opening["issues"]))
-        issue = watch_problem(review, body.strip(), preview["text"], ordered=not legacy_review)
+        issue = watch_problem(review, body.strip(), preview["text"], ordered=not legacy_review,
+                              include_reason=not morning)
         if issue:
             return finish("needs_review", issue)
         if question:
             answer = str(review.get("answer_quote") or "").strip()
             if not answer or answer not in body or answer in question or question in answer:
-                return finish("needs_review", f"正文还没回答这句追问，或回答无法定位。{question}")
+                return finish("needs_review", "正文还没回答这句追问，或回答无法定位。" + ("" if morning else question))
         for requirement, field, label in ((requested_angle, "angle_quote", "指定讲法"), (experiment, "experiment_quote", "待验证改动")):
             quote = str(review.get(field) or "").strip()
             if requirement and (not quote or quote not in body):
@@ -812,6 +888,9 @@ def run_generation_pipeline(
         run.status = "succeeded"
         if not compute_quality_passed(run, verified_parent_id=prior.id if prior and reuse else None):
             return finish("needs_review", "作者感不足或存在事实和逻辑问题，请查看审稿意见")
+        if morning and review.get("quote_resolution"):
+            evidence["morning_review"]["hard_issues"] = []
+            run.evidence_json = _dump(evidence)
         return finish("succeeded")
     except LLMError:
         # 审稿未完成也要保留正文和失败阶段，供单独重试。
@@ -867,10 +946,11 @@ def generate_author_draft(db: Session, topic: str, *, query_source: str = "") ->
         draft = db.get(Draft, draft.id) or draft
         run.status = "failed"
         run.quality_passed = False
-        run.error = "模型调用失败，请核对运行记录" if isinstance(exc, LLMError) else "生成过程异常，请核对运行记录"
+        failure = morning_failure(exc)
+        run.error = str(failure)
         if not generation_target(db, run, draft):
             db.commit()
-            raise
+            raise failure from None
         if (draft.script or "") == GENERATION_PLACEHOLDER:
             draft.script = ""
         draft.quality = json.dumps(
@@ -880,7 +960,7 @@ def generate_author_draft(db: Session, topic: str, *, query_source: str = "") ->
         )
         db.commit()
         draft_status.set_failed(db, draft.id, f"生成失败：{run.error[:150]}", kind="generate", phase=run.stage)
-        raise
+        raise failure from None
     if result["status"] != "succeeded":
         label = "待补信息" if result["status"] == "needs_input" else "待作者修改"
         draft_status.set_failed(

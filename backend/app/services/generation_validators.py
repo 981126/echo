@@ -384,7 +384,8 @@ WATCH_CRITERIA = {
 }
 
 
-def watch_problem(review: dict[str, Any], script: str, preview: str, *, ordered: bool = False) -> str:
+def watch_problem(review: dict[str, Any], script: str, preview: str, *, ordered: bool = False,
+                  include_reason: bool = True) -> str:
     """核验编辑判断的依据，不把模型打分当作平台留存率。"""
     def words(text: str) -> str:
         return re.sub(r"[\W_]", "", text).lower()
@@ -416,6 +417,8 @@ def watch_problem(review: dict[str, Any], script: str, preview: str, *, ordered:
             if script.find(payoff, middle + len(quote.strip())) < 0 or words(quote) == words(payoff):
                 return "中段新信息和后文兑现没有按顺序定位，请核实原句"
         if score < minimum:
+            if not include_reason:
+                return f"{label}需要修改，请查看审稿意见"
             return f"{label}需要修改，{reason[:120]}"
     attraction = review.get("attraction_score")
     if not isinstance(attraction, (int, float)) or not 4 <= attraction <= 5:

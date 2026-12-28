@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import smtplib
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from email import policy
 from email.parser import BytesParser
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from typing import Any
@@ -15,10 +17,13 @@ from unittest.mock import MagicMock
 
 import pytest
 import test_r263_generation_pipeline as fixtures
+from conftest import fresh_engine
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy.orm import Session
+from sqlalchemy import MetaData, create_engine
+from sqlalchemy.orm import Session, sessionmaker
 
+from app import db as database
 from app import scheduler, tasks
 from app.api import pipeline as api
 from app.models.author_generation import GenerationRun
@@ -31,10 +36,33 @@ from app.models.task import BackgroundTask
 from app.services import draft_flow, generation_pipeline as gen, notify, pipeline as pl
 from app.services.llm import LLMUnknownResult
 
-db, draft, responses = fixtures.db, fixtures.draft, fixtures.responses
+draft, responses = fixtures.draft, fixtures.responses
 SECRET = "private-model-material"
 BAD = {"quote": "投简历还是被拒。", "problem": "前提没有交代", "fix": "说明前提"}
 EXACT = "投简历一直被拒。"
+
+
+@pytest.fixture(params=["postgresql", "sqlite"])
+def db(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Session]:
+    sqlite = request.param == "sqlite"
+    engine = create_engine(f"sqlite:///{tmp_path / 'morning.db'}") if sqlite else fresh_engine()
+    if sqlite:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+        schema = MetaData()
+        for table in database.Base.metadata.sorted_tables:
+            copy = table.to_metadata(schema)
+            for column in copy.columns:
+                if "AT TIME ZONE" in str(getattr(column.server_default, "arg", "")):
+                    column.server_default = None
+        schema.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False)
+    for module in (database, tasks, scheduler):
+        monkeypatch.setattr(module, "SessionLocal", factory)
+    with factory() as session:
+        yield session
+    if sqlite:
+        engine.dispose()
 
 
 @pytest.mark.parametrize("mode", ["fixed", "again", "removed", "changed", "missing", "claims", "source", "timeout"])

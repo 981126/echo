@@ -25,10 +25,26 @@ from .generation_pipeline import (
     _verified_writer,
     create_generation_run,
     generation_target,
+    morning_failure,
     run_generation_pipeline,
 )
 from .generation_validators import json_dict, json_list
 from .script_duration import CHARS_PER_SECOND, MIN_CHARS
+
+
+def _morning_origin(db: Session, run: GenerationRun) -> bool:
+    """首版写稿中断的记录可能只有父编号，按同作者同稿向前查找。"""
+    while True:
+        context = json_dict(run.input_context)
+        if context.get("morning") or "morning_review" in json_dict(run.evidence_json):
+            return True
+        parent_id = context.get("parent_run_id")
+        if type(parent_id) is not int or not 0 < parent_id < run.id:
+            return False
+        parent = db.get(GenerationRun, parent_id)
+        if not parent or parent.creator_id != run.creator_id or parent.draft_id != run.draft_id:
+            return False
+        run = parent
 
 
 def generation_task(db: Session, payload: dict, update: Callable[[int, str], None] | None = None) -> dict:
@@ -38,7 +54,11 @@ def generation_task(db: Session, payload: dict, update: Callable[[int, str], Non
     run = db.get(GenerationRun, run_id)
     if draft is None or run is None or run.draft_id != draft.id:
         raise ValueError("生成运行或草稿不存在")
-    if json_dict(run.input_context).get("duration_rule"):
+    inputs = json_dict(run.input_context)
+    morning = _morning_origin(db, run)
+    if morning and not inputs.get("morning"):
+        run.input_context = json.dumps({**inputs, "morning": True}, ensure_ascii=False)
+    if inputs.get("duration_rule"):
         db.refresh(run, with_for_update=True)
         if run.status != "queued":
             db.commit()
@@ -58,22 +78,27 @@ def generation_task(db: Session, payload: dict, update: Callable[[int, str], Non
         run = db.get(GenerationRun, run_id) or run
         run.status = "failed"
         run.quality_passed = False
-        run.error = str(exc)[:1000]
+        failure = morning_failure(exc) if morning else exc
+        run.error = str(failure)[:1000]
         if not generation_target(db, run, draft) or db.query(GenerationRun.id).filter(
             GenerationRun.draft_id == draft_id, GenerationRun.id > run_id
         ).first():
             db.commit()
+            if morning:
+                raise failure from None
             raise
         if (draft.script or "") == GENERATION_PLACEHOLDER:
             draft.script = ""
-        if not draft.script:
+        if not draft.script or (morning and inputs.get("review_only")):
             draft.quality = json.dumps(
                 {**preserve_unassigned(draft.quality), "run_id": run.id, "passed": False,
-                 "review_executed": False, "error": run.error},
+                 **({"quality_passed": False} if morning else {}), "review_executed": False, "error": run.error},
                 ensure_ascii=False,
             )
         db.commit()
         draft_status.set_failed(db, draft_id, f"生成失败：{run.error[:150]}", kind="generate", phase=run.stage)
+        if morning:
+            raise failure from None
         raise
     if db.query(GenerationRun.id).filter(GenerationRun.draft_id == draft_id, GenerationRun.id > run_id).first():
         return result
@@ -232,6 +257,8 @@ def start_rework(db: Session, draft_id: int, angle_id: str = "", *, supplement: 
     context: dict[str, Any] = {k: old[k] for k in ("origin", "supplement", "duration_rule") if k in old}
     if latest:
         context["parent_run_id"] = latest.id
+        if _morning_origin(db, latest):
+            context["morning"] = True
     if supplement:
         context["supplement"] = (context.get("supplement", "") + "\n" + supplement).strip()
     if retry:
@@ -241,6 +268,10 @@ def start_rework(db: Session, draft_id: int, angle_id: str = "", *, supplement: 
         context["review_only"] = bool(old.get("review_only"))
     if review_only:
         context["review_only"] = True
+    if context.get("morning") and context.get("review_only"):
+        # 与排队记录一起提交。复核进行中或异常退出，都不能再用上一次的合格资格。
+        draft.quality = json.dumps({**json_dict(draft.quality), "passed": False, "quality_passed": False},
+                                   ensure_ascii=False)
     if retry or review_only:
         angle_id = old.get("angle_id", "")
     if angle_id:
