@@ -84,6 +84,17 @@ describe('MaterialCard', () => {
     expect(screen.getByText('46%')).toBeInTheDocument()
   })
 
+  it('下载中的勾选只切换一次，保留换列定位用的素材标识', async () => {
+    const props = renderCard({ selectMode: true, task: { progress: 47, note: '下载中…', taskId: 9 } })
+    const checkbox = screen.getByRole('checkbox')
+    expect(checkbox.closest('[data-card-key]')).toHaveAttribute('data-card-key', item.key)
+    await userEvent.click(checkbox)
+    expect(props.onToggle).toHaveBeenCalledTimes(1)
+    expect(props.onToggle).toHaveBeenCalledWith(item)
+    expect(props.onPlay).not.toHaveBeenCalled()
+    expect(props.onOpen).not.toHaveBeenCalled()
+  })
+
   it('点击信息区打开编辑、操作行触发同步', async () => {
     const props = renderCard()
     await userEvent.click(screen.getByText('测试素材标题'))
@@ -191,4 +202,38 @@ it('恢复后的字段标记区分真实零、未知与上次有效值', () => {
   expect(screen.getByLabelText('B站转发')).toHaveTextContent('0')
   expect(screen.getByLabelText('B站点赞')).toHaveTextContent('15')
   expect(screen.getByLabelText('B站点赞')).toHaveAttribute('title', '本次未更新')
+})
+
+it('大数保留原始值与更新状态，长标题和标签不丢失', () => {
+  const title = '长标题'.repeat(30)
+  const tag = 'LongTag'.repeat(10)
+  renderCard({
+    compact: true,
+    index: 40,
+    item: {
+      ...item, title, tags: [tag, '旅行', '自然', '拍摄'],
+      cloudPosts: [{
+        id: 1, platform: 'douyin',
+        latest_stat: { plays: 9876543210, likes: 0, comments: 654321, shares: 43210, favorites: 5321, retained_fields: ['plays'] }
+      }]
+    }
+  })
+  expect(screen.getByTitle(title)).toHaveTextContent(title)
+  expect(screen.getByText(tag)).toBeVisible()
+  expect(screen.getByText('+1')).toBeVisible()
+  expect(screen.getByLabelText('抖音播放')).toHaveAttribute('title', '本次未更新')
+  expect(screen.getByTitle('9876543210 · 本次未更新')).toHaveTextContent('987654w')
+  for (const name of ['播放', '点赞', '收藏', '评论', '转发']) {
+    expect(screen.getByLabelText('抖音' + name)).toBeVisible()
+  }
+})
+
+it('同步中多选只切换勾选，不触发播放和编辑', async () => {
+  const props = renderCard({ selectMode: true, compact: true, task: { progress: 47, note: '下载中' } })
+  await userEvent.click(screen.getByRole('checkbox'))
+  await userEvent.click(screen.getByText('47%'))
+  expect(props.onToggle).toHaveBeenCalledTimes(2)
+  expect(props.onPlay).not.toHaveBeenCalled()
+  expect(props.onOpen).not.toHaveBeenCalled()
+  expect(screen.queryByLabelText('删除素材')).toBeNull()
 })

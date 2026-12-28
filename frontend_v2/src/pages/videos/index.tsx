@@ -59,12 +59,118 @@ interface Creator {
   is_current?: boolean
 }
 
-/** R-259：素材库瀑布流列数——卡片宽度固定，沿用改前栅格的断点（2/3/4/5 列）。 */
-function useColumnCount(): number {
+const CARD_DENSITY = 'echo_v2:videos:card-density'
+
+function useColumnCount(compact: boolean) {
   const sm = useMediaQuery('(min-width: 640px)')
   const lg = useMediaQuery('(min-width: 1024px)')
-  const xl = useMediaQuery('(min-width: 1280px)')
-  return xl ? 5 : lg ? 4 : sm ? 3 : 2
+  const desktop = useMediaQuery('(min-width: 1280px)')
+  const wall = useRef<HTMLDivElement>(null)
+  const [width, setWidth] = useState(0)
+  const gap = compact ? 8 : 12
+  const min = compact ? 216 : 224
+  const capacity = width ? Math.max(1, Math.floor((width + gap) / (min + gap))) : 5
+
+  useLayoutEffect(() => {
+    const element = wall.current
+    if (!desktop || !element) return
+    // 同列数下卡高也会随净宽变化。只测量卡墙本身，不再扣侧栏和留白。
+    const update = (value: number) => { if (value > 0) setWidth(value) }
+    const measure = () => update(element.getBoundingClientRect().width)
+    measure()
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure)
+      return () => window.removeEventListener('resize', measure)
+    }
+    const observer = new ResizeObserver(([entry]) => update(entry.contentRect.width))
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [desktop])
+
+  // 桌面换列会重建列节点，浏览器的原生滚动锚点也随之消失。
+  const reading = useRef<{ key: string; y: number; visible: number } | null>(null)
+  useLayoutEffect(() => {
+    const element = wall.current
+    const main = element?.closest('main')
+    if (!desktop || !element || !main) {
+      reading.current = null
+      return
+    }
+    const remember = () => {
+      reading.current = null
+      const top = main.getBoundingClientRect().top
+      if (element.getBoundingClientRect().top > top) return
+      for (const card of element.firstElementChild?.children ?? []) {
+        const rect = card.getBoundingClientRect()
+        if (rect.bottom <= top) continue
+        const key = card.getAttribute('data-card-key')
+        if (key) reading.current = { key, y: rect.top - top, visible: rect.bottom - top }
+        break
+      }
+    }
+    // 同一段重排始终使用第一次换列前的浮点坐标。夹到页尾、卡变矮都不覆盖它。
+    const anchor = reading.current
+    const card = anchor && element.querySelector<HTMLElement>(`[data-card-key="${CSS.escape(anchor.key)}"]`)
+    let following = !!card && main.scrollTop > 0
+    let compensated = main.scrollTop
+    let sample = 0
+    const restore = () => {
+      if (!following || !anchor || !card?.isConnected) return
+      const rect = card.getBoundingClientRect()
+      const target = Math.max(anchor.y, Math.min(44, anchor.visible) - rect.height)
+      const delta = rect.top - main.getBoundingClientRect().top - target
+      if (Math.abs(delta) > 0.5) main.scrollTop += delta
+      compensated = main.scrollTop
+    }
+    // 屏外卡展开时列高仍会变，按实际布局变化校正，不用定时器划分一次往返。
+    const observer = following && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(restore) : null
+    if (card?.parentElement) {
+      observer?.observe(card.parentElement)
+      observer?.observe(card)
+      restore()
+    }
+    const scheduleSample = () => {
+      if (following) return
+      cancelAnimationFrame(sample)
+      sample = requestAnimationFrame(() => { sample = requestAnimationFrame(remember) })
+    }
+    const release = () => {
+      // 在下次取样前也不能用旧卡把正在滚动的用户拉回去。
+      reading.current = null
+      following = false
+      observer?.disconnect()
+      scheduleSample()
+    }
+    const scroll = () => {
+      // 变宽时浏览器可能先执行自身的滚动锚定，随后才通知 ResizeObserver。
+      if ((following && main.scrollTop === compensated) || element.getBoundingClientRect().width !== width) return
+      release()
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.target instanceof HTMLInputElement && event.target.name === 'card-density' && event.key.startsWith('Arrow')) {
+        if (!following) remember()
+        return
+      }
+      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) release()
+    }
+    scheduleSample()
+    element.addEventListener('contentvisibilityautostatechange', scheduleSample, true)
+    main.addEventListener('scroll', scroll, { passive: true })
+    main.addEventListener('wheel', release, { passive: true })
+    main.addEventListener('touchmove', release, { passive: true })
+    main.addEventListener('keydown', onKey)
+    return () => {
+      observer?.disconnect()
+      cancelAnimationFrame(sample)
+      element.removeEventListener('contentvisibilityautostatechange', scheduleSample, true)
+      main.removeEventListener('scroll', scroll)
+      main.removeEventListener('wheel', release)
+      main.removeEventListener('touchmove', release)
+      main.removeEventListener('keydown', onKey)
+    }
+  }, [desktop, compact, width])
+
+  return { wall, columnCount: desktop ? capacity : lg ? 4 : sm ? 3 : 2 }
 }
 
 /**
@@ -145,7 +251,8 @@ export default function VideosPage() {
     queryFn: ({ pageParam, signal }) =>
       apiJson<LibraryPage>(`/api/library?${buildLibraryQuery(applied, pageParam as string)}`, { signal }),
     initialPageParam: '',
-    getNextPageParam: (last) => last.next_cursor || undefined,
+    getNextPageParam: (last, _pages, _cursor, cursors) =>
+      last.items.length && last.next_cursor && !cursors.includes(last.next_cursor) ? last.next_cursor : undefined,
     placeholderData: (old, previous) => previous?.queryKey[1] === owner ? old : undefined,
     staleTime: 30_000
   })
@@ -165,7 +272,23 @@ export default function VideosPage() {
   const allTags = libQ.data?.pages[0]?.facets?.tags ?? []
   const filtered = cards
   // R-259：瀑布流列数 + 按卡片 key 稳定的分列（宽度固定、高度由内容决定）
-  const columnCount = useColumnCount()
+  const [compact, setCompact] = useState(() => {
+    try {
+      return localStorage.getItem(CARD_DENSITY) === 'compact'
+    } catch {
+      return false
+    }
+  })
+  function changeDensity(value: boolean) {
+    setCompact(value)
+    try {
+      localStorage.setItem(CARD_DENSITY, value ? 'compact' : 'standard')
+    } catch {
+      // 浏览器禁用存储时仍允许在当前页面切换。
+    }
+  }
+  const gap = compact ? 'gap-2' : 'gap-3'
+  const { wall, columnCount } = useColumnCount(compact)
   const { columns: cardColumns, indexOf: cardIndex } = useCardColumns(filtered, columnCount)
 
   // R-199：首卡变了 = 换了一批结果（切博主 / 改筛选后查询）。此刻给新卡加基础延迟，
@@ -398,28 +521,30 @@ export default function VideosPage() {
   }
 
   // ---------- 无限滚动（距底约 1 屏就预取下一批 → 滚到底前数据已到） ----------
+  const counter = useRef<HTMLDivElement>(null)
   const sentinelRef = useRef<HTMLDivElement | null>(null)
-  const fetchNextRef = useRef(libQ.fetchNextPage)
-  const canFetchNext = useRef(false)
-  useLayoutEffect(() => {
-    fetchNextRef.current = libQ.fetchNextPage
-    canFetchNext.current = libQ.hasNextPage && !libQ.isPlaceholderData && !loadingNext
-  }, [libQ.fetchNextPage, libQ.hasNextPage, libQ.isPlaceholderData, loadingNext])
-
+  // 首屏较短时哨兵可能从骨架起一直可见。每页上屏后重新观察，拒绝空页和循环游标。
+  const next = visible?.at(-1)?.next_cursor
+  const canLoad = libQ.hasNextPage && !libQ.isPlaceholderData && !libQ.isFetching && !appending && !libQ.isError
+  const fetchNextPage = libQ.fetchNextPage
   useEffect(() => {
     const el = sentinelRef.current
-    if (!el || typeof IntersectionObserver === 'undefined') return
+    if (!el || !canLoad || typeof IntersectionObserver === 'undefined') return
+    let active = true
     const io = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting) && canFetchNext.current) {
-          void fetchNextRef.current({ cancelRefetch: false })
-        }
+        if (!active || !entries.some(e => e.isIntersecting)) return
+        active = false
+        void fetchNextPage({ cancelRefetch: false })
       },
-      { rootMargin: '1200px 0px' } // R-243：提前两屏预取，减少追加与视口位移重叠（请求仍按页触发）
+      { rootMargin: '1200px 0px' }
     )
     io.observe(el)
-    return () => io.disconnect()
-  }, [])
+    return () => {
+      active = false
+      io.disconnect()
+    }
+  }, [canLoad, fetchNextPage, next])
 
   // 返回态（R-179）：滚动时持续记住位置（被动 effect 的 cleanup 跑在 DOM 移除**之后**，
   // 那时 scrollTop 已被夹到 0，所以不能只在卸载时保存），回来把这批数据原样滚回去，不重拉不闪。
@@ -565,10 +690,10 @@ export default function VideosPage() {
   const refreshing = libQ.isFetching && !libQ.isFetchingNextPage && !loading
 
   return (
-    <motion.div variants={listVariants} initial="initial" animate="animate" className="space-y-4">
+    <motion.div variants={listVariants} initial="initial" animate="animate" className="space-y-2">
       {/* 上传 + 工具栏 */}
       {/* R-218：<md 两列栅格（搜索标题/标签整行），md+ 恢复原行内换行布局 */}
-      <motion.div variants={listVariants} className="grid grid-cols-2 items-center gap-2 md:flex md:flex-wrap">
+      <motion.div variants={listVariants} className="grid grid-cols-2 items-center gap-x-2 gap-y-1 md:flex md:flex-wrap md:gap-y-2">
         <input
           ref={uploadInputRef}
           type="file"
@@ -647,7 +772,7 @@ export default function VideosPage() {
           </SelectContent>
         </Select>
         <Select value={filters.ad || 'all'} onValueChange={(v) => setFilters({ ...filters, ad: v === 'all' ? '' : v })}>
-          <SelectTrigger className="h-9 w-full max-md:col-span-2 md:w-28">
+          <SelectTrigger className="h-9 w-full md:w-28">
             <SelectValue placeholder="是否广告">
               <FilterValue active={!!filters.ad} name="是否广告" label={filters.ad === 'ad' ? '仅广告' : '非广告'} />
             </SelectValue>
@@ -662,7 +787,7 @@ export default function VideosPage() {
           value={filters.kw}
           onChange={(e) => setFilters({ ...filters, kw: e.target.value })}
           placeholder="搜索标题…"
-          className="h-9 w-full max-md:col-span-2 md:w-36"
+          className="h-9 w-full md:w-36"
           onKeyDown={(e) => e.key === 'Enter' && applyFilters(filters)}
         />
         <MultiSelect options={allTags} value={filters.tags} onChange={(v) => setFilters({ ...filters, tags: v })} placeholder="标签" className="w-full max-md:col-span-2 md:w-32" />
@@ -691,7 +816,7 @@ export default function VideosPage() {
       </motion.div>
 
       {/* 多选栏 */}
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 md:gap-y-2">
         {!selectMode ? (
           <Button variant="secondary" size="sm" onClick={() => setSelectMode(true)}>
             <CheckSquare className="h-3.5 w-3.5" /> 多选
@@ -700,7 +825,7 @@ export default function VideosPage() {
           <motion.div
             initial={{ opacity: 0, y: -6 }}
             animate={{ opacity: 1, y: 0 }}
-            className="flex flex-wrap items-center gap-2 rounded-lg border border-accent/40 bg-accent-soft px-3 py-1.5"
+            className="flex flex-wrap items-center gap-2 rounded-lg border border-accent/40 bg-accent-soft px-3 py-1 max-md:w-full md:py-1.5"
           >
             <span className="text-xs text-muted-foreground">已选 {selectedCards.length} 项</span>
             {applied.deletion === 'all' && <span className="text-xs">正常 {normal.length} · 可恢复 {recoverable.length}</span>}
@@ -726,7 +851,9 @@ export default function VideosPage() {
             </Button>
           </motion.div>
         )}
-        <span className="text-xs text-muted-foreground">
+        <span className={`text-xs text-muted-foreground ${selectMode
+          ? 'max-md:min-w-28 max-md:flex-1'
+          : 'max-md:order-last max-md:basis-full'}`}>
           共 {total} 个素材 · 筛选后 {filteredTotal} 个 · 点赞筛选任一平台命中即可
         </span>
         <AnimatePresence>
@@ -741,6 +868,36 @@ export default function VideosPage() {
             </motion.span>
           )}
         </AnimatePresence>
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          <span className="text-xs text-muted-foreground">日期倒序</span>
+          <fieldset
+            aria-label="卡片密度"
+            className="flex rounded-lg bg-muted ring-1 ring-border"
+            onKeyDown={(e) => {
+              if (e.altKey || e.ctrlKey || e.metaKey || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return
+              const next = e.currentTarget.querySelector<HTMLInputElement>('input:not(:checked)')
+              if (!next) return
+              e.preventDefault()
+              next.focus({ preventScroll: true })
+              next.click()
+            }}
+          >
+            {['标准', '紧凑'].map((label) => (
+              <label key={label} className="relative cursor-pointer">
+                <input
+                  type="radio"
+                  name="card-density"
+                  className="peer absolute inset-0 h-full w-full cursor-pointer opacity-0"
+                  checked={compact === (label === '紧凑')}
+                  onChange={() => changeDensity(label === '紧凑')}
+                />
+                <span className="flex h-11 items-center rounded-md px-3 text-xs font-medium text-muted-foreground transition-colors peer-checked:bg-accent peer-checked:text-accent-foreground peer-checked:shadow-sm peer-focus-visible:ring-2 peer-focus-visible:ring-accent peer-focus-visible:ring-offset-2 md:h-8 pointer-coarse:h-11">
+                  {label}
+                </span>
+              </label>
+            ))}
+          </fieldset>
+        </div>
       </div>
 
       {loadError && (
@@ -755,62 +912,75 @@ export default function VideosPage() {
       )}
 
       {/* 卡片墙 */}
-      {loading ? (
-        // R-259：骨架与真卡同列宽（4:3 封面 + 信息区 + 操作行）→ 数据到了不跳版
-        <div className="flex items-start gap-3">
-          {Array.from({ length: columnCount }).map((_, ci) => (
-            <div key={ci} className="flex min-w-0 flex-1 flex-col gap-3">
-              {Array.from({ length: Math.ceil(PAGE_SIZE / columnCount) }).map((_, i) => (
-                <div key={i} className="overflow-hidden rounded-lg border border-border bg-card">
-                  <Skeleton className="aspect-[4/3] w-full" />
-                  <div className="space-y-2 p-3">
-                    <Skeleton className="h-3.5 w-4/5" />
-                    <Skeleton className="h-3 w-2/5" />
-                  </div>
-                  <div className="border-t border-border px-2 py-1.5">
-                    <Skeleton className="h-7 w-24" />
-                  </div>
+      <div
+        ref={wall}
+        onFocus={(event) => {
+          const target = event.target
+          const main = event.currentTarget.closest('main')
+          const footer = counter.current
+          if (!main || !footer || !target.matches(':focus-visible')) return
+          // 浏览器的原生 Tab 滚动不扣贴底计数和手机导航，额外保留焦点环。
+          const box = target.matches('[role=checkbox]') ? target.parentElement : target
+          if (!box) return
+          const rect = box.getBoundingClientRect()
+          const top = main.getBoundingClientRect().top + 4
+          const bottom = footer.getBoundingClientRect().top - 4
+          if (rect.top < top) main.scrollTop -= Math.ceil(top - rect.top)
+          else if (rect.bottom > bottom) main.scrollTop += Math.ceil(rect.bottom - bottom)
+        }}
+        role="region"
+        aria-label="素材列表"
+        aria-busy={loading}
+        inert={libQ.isPlaceholderData || changing}
+        className={`flex items-start ${gap}`}
+      >
+        {cardColumns.map((col, ci) => (
+          // 分列变化时直接显示已有卡片；同列数时保留换批、追加和删除动画。
+          <div key={`${owner}-${columnCount}-${ci}`} className={`relative flex min-w-0 flex-1 flex-col ${gap}`}>
+            {loading && Array.from({ length: Math.ceil(PAGE_SIZE / columnCount) }).map((_, i) => (
+              <div key={i} className="overflow-hidden rounded-lg border border-border bg-card">
+                <Skeleton className="aspect-[4/3] w-full" />
+                <div className={compact ? 'space-y-2 p-2' : 'space-y-2 p-3'}>
+                  <Skeleton className="h-3.5 w-4/5" />
+                  <Skeleton className="h-3 w-2/5" />
                 </div>
-              ))}
-            </div>
-          ))}
-        </div>
-      ) : (
-        <div key={owner} inert={libQ.isPlaceholderData || changing} className="flex items-start gap-3">
-          {cardColumns.map((col, ci) => (
-            <div key={ci} className="relative flex min-w-0 flex-1 flex-col gap-3">
-              <AnimatePresence mode="popLayout">
-                {col.map((it) => {
-                  const i = cardIndex.get(it.key) ?? 0
-                  return (
-                    <MaterialCard
-                      key={it.key}
-                      item={it}
-                      index={i}
-                      append={i >= firstPageLen}
-                      replace={replaced}
-                      selectMode={selectMode}
-                      selected={selected.has(it.key)}
-                      task={isDeleted(it) ? undefined : tasks[it.key]}
-                      actionError={actionErrors[it.key]}
-                      checking={!!pending[it.key]}
-                      busy={!!busy[it.key]}
-                      onOpen={openItem}
-                      onToggle={toggleSel}
-                      onPlay={onPlay}
-                      onSync={onSyncCb}
-                      onCheck={checkTask}
-                      onConfirmTags={onConfirmTags}
-                      onDelete={onVisibility}
-                      onSplit={onSplitCb}
-                    />
-                  )
-                })}
-              </AnimatePresence>
-            </div>
-          ))}
-        </div>
-      )}
+                <div className="border-t border-border px-2 py-1.5">
+                  <Skeleton className="h-7 w-24" />
+                </div>
+              </div>
+            ))}
+            <AnimatePresence mode="popLayout" initial={false}>
+              {col.map((it) => {
+                const i = cardIndex.get(it.key) ?? 0
+                return (
+                  <MaterialCard
+                    key={it.key}
+                    item={it}
+                    compact={compact}
+                    index={i}
+                    append={i >= firstPageLen}
+                    replace={replaced}
+                    selectMode={selectMode}
+                    selected={selected.has(it.key)}
+                    task={isDeleted(it) ? undefined : tasks[it.key]}
+                    actionError={actionErrors[it.key]}
+                    checking={!!pending[it.key]}
+                    busy={!!busy[it.key]}
+                    onOpen={openItem}
+                    onToggle={toggleSel}
+                    onPlay={onPlay}
+                    onSync={onSyncCb}
+                    onCheck={checkTask}
+                    onConfirmTags={onConfirmTags}
+                    onDelete={onVisibility}
+                    onSplit={onSplitCb}
+                  />
+                )
+              })}
+            </AnimatePresence>
+          </div>
+        ))}
+      </div>
 
       {!loading && !filtered.length && !loadError && !(refreshing && libQ.hasNextPage) && (
         <motion.div initial={{ opacity: 0.85 }} animate={{ opacity: 1 }} className="flex h-48 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border text-sm text-muted-foreground">
@@ -883,7 +1053,7 @@ export default function VideosPage() {
       />
 
       {/* 底部提示 + 计数：贴底常显（height 稳定），无限滚动追加时不再被新卡顶出视口 */}
-      <div className="sticky bottom-0 z-10 -mx-1 flex h-11 box-content items-center justify-between gap-2 rounded-md bg-background px-2 text-xs text-muted-foreground pb-[env(safe-area-inset-bottom)] md:h-9 md:bg-background/85 md:pb-0 md:backdrop-blur-sm">
+      <div ref={counter} className="sticky bottom-0 z-10 -mx-1 flex h-11 box-content items-center justify-between gap-2 rounded-md bg-background px-2 text-xs text-muted-foreground pb-[env(safe-area-inset-bottom)] md:h-9 md:bg-background/85 md:pb-0 md:backdrop-blur-sm">
         {libQ.hasNextPage || appending ? (
           loadingNext ? (
             <span className="flex items-center gap-1.5">

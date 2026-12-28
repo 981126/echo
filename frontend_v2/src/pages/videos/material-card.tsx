@@ -54,6 +54,7 @@ function metricText(platform: string, stat: LatestStat | null | undefined, key: 
 interface MaterialCardProps {
   item: CardItem
   index: number
+  compact?: boolean
   /** R-179：来自后续批次的卡片（滚到底加载的）——用轻淡入，不做列表 stagger、不跳版 */
   append?: boolean
   /** R-199：属于「换一批结果」（切博主/改筛选查询）的新卡——等旧卡退场后再入场 */
@@ -87,6 +88,7 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
   {
     item,
     index,
+    compact,
     selectMode,
     selected,
     task,
@@ -136,9 +138,14 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
     }
     return [...best.entries()]
       .sort((a, b) => rank(a[0]) - rank(b[0]))
-      .map(([platform, stat]) => ({ platform, stat }))
+      .map(([platform, stat]) => {
+        const values = METRIC_COLS.map(m => metricText(platform, stat, m.key))
+        return { platform, stat, values }
+      })
   }, [item.cloudPosts])
   const hasStatTable = statRows.length > 0
+  // 预留平台 42px、列缝 10px、数字每字符约 7px。空间不足时转置表格，五项指标共用行名。
+  const digits = Math.max(0, ...statRows.flatMap(row => row.values.map(value => value?.length ?? 0)))
   // 大列表性能：前 40 张有入场动画，其余直接呈现（避免集体动画卡顿）；
   // 仅在位置变化时量测布局，删除平滑补位，进度更新不触发整墙测量。
   // R-179：分批加载后每批只有 20 张，入场动画只作用于「首批」；后续批次用 0.85→1 轻淡入（R-175：不能从 0 起步）
@@ -165,6 +172,7 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
   return (
     <motion.div
       ref={ref}
+      data-card-key={item.key}
       layout={reduce ? false : 'position'}
       layoutDependency={index}
       initial={reduce ? false :
@@ -183,11 +191,12 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
       style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 356px' } as React.CSSProperties}
       className={cn(
         'group relative overflow-hidden rounded-lg border bg-card shadow-[var(--shadow-card)] transition-colors',
+        selectMode && 'rounded-tr-none',
         selected ? 'border-accent ring-2 ring-[var(--ring)]' : 'border-border'
       )}
     >
       {/* 封面 */}
-      <div className={cn('relative aspect-[4/3] overflow-hidden bg-muted', (!deleted || selectMode) && 'cursor-pointer')}
+      <div className={cn('@container relative aspect-[4/3] overflow-hidden bg-muted', (!deleted || selectMode) && 'cursor-pointer')}
         onClick={() => (selectMode ? onToggle(item) : !deleted && onPlay(item))}>
         <CoverImage
           // R-179：封面走缩略图；R-249：缩略图坏图回退原图，再失败用占位，避免裂图
@@ -203,7 +212,7 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
         />
 
         {/* hover 播放按钮 */}
-        {!selectMode && !deleted && item.hasVideo && (
+        {!selectMode && !deleted && !syncing && item.hasVideo && (
           <div className="absolute inset-0 flex items-center justify-center bg-black/0 opacity-0 transition-all duration-300 group-hover:bg-black/25 group-hover:opacity-100 max-md:opacity-100">
             <motion.span
               initial={false}
@@ -215,7 +224,10 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
         )}
 
         {/* 角标行 */}
-        <div className="absolute left-2 top-2 flex gap-1">
+        <div className={cn(
+          'absolute left-1 top-1 z-10 flex flex-wrap gap-0.5 @max-[190px]:[&>span]:px-0.5 @max-[190px]:[&>span]:py-0 @max-[190px]:[&>span]:gap-0.5',
+          selectMode ? 'right-11' : 'right-1'
+        )}>
           {item.kind === 'cloud' ? (
             <Badge variant="secondary" className="bg-black/45 text-white border-transparent backdrop-blur-sm">
               云端
@@ -235,8 +247,8 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
 
         {/* 多选框 */}
         {selectMode && (
-          <div className="absolute right-2 top-2 rounded-md bg-black/45 p-1 backdrop-blur-sm" onClick={(e) => e.stopPropagation()}>
-            <Checkbox aria-label={`选择${item.title}`} checked={selected} onCheckedChange={() => onToggle(item)} className="border-white/60 data-[state=checked]:border-accent" />
+          <div className="absolute right-0 top-0 z-20 flex h-11 w-11 items-center justify-center" onClick={(e) => e.stopPropagation()}>
+            <Checkbox aria-label={`选择${item.title}`} checked={selected} onCheckedChange={() => onToggle(item)} className="border-white bg-black/45 after:absolute after:inset-0 data-[state=checked]:border-accent" />
           </div>
         )}
 
@@ -249,17 +261,19 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
 
         {/* 同步进度覆盖层 */}
         {task && syncing && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/55 backdrop-blur-[2px]">
-            <LoaderCircle className="h-5 w-5 animate-spin text-white" />
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-black/55 pt-6 text-white backdrop-blur-[2px] @max-[190px]:justify-end @max-[190px]:pb-1">
+            <div className="flex items-center gap-1.5">
+              <LoaderCircle className="h-4 w-4 animate-spin" />
+              <span className="tnum text-xs md:text-[10px]">{Math.round(task.progress)}%</span>
+            </div>
             <Progress value={task.progress} className="w-3/4 bg-white/20" />
-            <span className="max-w-[85%] truncate text-xs md:text-[11px] text-white/90">{task.note}</span>
-            <span className="tnum text-xs md:text-[10px] text-white/70">{Math.round(task.progress)}%</span>
+            <span title={task.note} className="max-w-[95%] truncate text-xs md:text-[11px]">{task.note}</span>
           </div>
         )}
       </div>
 
       {/* 信息区 */}
-      <div className={cn('p-3', (!deleted || selectMode) && 'cursor-pointer')}
+      <div className={cn('wrap-anywhere', compact ? 'p-2' : 'p-3', (!deleted || selectMode) && 'cursor-pointer')}
         onClick={() => (selectMode ? onToggle(item) : !deleted && onOpen(item))}>
         {deleted && (
           <motion.div initial={reduce ? false : { opacity: 0.6 }} animate={{ opacity: 1 }} className="mb-1 space-y-1">
@@ -269,48 +283,46 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
             )}
           </motion.div>
         )}
-        <p className="line-clamp-2 text-[13px] font-medium leading-snug">{item.title}</p>
+        <p title={item.title} className="line-clamp-2 text-[13px] font-medium leading-snug">{item.title}</p>
 
         {/* R-260：逐平台 播放/点赞/收藏/评论/转发（桌面端表格）；接口没有的字段置灰「-」 */}
         {hasStatTable && (
-          <div className="mt-2 hidden md:block">
-            <div className="flex items-center text-[10px] leading-none text-muted-foreground/60">
-              <span className="w-12 shrink-0" />
-              {METRIC_COLS.map((m) => (
-                <span key={m.key} className="flex-1 text-right">
-                  {m.label}
-                </span>
+          <div className="@container mt-2 hidden md:block">
+            <div className={cn(
+              'grid auto-cols-fr grid-cols-[42px_repeat(5,minmax(0,1fr))] items-center gap-x-0.5 gap-y-1 text-right text-[10px] leading-none',
+              digits === 5 && '@max-[227px]:grid-flow-col @max-[227px]:grid-rows-6 @max-[227px]:grid-cols-[20px]',
+              digits === 6 && '@max-[262px]:grid-flow-col @max-[262px]:grid-rows-6 @max-[262px]:grid-cols-[20px]',
+              digits >= 7 && '@max-[297px]:grid-flow-col @max-[297px]:grid-rows-6 @max-[297px]:grid-cols-[20px]'
+            )}>
+              <span />
+              {METRIC_COLS.map(m => (
+                <span key={m.key} className="text-muted-foreground/60">{m.label}</span>
+              ))}
+              {statRows.map(row => (
+                <div key={row.platform} className="contents">
+                  <span className="flex items-center gap-1 text-muted-foreground">
+                    <span className={cn('h-1.5 w-1.5 shrink-0 rounded-full', PLATFORM_DOT[row.platform] || 'bg-muted-foreground')} />
+                    <span className="truncate">{platformName(row.platform)}</span>
+                  </span>
+                  {METRIC_COLS.map((m, i) => {
+                    const text = row.values[i]
+                    const retained = row.stat?.retained_fields?.includes(m.key)
+                    return (
+                      <span
+                        key={m.key}
+                        aria-label={`${platformName(row.platform)}${m.label}`}
+                        title={retained ? '本次未更新' : undefined}
+                        className={cn('tnum min-w-0', text === null ? 'text-muted-foreground/40' : 'text-foreground/80')}
+                      >
+                        {text === null
+                          ? (row.stat?.unknown_fields ? '—' : '-')
+                          : <span title={String(row.stat?.[m.key]) + (retained ? ' · 本次未更新' : '')}>{text}</span>}
+                      </span>
+                    )
+                  })}
+                </div>
               ))}
             </div>
-            {statRows.map((row) => (
-              <div key={row.platform} className="mt-1 flex items-center text-[10px] leading-none">
-                <span className="flex w-12 shrink-0 items-center gap-1 text-muted-foreground">
-                  <span
-                    className={cn(
-                      'h-1.5 w-1.5 shrink-0 rounded-full',
-                      PLATFORM_DOT[row.platform] || 'bg-muted-foreground'
-                    )}
-                  />
-                  <span className="truncate">{platformName(row.platform)}</span>
-                </span>
-                {METRIC_COLS.map((m) => {
-                  const text = metricText(row.platform, row.stat, m.key)
-                  return (
-                    <span
-                      key={m.key}
-                      aria-label={`${platformName(row.platform)}${m.label}`}
-                      title={row.stat?.retained_fields?.includes(m.key) ? '本次未更新' : undefined}
-                      className={cn(
-                        'tnum flex-1 text-right',
-                        text === null ? 'text-muted-foreground/40' : 'text-foreground/80'
-                      )}
-                    >
-                      {text ?? (row.stat?.unknown_fields ? '—' : '-')}
-                    </span>
-                  )
-                })}
-              </div>
-            ))}
           </div>
         )}
 
@@ -333,7 +345,7 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
         )}
         <div className="mt-1.5 flex flex-wrap items-center gap-1">
           {item.tags.slice(0, 3).map((t) => (
-            <span key={t} className="rounded-full bg-muted px-1.5 py-0.5 text-xs md:text-[10px] text-muted-foreground">
+            <span key={t} className="min-w-0 max-w-full rounded-full bg-muted px-1.5 py-0.5 text-xs md:text-[10px] text-muted-foreground">
               {t}
             </span>
           ))}
@@ -345,7 +357,7 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
         </div>
       </div>
 
-      {actionError && <p className="px-3 pb-2 text-xs text-destructive">{actionError}</p>}
+      {actionError && <p className="wrap-anywhere px-3 pb-2 text-xs text-destructive">{actionError}</p>}
       {task && !syncing && (
         <p role="status" className={cn('break-words px-3 pb-2 text-xs', task.failed || task.check ? 'text-destructive' : 'text-muted-foreground')}>
           {task.note}
@@ -353,14 +365,14 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
       )}
       {!selectMode && deleted && (
         <div className="flex justify-end border-t border-border p-2">
-          <Button variant="outline" size="sm" disabled={!item.restore_version || checking} onClick={() => onDelete(item)}>
+          <Button variant="outline" size="sm" className="pointer-coarse:min-h-11" disabled={!item.restore_version || checking} onClick={() => onDelete(item)}>
             {checking ? '正在核对…' : '恢复'}
           </Button>
         </div>
       )}
       {/* 操作行 */}
       {!selectMode && !deleted && (
-        <div className="flex flex-wrap items-center gap-0.5 border-t border-border px-2 py-1.5">
+        <div className="flex flex-wrap items-center gap-0.5 border-t border-border px-2 py-1.5 pointer-coarse:[&_button]:min-h-11 pointer-coarse:[&_button]:min-w-11">
           <Tooltip delayDuration={0}>
             <TooltipTrigger asChild>
               <button aria-label="数据同步" disabled={syncing || task?.check} onClick={() => onSync(item)} className="flex h-11 w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground cursor-pointer max-md:flex-1 md:h-7 md:w-7">
@@ -373,14 +385,14 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
             <Button variant="ghost" size="sm" onClick={() => onCheck?.(item.key)}>重新加载</Button>
           ) : !syncing && (
             <>
-              {retryVideo && !item.hasVideo && <Button size="sm" variant="ghost" onClick={() => onSync(item, 'video')}>补下载</Button>}
-              {retryCover && <Button size="sm" variant="ghost" onClick={() => onSync(item, 'cover')}>补封面</Button>}
+              {retryVideo && !item.hasVideo && <Button size="sm" variant="ghost" className="md:px-2" onClick={() => onSync(item, 'video')}>补下载</Button>}
+              {retryCover && <Button size="sm" variant="ghost" className="md:px-2" onClick={() => onSync(item, 'cover')}>补封面</Button>}
             </>
           )}
           {item.kind === 'local' && item.tags_confirmed === false && (
             <Tooltip delayDuration={0}>
               <TooltipTrigger asChild>
-                <button onClick={() => onConfirmTags(item)} className="flex h-11 w-11 items-center justify-center rounded-md text-warning transition-colors hover:bg-muted cursor-pointer max-md:flex-1 md:h-7 md:w-7">
+                <button aria-label="确认标签" onClick={() => onConfirmTags(item)} className="flex h-11 w-11 items-center justify-center rounded-md text-warning transition-colors hover:bg-muted cursor-pointer max-md:flex-1 md:h-7 md:w-7">
                   <CheckCheck className="h-3.5 w-3.5" />
                 </button>
               </TooltipTrigger>
@@ -390,7 +402,7 @@ const MaterialCardBase = forwardRef<HTMLDivElement, MaterialCardProps>(function 
           {item.kind === 'cloud' && item.type === 'work' && item.merged > 1 && (
             <Tooltip delayDuration={0}>
               <TooltipTrigger asChild>
-                <button onClick={() => onSplit(item)} className="flex h-11 w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground cursor-pointer max-md:flex-1 md:h-7 md:w-7">
+                <button aria-label="拆分合并" onClick={() => onSplit(item)} className="flex h-11 w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground cursor-pointer max-md:flex-1 md:h-7 md:w-7">
                   <Split className="h-3.5 w-3.5" />
                 </button>
               </TooltipTrigger>
