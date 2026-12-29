@@ -10,6 +10,7 @@ import datetime as _dt
 import json
 import re
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -388,19 +389,31 @@ def _pick_daily_best_index(db: Session, items: list[dict]) -> int:
     return max(range(len(items)), key=lambda i: items[i]["score"])
 
 
-def _daily_items(db: Session, run_date: str, candidate_ids: list[int] | None = None) -> list[dict]:
+def _daily_items(db: Session, run_date: str, candidate_ids: list[int] | None = None,
+                 *, lock: bool = False) -> list[dict]:
+    from ..models.author_generation import GenerationRun
     from ..models.draft import Draft
 
     query = (db.query(TopicCandidate, Draft).join(Draft, Draft.id == TopicCandidate.draft_id)
              .filter(TopicCandidate.run_date == run_date, Draft.status != "deleted"))
     if candidate_ids is not None:
         query = query.filter(TopicCandidate.id.in_(candidate_ids))
+    if lock:
+        # 回执先锁，两类邮件都按相同顺序锁定原批关联行与稿件。SQLite 由认领事务串行。
+        query = query.with_for_update()
     items: list[dict] = []
     for c, draft in query.populate_existing().order_by(TopicCandidate.score.desc(), TopicCandidate.id):
         quality = json_dict(draft.quality)
         if (not draft.script.strip() or draft.script == GENERATION_PLACEHOLDER
                 or quality.get("passed") is False or quality.get("quality_passed") is False
                 or (quality.get("content_hash") and quality["content_hash"] != draft_hash(draft))):
+            continue
+        # 兼容修复前已保存的同文失格记录，即便草稿仍指向旧的合格运行。
+        if type(quality.get("run_id")) is int and db.query(GenerationRun.id).filter(
+            GenerationRun.draft_id == draft.id, GenerationRun.creator_id == draft.creator_id,
+            GenerationRun.id > quality["run_id"], GenerationRun.final_script_hash == script_hash(draft.script),
+            GenerationRun.status.in_(("needs_review", "needs_input", "failed")),
+        ).first():
             continue
         items.append({
             "draft_id": draft.id, "script": draft.script, "cover_text": draft.cover_text or "",
@@ -413,7 +426,8 @@ def _daily_items(db: Session, run_date: str, candidate_ids: list[int] | None = N
 
 
 def push_daily_best(db: Session, run_date: str, settings: Any = None,
-                    items: list[dict] | None = None, *, batch: str = "") -> dict | None:
+                    items: list[dict] | None = None, *, batch: str = "",
+                    verify: Callable[[Session], bool] | None = None) -> dict | None:
     """站内通知和 SMTP 分开认领，邮件失败不会阻止下次安全尝试。"""
     from ..tasks import push_notification
 
@@ -443,8 +457,13 @@ def push_daily_best(db: Session, run_date: str, settings: Any = None,
     except Exception:
         db.rollback()
         log.warning("今日最佳站内通知写入失败（run_date=%s）", run_date)
+
+    def current(session: Session) -> bool:
+        return chosen in _daily_items(session, run_date, [chosen["candidate_id"]], lock=True)
+
     item = {**chosen, "reason": f"【今日最佳 · {slot}】{reason}"}
-    mail = daily_mail(db, run_date, "best", lambda: send_daily_best(item, run_date, settings), batch=batch)
+    mail = daily_mail(db, run_date, "best", lambda: send_daily_best(item, run_date, settings),
+                      batch=batch, verify=verify if batch else current)
     if legacy:
         return None
     return {"draft_id": draft_id, "title": title, "reason": reason, "mail": mail}
@@ -681,31 +700,36 @@ def _dispatch_daily(db: Session, key: str, stamp: str, settings: Any, summary: s
     if not plan:
         record("status", "状态", daily_mail(db, key, "status", lambda: send_daily_status(summary, key, settings)))
     else:
-        def verified() -> list[dict]:
-            originals = _daily_items(db, key, [ref[0] for ref in plan["refs"]])
-            notified = db.get(Kv, f"daily_best_notified:{key}", populate_existing=True)
+        def verified(session: Session, *, lock: bool = False) -> list[dict]:
+            originals = _daily_items(session, key, [ref[0] for ref in plan["refs"]], lock=lock)
+            notified = session.get(Kv, f"daily_best_notified:{key}", populate_existing=True)
             if (notified and notified.value != str(plan["best"])) or (not notified and plan["stamp"] != stamp):
                 return []
             return originals if _batch_plan(originals, plan["stamp"], plan["best"], summary) == plan else []
 
+        def current(session: Session) -> bool:
+            # 此时已拿到回执行锁。对照当前数据库中的原批，而非准备邮件时的 ORM 缓存。
+            batch = session.get(Kv, f"daily_mail_batch:{key}", populate_existing=True)
+            return bool(batch and json_dict(batch.value) == plan and verified(session, lock=True))
+
         stopped = "原批次稿件变更或不可用，已停止补发，请核对"
         if "digest" in retry:
-            items = verified()
+            items = verified(db)
             if not items:
                 return "；".join(filter(None, [*unresolved, stopped])), {}
             db.commit()
             record("digest", "摘要", daily_mail(db, key, "digest", lambda: send_daily_digest(items, key, settings),
-                                                batch=plan["stamp"]))
+                                                batch=plan["stamp"], verify=current))
         if "best" in retry:
             try:
                 if not _owns_daily(db, key, stamp):
                     return "", {}
-                items = verified()
+                items = verified(db)
                 if not items:
                     return "；".join(filter(None, [*unresolved, *notes, stopped])), {}
                 db.commit()
                 choices = [item for item in items if item["draft_id"] == plan["best"]]
-                best = push_daily_best(db, key, settings, choices, batch=plan["stamp"])
+                best = push_daily_best(db, key, settings, choices, batch=plan["stamp"], verify=current)
                 if best:
                     record("best", "今日最佳", best["mail"], best["draft_id"])
             except Exception:

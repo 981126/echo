@@ -1,7 +1,9 @@
-"""仅供创作记录和公开来源使用的字段清理。"""
+"""创作记录、公开来源和晨报封面使用的字段清理。"""
 from __future__ import annotations
 
 import re
+import unicodedata
+from html import unescape
 from urllib.parse import unquote, urlsplit
 
 _PRIVATE = re.compile(
@@ -16,6 +18,25 @@ def safe_text(value: object) -> str:
     if not isinstance(value, str):
         return ""
     return _PRIVATE.sub("〔已隐藏〕", value)
+
+
+_PRIVATE_COVER = re.compile(
+    r"(?i)(?:\S+@\S+|<[/!\w]|[\r\n]|〔已隐藏〕|"
+    r"(?:内部|审稿|评审|审核|模型|编辑)(?:意见|批注|建议|备注|说明|提示|记录)|"
+    r"(?:密码|口令|授权码|令牌|密钥|备注|批注|提示词|internal|review(?:er)?|note|password|token)\s*[:=]|"
+    r"(?:bearer|basic)\s+\S+|(?:api[-_ ]?key|access[-_ ]?token|password)\s+\S+)"
+)
+
+
+def public_cover(value: object) -> str:
+    """只过滤封面。原稿、评审档案和原批签名均不在此处改写。"""
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    check = unicodedata.normalize("NFKC", unescape(value)).strip()
+    if (safe_text(check) != check or _PRIVATE_COVER.search(check)
+            or re.fullmatch(r"[A-Za-z0-9_=-]{16,}", check)):
+        return ""
+    return value
 
 
 def safe_query(value: object) -> str | None:

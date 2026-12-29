@@ -27,7 +27,7 @@ from .author_style import _avoid_words, _style_anchor_ids
 from .creator_voice import adopted_videos, build_task, choose_pitch, matching_edit, select_voice, writing_message
 from .review_edit import edit_state
 from .creator_service import get_visible_creator
-from .history_safety import as_dict, objects, safe_text, safe_url
+from .history_safety import as_dict, objects, public_cover, safe_text, safe_url
 from .search_record import preserve_unassigned, reused_search, search_record
 from .generation_validators import (
     GenerationValidationError,
@@ -119,6 +119,15 @@ type 为 author_experience、external_fact、inference 或 opinion。本人经�
 保留已有标题、封面与平台文案。原题可建议更贴切的 title，空缺可建议 cover_text 和 shells（douyin、bilibili、xiaohongshu），不可引入新事实。禁止改写正文。
 请按此顺序逐项返回，先给逐字引用再打分。不要省略空字段。
 {"promise_quote":"","payoff_quote":"","angle_quote":"","experiment_quote":"","claims":[],"logic_passed":false,"hard_issues":[],"watch":{"first5":{},"hold":{},"follow":{},"response":{}},"author_score":0,"attraction_score":0,"issues":[],"edits":[],"title":"","cover_text":"","shells":{}}"""
+
+
+_MORNING_LOCATION = """晨报引文定位专项优先于通用的逐字唯一、无法定位留空及示例占位值，仅例外允许首审保留一个已经摘错的引文。不要制造错引。
+实质问题优先。矛盾、缺动作、无据事实、数字或经历须如实报告，不能用定位码替代。没有问题就交空数组。
+只有唯一问题是摘引定位，且 watch 的对应分项已有独立、连续、唯一的逐字原句，才允许 hard_issues 恰好一项。仅含 dimension、quote、problem、fix，logic_passed=true、issues=[]、edits=[]。首审错误 quote 非空且含文字或数字，在正文中不存在或出现多次。空串、纯标点、唯一但无关的句子都不适用。
+fix 只能指向 watch 的 first5、hold、follow 或 response 的 quote。唯一一次纠正只换错引，新的 quote 必须与首审 fix 指向的整条原句逐字相等，不接受子串、其他句或标点变化。其余字段、顺序、分数、问题和 claims 证据全部原样返回。找不到依据保留问题。不得自填 quote_resolution。
+正例：正文和 watch.hold.quote 都是“把清单贴回门边。”，首审误摘为“把清单贴回桌边。”，hard_issues=[{"dimension":"引文定位","quote":"把清单贴回桌边。","problem":"quote_location","fix":"watch.hold.quote"}]，纠正只把 quote 改成“把清单贴回门边。”。
+反例：只摘“贴回门边”不算解决。若缺少操作步骤，必须写具体硬问题，即使找对原句也不能改成定位问题或删除。
+两轮均交完整报告和 claims。按实际质量评分，作者感、吸引力、first5 和 hold 至少 4 分，follow 和 response 至少 3 分才可能合格。封面只建议可公开的成品文案，不能夹带批注、联系方式或凭据。"""
 
 
 _EXTERNAL_HINTS = (
@@ -224,7 +233,10 @@ def _call_model(
     db: Session, run: GenerationRun, *, client: Any, stage: str, prompt_key: str, user: str,
 ) -> dict[str, Any]:
     version = get_prompt_version(prompt_key, db)
-    messages = [{"role": "system", "content": get_prompt(prompt_key, db)}, {"role": "user", "content": user}]
+    system = get_prompt(prompt_key, db)
+    if stage == "review" and json_dict(run.input_context).get("morning"):
+        system += "\n晨报审稿遵循本次请求中的引文定位专项。只有首审的唯一错误摘引可例外保留，实质问题和证据要求不变。"
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     budget = budget_settings.budget_for(db, "debate_critique" if stage == "review" else "debate_initial")
     if stage in ("writing", "expand"):
         data = _spoken_response(client.chat(messages, temperature=0.85, max_tokens=budget))
@@ -397,6 +409,10 @@ def _review_shape(raw: dict[str, Any], digest: str, script: str) -> dict[str, An
         "attraction_score": attraction,
         "author_score": author,
     }
+
+
+def revoke_morning_quality(draft: Draft) -> None:
+    draft.quality = _dump({**json_dict(draft.quality), "passed": False, "quality_passed": False})
 
 
 def _sync_draft(db: Session, draft: Draft, run: GenerationRun, data: dict[str, Any], passed: bool) -> None:
@@ -635,6 +651,9 @@ def run_generation_pipeline(
             if not inputs.get("review_only"):
                 draft.original_script = data["script"]
             _sync_draft(db, draft, run, data, run.quality_passed)
+        elif morning and not changed and data.get("script") and data["script"] == draft.script:
+            # 同文重写可能在审稿之前就因材料不足停止。未采纳的异稿不影响原稿。
+            revoke_morning_quality(draft)
         db.commit()
         return {"run_id": run.id, "draft_id": draft.id, "status": status, "message": error,
                 "title": draft.title, "quality_passed": run.quality_passed, "questions": evidence.get("questions", [])}
@@ -768,6 +787,9 @@ def run_generation_pipeline(
         if morning:
             evidence["morning_review"] = _previous_morning_review(db, run)
             run.evidence_json = _dump(evidence)
+            if body == draft.script and not changed_since_start():
+                # 随 review 阶段一起提交。模型中断或任务退出也不能沿用同文旧资格。
+                revoke_morning_quality(draft)
         set_stage("review", "正在核对前五秒、正文推进、关注理由和讨论点…", 85)
         attempts = _attempts(run)
         attempts["review_count"] += 1
@@ -789,12 +811,7 @@ def run_generation_pipeline(
         )
         prompt_key = "creator_check" if legacy_review else "creator_audit"
         if morning:
-            review_task += (
-                "\n只有正文无实质问题、唯一错误是审稿摘引位置，且 watch 对应分项已独立逐字摘对，"
-                "才可用定位专项格式：dimension 为引文定位，problem 为 quote_location，"
-                "fix 指向已有原句字段（如 watch.hold.quote），quote 保留待纠正的摘引。"
-                "没有错误请返回空数组。正文缺少动作、逻辑或证据问题必须写具体问题，严禁用定位码代替。"
-            )
+            review_task += "\n" + _MORNING_LOCATION
         raw_review = _call_model(db, run, client=reviewer, stage="review", prompt_key=prompt_key, user=review_task)
         if "morning_review" in evidence and isinstance(raw_review, dict):
             _remember_morning_review(run, evidence, raw_review)
@@ -829,13 +846,24 @@ def run_generation_pipeline(
         if not inputs.get("review_only"):
             for field, limit in (("title", 255), ("cover_text", 100)):
                 value = review.get(field)
+                if morning and field == "cover_text" and isinstance(value, str) and value.strip():
+                    comments = [*review["watch"].values(), *objects(review["issues"]), *objects(review.get("edits"))]
+                    if not public_cover(value) or any(
+                        value.strip() == str(item.get(k) or "").strip()
+                        for item in comments for k in ("reason", "problem", "fix")
+                    ):
+                        review[field] = "〔已隐藏〕"
+                        continue
+                if morning and field == "title" and _review_archive(value) != value:
+                    continue
                 if (not data.get(field) or (field == "title" and data[field] == run.topic)) and (
                     isinstance(value, str) and 0 < len(value.strip()) <= limit
                 ):
                     data[field] = value.strip()
             if not data.get("shells") and isinstance(review.get("shells"), dict):
                 data["shells"] = {k: v for k, v in review["shells"].items()
-                                  if k in ("douyin", "bilibili", "xiaohongshu") and isinstance(v, str)}
+                                  if k in ("douyin", "bilibili", "xiaohongshu") and isinstance(v, str)
+                                  and (not morning or _review_archive(v) == v)}
         claims = review.pop("claims", None)
         review["content_hash"] = content_hash(data["title"], data["cover_text"], body)
         review["edits"] = [x for x in review.get("edits") or [] if isinstance(x, dict)
@@ -857,6 +885,10 @@ def run_generation_pipeline(
                                            for a in assets if a["kind"] == "experience"})
         if any(word and word in data[field] for word in persona["redlines"] for field in ("title", "cover_text", "script")):
             raise GenerationValidationError("命中作者确认的禁区，请修改后再复核")
+        if morning:
+            # 保留通过核验的主张和来源，不把额外审稿备注复制进可复用成稿。
+            data["claims"] = [{k: claim[k] for k in ("field", "text", "type", "evidence_ids") if k in claim}
+                              for claim in claims]
         run.draft_json = _dump(data)
         _complete_stage(db, run, "facts")
         allowed_quotes = [q["text"] for q in (origin.get("evidence") or {}).get("quotes", [])

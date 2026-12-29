@@ -20,6 +20,7 @@ from ..core.digest import build_digest_html, build_failure_html
 from ..core.log import get_logger
 from ..core.timeutil import now
 from ..models.kv import Kv
+from .history_safety import public_cover
 
 log = get_logger("notify")
 
@@ -94,12 +95,15 @@ def _send(subject: str, html: str, settings: Any = None) -> bool:
 
 
 def daily_mail(db: Session, run_date: str, kind: str, send: Callable[[], MailResult],
-               *, batch: str = "") -> MailResult:
+               *, batch: str = "", verify: Callable[[Session], bool] | None = None) -> MailResult:
     """先持久认领，再发信。仅明确失败或配置跳过允许下一轮重试。"""
     key = f"daily_mail:{run_date}:{kind}"
     flag = f"daily_best_pushed:{run_date}"
 
     def record(session: Session, result: MailResult, *, claim: bool = False) -> MailResult:
+        if session.get_bind().dialect.name == "sqlite":
+            # SQLite 忽略 FOR UPDATE。必须先获得写事务，再读回执和稿件。
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
         if claim and not batch:
             session.execute(insert(Kv).values(key=key, value='{"state":"new","history":[]}')
                             .on_conflict_do_nothing())
@@ -113,6 +117,9 @@ def daily_mail(db: Session, run_date: str, kind: str, send: Callable[[], MailRes
         if claim and state not in ("new", "failed", "skipped"):
             result = MailResult("skipped", "本日该类邮件已获 SMTP 接受" if state == "accepted"
                                 else "此前发送中或结果待核对，已阻止重发")
+        elif claim and ((batch and verify is None) or (verify and not verify(session))):
+            # 保留先前的真实回执。没有提交 sending，也不会进入 SMTP。
+            return MailResult("skipped", "原批次稿件变更或不可用，已停止补发，请核对")
         else:
             ledger["state"] = result.status
         ledger["history"].append({"time": now().isoformat(), "status": result.status, "reason": result.reason})
@@ -140,14 +147,19 @@ def daily_mail(db: Session, run_date: str, kind: str, send: Callable[[], MailRes
         return MailResult("unknown", "回执不可用，请核对服务端记录")
 
 
+def _daily_html(items: list[dict], settings: Any) -> str:
+    public = [{**item, "cover_text": public_cover(item.get("cover_text"))} for item in items]
+    return build_digest_html(public, settings.web_base_url)
+
+
 def send_daily_digest(items: list[dict], run_date: str, settings: Any) -> MailResult:
-    html = build_digest_html(items, settings.web_base_url)
+    html = _daily_html(items, settings)
     return _deliver(f"【echo】今日选题与脚本（{run_date}）", html, settings)
 
 
 def send_daily_best(item: dict, run_date: str, settings: Any = None) -> MailResult:
     settings = settings or get_settings()
-    html = build_digest_html([item], settings.web_base_url)
+    html = _daily_html([item], settings)
     subject = f"【echo】今日最佳（{run_date}）：{str(item.get('title', ''))[:30]}"
     return _deliver(subject, html, settings)
 

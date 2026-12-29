@@ -1,8 +1,42 @@
 # R-293 晨报本机隔离自测记录
 
-## 首版复验后的本地修订
+## 2026-12-29 同文重写、认领核稿、封面和提示修订
 
-本节对应本文件所在的新提交，父提交为 `683da68eea761bdccdde7f6fdf3fdd1e3daef193`。首版和之前的基线均保留。用 `git show -s --format="%H %P" HEAD` 可直接核对。工作树为 `/Users/yeah/orca/workspaces/echo/echo-morning-mail-fix`，分支为 `981126/echo-morning-mail-fix`。写前用本机 Orca 和 Git 两次核对了 echo 仓库 ID `1afbef36-a34f-4103-819e-9e1ab9dca0f5`、工作树归属、起点、与主根共用的 `/Users/yeah/document/project/echo/.git` 和目标路径。主根 main 当时在 `4e5fdb2`。未切换分支、改写历史或操作其他工作树。
+本节对应报告所在提交，父提交 `c5fb39cc15ee62f591080e9360042adca51fae57`。Orca 本机 echo 仓库 `1afbef36-a34f-4103-819e-9e1ab9dca0f5`，任务树 `/Users/yeah/orca/workspaces/echo/echo-morning-mail-fix`，分支 `981126/echo-morning-mail-fix`。已复核主根与任务树共用 `/Users/yeah/document/project/echo/.git`、原树干净、起点及目标路径。变更限定于 draft_flow、generation_pipeline、history_safety、pipeline、notify 五个服务，[专项测试](../backend/tests/test_r293_delivery_guard.py)、[需求](../requirements/R-293-morning-mail.md)、[设计](../development-design/R-293-morning-mail.md)、[里程碑](milestones.md)及本报告。无表、接口、调度时间或前端改动。
+
+两份验收包和提示证据只作只读核查。以下是自建等效用例，未执行附件代码或回放外部原套件。在本树已忽略的 `.tmp/.r293-audit-941d7c` 从冻结对象导出源码，以独立 HOME、空环境、受限网络和模拟模型、上游、SMTP 运行。使用临时 SQLite 和仅监听专用 Unix 套接字的独立 PostgreSQL 16.2，验证后关闭临时实例。未使用真实库、邮件、模型、凭据或生产配置。
+
+### 同一组新增测试在两库的结果
+
+下表每个数字按单库计算，PostgreSQL 和 SQLite 结果相同。用同一测试文件分别加载原版及修订版代码，原版每库 37 失败、4 通过，修订版每库 41 通过、0 失败、0 跳过。
+
+| 用例 | 原版 | 修订版 |
+| --- | --- | --- |
+| test_rewrite_eligibility | 同文 8 项旧资格仍在，异文 2 项通过 | hold_rewrite、hold_fact_rewrite、hold_logic_break、hold_loc_break、hold_fact_break、hold_exp_break 六变体与缺料、异常均撤销资格。中断重试漏报也不能恢复。候选为空，最佳和补发均停止。两项异文未采纳对照仍保留原稿与正常发送 |
+| test_previous_stale_approval | 1 项仍读旧合格标志 | 1 项通过，按同作者、稿件、正文和后续运行排除已失效历史资格 |
+| test_changed_before_claim | N22–N31 共 10 项均多发一次 | 10 项均仅保留首轮两次 SMTP 尝试，已接受项保持，原拒收项暂停核对。偶数摘要、奇数最佳，依次为删除、撤销、复核低分、复核异常、编辑正文 |
+| test_hold_until_claim_commit | 两类均能在核稿后改稿 | 两类均锁至认领提交，SMTP 前已释放。原稿未变仅重试明确拒收项 |
+| test_outbound_cover | 10 项失败，正常建议和已有业务封面 2 项通过 | 12 项通过。protocol_cover 经两轮审稿及定位专项、内部批注、复制评语、长标识、地址、令牌、口令、标签均受检。protocol_archive 验证合法主张和来源保留，额外 note 不进 draft_json |
+| test_preexisting_cover_retry | 两类历史封面均外发 | 两类均省略风险封面，保留原始存储、正常封面和原批签名 |
+| test_prompt_and_anchor | 4 项缺完整提示，原有精确比对已生效 | 4 项通过。截取实际首审与纠正请求，两轮说明例外优先级、结构、正反例和证据。仅精确指定原句可恢复，子串、其他原句或实质意见均阻断 |
+
+N22–N31 由独立连接控制交错，补发已初读原稿，另一连接先提交变更。PostgreSQL 的 N22–N25 通过 pg_blocking_pids 确认等待回执记录的行锁，N26–N31 在锁定回执前同步。SQLite 在写事务开始前同步。另用第二连接在认领提交前验证写锁冲突，PostgreSQL 得到 55P03，SQLite 报忙或锁定。此前并发争抢、重入、回执不明、事务回滚等用例随专项重跑。
+
+### 封面传播和脱敏核查
+
+另用逐字段独立合成标记，每库 9 个风险输入和 3 个对照。修前两库合计 18 失败、6 通过，修后 24 通过。每库从审稿 cover_text 到成稿快照的封面、草稿、版本、候选读取结果，风险命中均从 9 降至 0。摘要、最佳、摘要补发、最佳补发的 HTML 和模拟 SMTP 解码正文各从 9 降至 0。候选表本身仅关联草稿，回执、错误、站内通知与候选行均未命中。已有封面、正常建议和无封面对照正常，合格正文不变。允许业务标题、平台文案和必要评审记录保留，不将内部归档等同于外发。未输出标记内容。
+
+### 验证命令与边界
+
+- 在隔离后端运行 `python -m pytest -v tests/test_r293_morning_mail.py tests/test_r293_recovery.py tests/test_r293_delivery_guard.py --tb=short`，352 通过、0 失败、0 跳过，含两库各 173 项及 6 项独立测试。上述另行扫描的 24 项未计入。
+- 隔离源码根目录 `scripts/verify.sh` 首轮后端 1659 通过、5 失败。隔离环境缺公共 CA 证书包和预构建前端产物，补齐公开证书包并在隔离目录构建后，相关 29 项通过。重跑全量门禁通过，核心 16、pytest 1664、Vitest 53 文件 351 项，均无失败或跳过。ruff、mypy 203 文件、ESLint、TypeScript、Vite、42 表及成对文档检查通过。pytest 有 2 条警告，ESLint 有 10 条警告，Vite 提示大包。按现有脚本因 API.md 已删除跳过路由校验。
+- 10 个文件逐字节比对。新增行静态扫描覆盖私钥、带认证的 URL、常见密钥格式、长编码串、配置赋值和邮件地址。仅匹配到测试中的一个保留域合成地址，无实际凭据命中。隔离补丁 `.tmp/.r293-audit-941d7c/result.patch` 已校验可在原版正向、修订版反向应用。
+- 本地 main 为 `4e5fdb2`，本地缓存 origin/main 为 `03a7eb5`，均为父提交祖先。没有联网核实远端。发布前仍需重新核对远端与核准版本。未合并、推送、部署或补发。
+- 认领提交后发生的编辑无法撤回已认领的邮件。未做多机断电、真实模型稳定性或投递验证。无明显标识的自然语言内部意见、首审漏识别的语义问题仍需人工判断。部分独立长编号可能被保守隐藏。
+
+## 历史记录 · 首版复验后的本地修订（c5fb39c）
+
+本节对应 `c5fb39c`，父提交为 `683da68eea761bdccdde7f6fdf3fdd1e3daef193`。首版和之前的基线均保留。工作树为 `/Users/yeah/orca/workspaces/echo/echo-morning-mail-fix`，分支为 `981126/echo-morning-mail-fix`。写前用本机 Orca 和 Git 两次核对了 echo 仓库 ID `1afbef36-a34f-4103-819e-9e1ab9dca0f5`、工作树归属、起点、与主根共用的 `/Users/yeah/document/project/echo/.git` 和目标路径。主根 main 当时在 `4e5fdb2`。未切换分支、改写历史或操作其他工作树。
 
 本轮变更为后端 services 下的 pipeline、notify、draft_flow、generation_pipeline、generation_validators，测试 [test_r293_morning_mail.py](../backend/tests/test_r293_morning_mail.py) 和 [test_r293_recovery.py](../backend/tests/test_r293_recovery.py)，以及[产品需求](../requirements/R-293-morning-mail.md)、[开发设计](../development-design/R-293-morning-mail.md)、[里程碑](milestones.md)和本报告。没有新表、接口、依赖、页面或调度时间变更。
 

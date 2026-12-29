@@ -26,6 +26,7 @@ from .generation_pipeline import (
     create_generation_run,
     generation_target,
     morning_failure,
+    revoke_morning_quality,
     run_generation_pipeline,
 )
 from .generation_validators import json_dict, json_list
@@ -270,8 +271,7 @@ def start_rework(db: Session, draft_id: int, angle_id: str = "", *, supplement: 
         context["review_only"] = True
     if context.get("morning") and context.get("review_only"):
         # 与排队记录一起提交。复核进行中或异常退出，都不能再用上一次的合格资格。
-        draft.quality = json.dumps({**json_dict(draft.quality), "passed": False, "quality_passed": False},
-                                   ensure_ascii=False)
+        revoke_morning_quality(draft)
     if retry or review_only:
         angle_id = old.get("angle_id", "")
     if angle_id:
