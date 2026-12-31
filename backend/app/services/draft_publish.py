@@ -321,6 +321,8 @@ def _opening_history(db: Session, draft: Draft, current: dict) -> dict:
             .order_by(Draft.published_at.desc().nullslast(), Draft.post_id.desc()).all())
     grouped: dict[int, list[dict]] = {}
     for draft_id, post_id, raw in rows:
+        if post_id is None:
+            continue
         snapshot = current if draft_id == draft.id else _loads(raw).get("adoption") or {}
         grouped.setdefault(post_id, []).append(snapshot)
     history: dict[int, list[float]] = {}

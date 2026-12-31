@@ -833,7 +833,7 @@ def _topic_attribution(db: Session, limit: int) -> dict:
 
     if not rows:
         return {"by_tag": [], "top": [], "bottom": [], "draft_count": 0, "good_tags": []}
-    tag_stats = [
+    tag_stats: list[dict[str, Any]] = [
         {"tag": tag, "count": len(vals), "avg_engagement": round(sum(vals) / len(vals), 1)}
         for tag, vals in by_tag.items()
         if tag

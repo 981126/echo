@@ -159,7 +159,9 @@ class _CachedStaticFiles(StaticFiles):
     async def get_response(self, path: str, scope):  # type: ignore[override]
         response = await super().get_response(path, scope)
         if response.status_code == 200:
-            if self._immutable_assets and str(path).startswith("assets/"):
+            # Windows 下 normpath 会把分隔符转成 `\`，这里统一成 POSIX 形式再判断
+            normalized = str(path).replace("\\", "/")
+            if self._immutable_assets and normalized.startswith("assets/"):
                 response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
             else:
                 response.headers["Cache-Control"] = self._cache_control
