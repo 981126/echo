@@ -207,7 +207,7 @@ class TencentAsr:
             raise TranscriptionError(self._sdk_error("提交转写任务失败", exc)) from exc
         payload = json.loads(response.to_json_string())
         task_id = (payload.get("Data") or {}).get("TaskId")
-        if task_id in (None, ""):
+        if not isinstance(task_id, (int, str)) or task_id == "":
             raise TranscriptionError(f"提交转写任务失败: {payload}")
         return int(task_id)
 

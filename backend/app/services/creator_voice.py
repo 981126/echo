@@ -181,6 +181,8 @@ def adopted_videos(db: Session, creator_id: int, corpus: list[tuple[Video, str]]
                     Draft.status.in_(["used", "done"]), PlatformPost.is_ad.is_(False)).all())
     adopted: set[int] = set()
     for raw, post_id, video_id in rows:
+        if video_id is None:
+            continue
         record = json_dict(raw)
         adoption = record.get("adoption")
         if record.get("post_id") != post_id or not isinstance(adoption, dict) or not adoption.get("run_id"):
